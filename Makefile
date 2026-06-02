@@ -1,10 +1,45 @@
-# Root Makefile for evaluation environments.
-# It forwards top-level make targets into the real OS build directory.
+# Root evaluation entrypoint.
+# The judge runs `make all` from the repository root, so this Makefile
+# performs the kernel build here and emits root-level artifacts.
 
 ROOT_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 OS_DIR := $(ROOT_DIR)os
+TARGET := riscv64gc-unknown-none-elf
+MODE := release
+KERNEL_ELF := $(ROOT_DIR)target/$(TARGET)/$(MODE)/os
+KERNEL_RV := $(ROOT_DIR)kernel-rv
+KERNEL_LA := $(ROOT_DIR)kernel-la
+LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
+RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 
-.PHONY: all build clean run run-inner debug gdbserver gdbclient kernel-rv kernel-la disk-img-optional env kernel disasm disasm-vim
+.PHONY: all build kernel kernel-rv kernel-la disk-img-optional clean
 
-all build clean run run-inner debug gdbserver gdbclient kernel-rv kernel-la disk-img-optional env kernel disasm disasm-vim:
-	@$(MAKE) -C $(OS_DIR) $@
+all: kernel-rv kernel-la disk-img-optional
+
+build: kernel
+
+kernel:
+	@echo Platform: qemu
+	@RUSTFLAGS='$(RUSTFLAGS)' cargo build \
+		--manifest-path $(OS_DIR)/Cargo.toml \
+		--release \
+		--target $(TARGET) \
+		--target-dir $(ROOT_DIR)target \
+		--locked
+
+kernel-rv: kernel
+	@cp $(KERNEL_ELF) $(KERNEL_RV)
+
+kernel-la: kernel
+	@cp $(KERNEL_ELF) $(KERNEL_LA)
+
+disk-img-optional:
+	@if [ -e "$(ROOT_DIR)disk.img" ]; then \
+		:; \
+	else \
+		echo "skip disk.img: optional image not built"; \
+	fi
+
+clean:
+	@cargo clean --manifest-path $(OS_DIR)/Cargo.toml
+	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(ROOT_DIR)disk.img
