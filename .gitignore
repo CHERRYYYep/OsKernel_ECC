@@ -1,0 +1,13 @@
+**/target/
+**/build/
+os/kernel-rv
+os/kernel-la
+os/disk.img
+*.bin
+*.elf
+*.img
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~
