@@ -1,0 +1,475 @@
+use crate::fs::{list_root_entries, make_pipe, mkdir_p, open_file, remove_path, OpenFlags, Stat, StatMode};
+use crate::mm::{translated_byte_buffer, translated_refmut, translated_str, UserBuffer};
+use crate::task::{current_process, current_task, current_user_token};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::size_of;
+
+const AT_FDCWD: isize = -100;
+const LINUX_O_WRONLY: u32 = 0x001;
+const LINUX_O_RDWR: u32 = 0x002;
+const LINUX_O_CREAT: u32 = 0x040;
+const LINUX_O_TRUNC: u32 = 0x200;
+const LINUX_O_DIRECTORY: u32 = 0x10000;
+
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+fn join_path(base: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        return normalize_path(path);
+    }
+    if base == "/" {
+        normalize_path(&format!("/{}", path))
+    } else {
+        normalize_path(&format!("{}/{}", base, path))
+    }
+}
+
+fn resolve_path(dirfd: usize, path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    if path.starts_with('/') {
+        return Some(normalize_path(path));
+    }
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    let base = if dirfd as isize == AT_FDCWD {
+        inner.cwd.clone()
+    } else {
+        if dirfd >= inner.fd_table.len() {
+            return None;
+        }
+        inner.fd_table[dirfd].as_ref()?.path()?
+    };
+    Some(join_path(base.as_str(), path))
+}
+
+fn decode_open_flags(flags: u32) -> OpenFlags {
+    let mut out = OpenFlags::empty();
+    if (flags & LINUX_O_RDWR) != 0 {
+        out |= OpenFlags::RDWR;
+    } else if (flags & LINUX_O_WRONLY) != 0 {
+        out |= OpenFlags::WRONLY;
+    }
+    if (flags & LINUX_O_CREAT) != 0 {
+        out |= OpenFlags::CREATE;
+    }
+    if (flags & LINUX_O_TRUNC) != 0 {
+        out |= OpenFlags::TRUNC;
+    }
+    if (flags & LINUX_O_DIRECTORY) != 0 {
+        out |= OpenFlags::DIRECTORY;
+    }
+    out
+}
+/// write syscall
+pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_write",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let token = current_user_token();
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    if let Some(file) = &inner.fd_table[fd] {
+        if !file.writable() {
+            return -1;
+        }
+        let file = file.clone();
+        // release current task TCB manually to avoid multi-borrow
+        drop(inner);
+        file.write(UserBuffer::new(translated_byte_buffer(token, buf, len))) as isize
+    } else {
+        -1
+    }
+}
+/// read syscall
+pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_read",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let token = current_user_token();
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    if let Some(file) = &inner.fd_table[fd] {
+        let file = file.clone();
+        if !file.readable() {
+            return -1;
+        }
+        // release current task TCB manually to avoid multi-borrow
+        drop(inner);
+        trace!("kernel: sys_read .. file.read");
+        file.read(UserBuffer::new(translated_byte_buffer(token, buf, len))) as isize
+    } else {
+        -1
+    }
+}
+/// open sys
+pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_open",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let process = current_process();
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    let Some(path) = resolve_path(_dirfd, path.as_str()) else {
+        return -1;
+    };
+    if let Some(inode) = open_file(path.as_str(), decode_open_flags(flags)) {
+        let mut inner = process.inner_exclusive_access();
+        let fd = inner.alloc_fd();
+        inner.fd_table[fd] = Some(inode);
+        fd as isize
+    } else {
+        -1
+    }
+}
+/// close syscall
+pub fn sys_close(fd: usize) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_close",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    if inner.fd_table[fd].is_none() {
+        return -1;
+    }
+    inner.fd_table[fd].take();
+    0
+}
+/// pipe syscall
+pub fn sys_pipe(pipe: *mut u32) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_pipe",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    if pipe.is_null() {
+        return -1;
+    }
+    let process = current_process();
+    let token = current_user_token();
+    let mut inner = process.inner_exclusive_access();
+    let (pipe_read, pipe_write) = make_pipe();
+    let read_fd = inner.alloc_fd();
+    inner.fd_table[read_fd] = Some(pipe_read);
+    let write_fd = inner.alloc_fd();
+    inner.fd_table[write_fd] = Some(pipe_write);
+    *translated_refmut(token, pipe) = read_fd as u32;
+    *translated_refmut(token, unsafe { pipe.add(1) }) = write_fd as u32;
+    0
+}
+/// dup syscall
+pub fn sys_dup(fd: usize) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_dup",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    if inner.fd_table[fd].is_none() {
+        return -1;
+    }
+    let new_fd = inner.alloc_fd();
+    inner.fd_table[new_fd] = Some(Arc::clone(inner.fd_table[fd].as_ref().unwrap()));
+    new_fd as isize
+}
+
+pub fn sys_dup3(old: usize, new: usize) -> isize {
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if old >= inner.fd_table.len() || inner.fd_table[old].is_none() {
+        return -1;
+    }
+    if old == new {
+        return new as isize;
+    }
+    while inner.fd_table.len() <= new {
+        inner.fd_table.push(None);
+    }
+    inner.fd_table[new] = Some(Arc::clone(inner.fd_table[old].as_ref().unwrap()));
+    new as isize
+}
+
+pub fn sys_getcwd(buf: *mut u8, len: usize) -> isize {
+    if len == 0 {
+        return -1;
+    }
+    let cwd = {
+        let process = current_process();
+        let cwd = process.inner_exclusive_access().cwd.clone();
+        cwd
+    };
+    let bytes = cwd.as_bytes();
+    if bytes.len() + 1 > len {
+        return -1;
+    }
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, buf, len);
+    let mut written = 0usize;
+    for b in bytes.iter().copied().chain(core::iter::once(0)) {
+        let mut off = written;
+        for slice in user_buf.iter() {
+            if off < slice.len() {
+                unsafe { (slice.as_ptr() as *mut u8).add(off).write(b) };
+                break;
+            }
+            off -= slice.len();
+        }
+        written += 1;
+    }
+    buf as isize
+}
+
+pub fn sys_chdir(path: *const u8) -> isize {
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
+        return -1;
+    };
+    if open_file(path.as_str(), OpenFlags::DIRECTORY).is_none() {
+        return -1;
+    }
+    current_process().inner_exclusive_access().cwd = path;
+    0
+}
+
+pub fn sys_mkdirat(_dirfd: usize, _path: *const u8, _mode: u32) -> isize {
+    let token = current_user_token();
+    let path = translated_str(token, _path);
+    let Some(path) = resolve_path(_dirfd, path.as_str()) else {
+        return -1;
+    };
+    if mkdir_p(path.as_str()) { 0 } else { -1 }
+}
+
+/// list root directory entries into user buffer as '\n' separated text
+pub fn sys_list_root(buf: *mut u8, len: usize) -> isize {
+    let token = current_user_token();
+    let mut user_buf = translated_byte_buffer(token, buf, len);
+    let mut written = 0usize;
+    for name in list_root_entries().iter() {
+        for &b in name.as_bytes().iter().chain(core::iter::once(&b'\n')) {
+            if written >= len {
+                return written as isize;
+            }
+            let mut offset = written;
+            for slice in user_buf.iter_mut() {
+                if offset < slice.len() {
+                    slice[offset] = b;
+                    break;
+                }
+                offset -= slice.len();
+            }
+            written += 1;
+        }
+    }
+    written as isize
+}
+
+#[repr(C)]
+struct LinuxDirent64Hdr {
+    d_ino: u64,
+    d_off: i64,
+    d_reclen: u16,
+    d_type: u8,
+}
+
+#[repr(C)]
+struct Kstat {
+    st_dev: u64,
+    st_ino: u64,
+    st_mode: u32,
+    st_nlink: u32,
+    st_uid: u32,
+    st_gid: u32,
+    st_rdev: u64,
+    __pad: usize,
+    st_size: isize,
+    st_blksize: u32,
+    __pad2: i32,
+    st_blocks: u64,
+    st_atime_sec: isize,
+    st_atime_nsec: isize,
+    st_mtime_sec: isize,
+    st_mtime_nsec: isize,
+    st_ctime_sec: isize,
+    st_ctime_nsec: isize,
+    __unused: [u32; 2],
+}
+
+pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
+    let token = current_user_token();
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    let Some(file) = &inner.fd_table[fd] else {
+        return -1;
+    };
+    let Some(entries) = file.list_dir() else {
+        return -1;
+    };
+    let user_buf = translated_byte_buffer(token, buf, len);
+    let mut written = 0usize;
+    for (idx, name) in entries.iter().enumerate() {
+        let name_bytes = name.as_bytes();
+        let reclen = size_of::<LinuxDirent64Hdr>() + name_bytes.len() + 1;
+        if written + reclen > len {
+            break;
+        }
+        let hdr = LinuxDirent64Hdr {
+            d_ino: (idx + 1) as u64,
+            d_off: (written + reclen) as i64,
+            d_reclen: reclen as u16,
+            d_type: 8,
+        };
+        let mut raw: [u8; size_of::<LinuxDirent64Hdr>()] = [0; size_of::<LinuxDirent64Hdr>()];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&hdr as *const LinuxDirent64Hdr).cast::<u8>(),
+                raw.as_mut_ptr(),
+                raw.len(),
+            );
+        }
+        let mut data = alloc::vec::Vec::with_capacity(reclen);
+        data.extend_from_slice(&raw);
+        data.extend_from_slice(name_bytes);
+        data.push(0);
+        for (i, b) in data.into_iter().enumerate() {
+            let mut off = written + i;
+            for slice in user_buf.iter() {
+                if off < slice.len() {
+                    unsafe { (slice.as_ptr() as *mut u8).add(off).write(b) };
+                    break;
+                }
+                off -= slice.len();
+            }
+        }
+        written += reclen;
+    }
+    written as isize
+}
+
+/// YOUR JOB: Implement fstat.
+pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
+    let token = current_user_token();
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if _fd >= inner.fd_table.len() || inner.fd_table[_fd].is_none() {
+        return -1;
+    }
+    let file = inner.fd_table[_fd].as_ref().unwrap();
+    let st = Kstat {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode: if file.is_dir() {
+            StatMode::DIR.bits()
+        } else {
+            StatMode::FILE.bits()
+        },
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        __pad: 0,
+        st_size: file.size() as isize,
+        st_blksize: 512,
+        __pad2: 0,
+        st_blocks: 0,
+        st_atime_sec: 0,
+        st_atime_nsec: 0,
+        st_mtime_sec: 0,
+        st_mtime_nsec: 0,
+        st_ctime_sec: 0,
+        st_ctime_nsec: 0,
+        __unused: [0; 2],
+    };
+    let user_buf = translated_byte_buffer(token, _st as *mut u8, size_of::<Kstat>());
+    let mut raw = [0u8; size_of::<Kstat>()];
+    unsafe {
+        core::ptr::copy_nonoverlapping((&st as *const Kstat).cast::<u8>(), raw.as_mut_ptr(), raw.len());
+    }
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= raw.len() {
+            break;
+        }
+        let n = (raw.len() - pos).min(slice.len());
+        unsafe { core::ptr::copy_nonoverlapping(raw[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        pos += n;
+    }
+    0
+}
+
+/// YOUR JOB: Implement linkat.
+pub fn sys_linkat(_old_name: *const u8, _new_name: *const u8) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_linkat NOT IMPLEMENTED",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    -1
+}
+
+/// YOUR JOB: Implement unlinkat.
+pub fn sys_unlinkat(_name: *const u8) -> isize {
+    let token = current_user_token();
+    let path = translated_str(token, _name);
+    let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
+        return -1;
+    };
+    if remove_path(path.as_str()) { 0 } else { -1 }
+}
+
+pub fn sys_mount(
+    _special: *const u8,
+    _dir: *const u8,
+    _fstype: *const u8,
+    _flags: usize,
+    _data: *const u8,
+) -> isize {
+    0
+}
+
+pub fn sys_umount2(_special: *const u8, _flags: usize) -> isize {
+    0
+}

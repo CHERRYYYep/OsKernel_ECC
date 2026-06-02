@@ -1,0 +1,462 @@
+use crate::{
+    fs::{open_file, OpenFlags},
+    mm::{translated_byte_buffer, translated_ref, translated_refmut, translated_str, MapPermission, VirtAddr},
+    task::{
+        current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
+        suspend_current_and_run_next, SignalFlags,
+    },
+    timer::get_time_us,
+};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
+use core::mem::size_of;
+use super::sync::sys_sleep;
+use xmas_elf::ElfFile;
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct TimeVal {
+    pub sec: usize,
+    pub usec: usize,
+}
+
+#[repr(C)]
+pub struct Tms {
+    pub tms_utime: isize,
+    pub tms_stime: isize,
+    pub tms_cutime: isize,
+    pub tms_cstime: isize,
+}
+
+/// exit syscall
+///
+/// exit the current task and run the next task in task list
+pub fn sys_exit(exit_code: i32) -> ! {
+    trace!(
+        "kernel:pid[{}] sys_exit",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    exit_current_and_run_next(exit_code);
+    panic!("Unreachable in sys_exit!");
+}
+/// yield syscall
+pub fn sys_yield() -> isize {
+    //trace!("kernel: sys_yield");
+    suspend_current_and_run_next();
+    0
+}
+/// getpid syscall
+pub fn sys_getpid() -> isize {
+    trace!(
+        "kernel: sys_getpid pid:{}",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    current_task().unwrap().process.upgrade().unwrap().getpid() as isize
+}
+pub fn sys_getppid() -> isize {
+    let proc = current_process();
+    let inner = proc.inner_exclusive_access();
+    if let Some(parent) = &inner.parent {
+        if let Some(p) = parent.upgrade() {
+            let pid = p.getpid();
+            return if pid == 0 { 1 } else { pid as isize };
+        }
+    }
+    1
+}
+/// fork child process syscall
+#[allow(dead_code)]
+pub fn sys_fork() -> isize {
+    trace!(
+        "kernel:pid[{}] sys_fork",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let current_process = current_process();
+    let new_process = current_process.fork();
+    let new_pid = new_process.getpid();
+    // modify trap context of new_task, because it returns immediately after switching
+    let new_process_inner = new_process.inner_exclusive_access();
+    let task = new_process_inner.tasks[0].as_ref().unwrap();
+    let trap_cx = task.inner_exclusive_access().get_trap_cx();
+    // we do not have to move to next instruction since we have done it before
+    // for child process, fork returns 0
+    trap_cx.x[10] = 0;
+    new_pid as isize
+}
+
+pub fn sys_clone(_flags: usize, user_stack: usize) -> isize {
+    let current_process = current_process();
+    let new_process = current_process.fork();
+    let new_pid = new_process.getpid();
+    let new_process_inner = new_process.inner_exclusive_access();
+    let task = new_process_inner.tasks[0].as_ref().unwrap();
+    let trap_cx = task.inner_exclusive_access().get_trap_cx();
+    trap_cx.x[10] = 0;
+    if user_stack != 0 {
+        trap_cx.x[2] = user_stack;
+    }
+    new_pid as isize
+}
+/// exec syscall
+pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_exec",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let token = current_user_token();
+    let raw_path = translated_str(token, path);
+    let path = if raw_path.starts_with('/') {
+        raw_path
+    } else {
+        let cwd = current_process().inner_exclusive_access().cwd.clone();
+        if cwd == "/" {
+            format!("/{}", raw_path)
+        } else {
+            format!("{}/{}", cwd, raw_path)
+        }
+    };
+    let mut args_vec: Vec<String> = Vec::new();
+    loop {
+        let arg_str_ptr = *translated_ref(token, args);
+        if arg_str_ptr == 0 {
+            break;
+        }
+        args_vec.push(translated_str(token, arg_str_ptr as *const u8));
+        unsafe {
+            args = args.add(1);
+        }
+    }
+    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+        let all_data = app_inode.read_all();
+        if ElfFile::new(all_data.as_slice()).is_err() {
+            return -1;
+        }
+        let process = current_process();
+        let argc = args_vec.len();
+        process.exec(all_data.as_slice(), args_vec);
+        // return argc because cx.x[10] will be covered with it later
+        argc as isize
+    } else {
+        -1
+    }
+}
+
+/// waitpid syscall
+///
+/// If there is not a child process whose pid is same as given, return -1.
+/// Else if there is a child process but it is still running, return -2.
+pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
+    //trace!("kernel: sys_waitpid");
+    let process = current_process();
+    // find a child process
+
+    let mut inner = process.inner_exclusive_access();
+    if !inner
+        .children
+        .iter()
+        .any(|p| pid == -1 || pid as usize == p.getpid())
+    {
+        return -1;
+        // ---- release current PCB
+    }
+    let pair = inner.children.iter().enumerate().find(|(_, p)| {
+        // ++++ temporarily access child PCB exclusively
+        p.inner_exclusive_access().is_zombie && (pid == -1 || pid as usize == p.getpid())
+        // ++++ release child PCB
+    });
+    if let Some((idx, _)) = pair {
+        let child = inner.children.remove(idx);
+        // confirm that child will be deallocated after being removed from children list
+        assert_eq!(Arc::strong_count(&child), 1);
+        let found_pid = child.getpid();
+        // ++++ temporarily access child PCB exclusively
+        let exit_code = child.inner_exclusive_access().exit_code;
+        // ++++ release child PCB
+        *translated_refmut(inner.memory_set.token(), exit_code_ptr) = exit_code << 8;
+        found_pid as isize
+    } else {
+        -2
+    }
+    // ---- release current PCB automatically
+}
+
+/// kill syscall
+pub fn sys_kill(pid: usize, signal: u32) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_kill",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    if let Some(process) = pid2process(pid) {
+        if let Some(flag) = SignalFlags::from_bits(signal) {
+            process.inner_exclusive_access().signals |= flag;
+            0
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// get_time syscall
+///
+/// YOUR JOB: get time with second and microsecond
+/// HINT: You might reimplement it with virtual memory management.
+/// HINT: What if [`TimeVal`] is splitted by two pages ?
+pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+    let us = get_time_us();
+    let tv = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let mut raw = [0u8; size_of::<TimeVal>()];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&tv as *const TimeVal).cast::<u8>(),
+            raw.as_mut_ptr(),
+            raw.len(),
+        );
+    }
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, _ts as *mut u8, raw.len());
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= raw.len() {
+            break;
+        }
+        let n = (raw.len() - pos).min(slice.len());
+        unsafe { core::ptr::copy_nonoverlapping(raw[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        pos += n;
+    }
+    0
+}
+
+/// mmap syscall
+pub fn sys_mmap(_start: usize, _len: usize, _port: usize, _flags: usize, fd: usize, _off: usize) -> isize {
+    if _len == 0 {
+        return -1;
+    }
+    let mut perm = MapPermission::U;
+    if (_port & 0x1) != 0 {
+        perm |= MapPermission::R;
+    }
+    if (_port & 0x2) != 0 {
+        perm |= MapPermission::W;
+    }
+    if (_port & 0x4) != 0 {
+        perm |= MapPermission::X;
+    }
+    if perm == MapPermission::U {
+        return -1;
+    }
+    let process = current_process();
+    let file_data = {
+        let inner = process.inner_exclusive_access();
+        if fd < inner.fd_table.len() {
+            inner.fd_table[fd].as_ref().map(|f| f.snapshot())
+        } else {
+            None
+        }
+    };
+    let start = {
+        let mut inner = process.inner_exclusive_access();
+        let start = if _start == 0 {
+            let base = inner.next_mmap;
+            inner.next_mmap = (base + _len + 0xfff) & !0xfff;
+            base
+        } else {
+            _start & !0xfff
+        };
+        let end = (start + _len + 0xfff) & !0xfff;
+        inner
+            .memory_set
+            .insert_framed_area(VirtAddr::from(start), VirtAddr::from(end), perm);
+        start
+    };
+    if let Some(data) = file_data {
+        let token = current_user_token();
+        let user_buf = translated_byte_buffer(token, start as *mut u8, _len);
+        let mut pos = 0usize;
+        for slice in user_buf.iter() {
+            if pos >= _len {
+                break;
+            }
+            let remaining = _len - pos;
+            let n = remaining.min(slice.len());
+            let filled = (data.len().saturating_sub(pos)).min(n);
+            if filled > 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data[pos..pos + filled].as_ptr(),
+                        slice.as_ptr() as *mut u8,
+                        filled,
+                    );
+                }
+            }
+            if filled < n {
+                unsafe {
+                    core::ptr::write_bytes((slice.as_ptr() as *mut u8).add(filled), 0, n - filled);
+                }
+            }
+            pos += n;
+        }
+    }
+    start as isize
+}
+
+/// munmap syscall
+///
+/// YOUR JOB: Implement munmap.
+pub fn sys_munmap(_start: usize, _len: usize) -> isize {
+    if _start & 0xfff != 0 || _len == 0 {
+        return -1;
+    }
+    let process = current_process();
+    process
+        .inner_exclusive_access()
+        .memory_set
+        .remove_area_with_start_vpn(VirtAddr::from(_start).floor());
+    0
+}
+
+/// Linux `brk`-like syscall used by the competition tests.
+pub fn sys_sbrk(addr: i32) -> isize {
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    let old_brk = inner.program_brk;
+    let heap_bottom = inner.heap_bottom;
+    if addr == 0 {
+        return old_brk as isize;
+    }
+    let new_brk = addr as usize;
+    if new_brk < heap_bottom {
+        return -1;
+    }
+    if new_brk > old_brk {
+        if old_brk == heap_bottom {
+            inner.memory_set.insert_framed_area(
+                VirtAddr::from(heap_bottom),
+                VirtAddr::from(new_brk),
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            );
+        } else {
+            if !inner
+                .memory_set
+                .append_to(VirtAddr::from(heap_bottom), VirtAddr::from(new_brk))
+            {
+                return -1;
+            }
+        }
+        inner.program_brk = new_brk;
+        new_brk as isize
+    } else {
+        if !inner
+            .memory_set
+            .shrink_to(VirtAddr::from(heap_bottom), VirtAddr::from(new_brk))
+        {
+            return -1;
+        }
+        inner.program_brk = new_brk;
+        new_brk as isize
+    }
+}
+
+/// spawn syscall
+/// YOUR JOB: Implement spawn.
+/// HINT: fork + exec =/= spawn
+pub fn sys_spawn(_path: *const u8) -> isize {
+    let token = current_user_token();
+    let path = translated_str(token, _path);
+    let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+        return -1;
+    };
+    let all_data = app_inode.read_all();
+    let current = current_process();
+    let child = current.fork();
+    let pid = child.getpid();
+    child.exec(all_data.as_slice(), Vec::new());
+    pid as isize
+}
+
+/// set priority syscall
+///
+/// YOUR JOB: Set task priority
+pub fn sys_set_priority(_prio: isize) -> isize {
+    if _prio < 2 {
+        -1
+    } else {
+        _prio
+    }
+}
+
+pub fn sys_nanosleep(req: *const usize, _rem: *mut usize) -> isize {
+    if req.is_null() {
+        return 0;
+    }
+    let token = current_user_token();
+    let sec = *translated_ref(token, req);
+    let nsec = *translated_ref(token, unsafe { req.add(1) });
+    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+    sys_sleep(ms)
+}
+
+pub fn sys_times(buf: *mut usize) -> isize {
+    if buf == 0 as *mut usize {
+        return -1;
+    }
+    let ticks = get_time_us() as isize;
+    let t = Tms {
+        tms_utime: ticks,
+        tms_stime: 0,
+        tms_cutime: 0,
+        tms_cstime: 0,
+    };
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, buf as *mut u8, size_of::<Tms>());
+    let mut raw = [0u8; size_of::<Tms>()];
+    unsafe {
+        core::ptr::copy_nonoverlapping((&t as *const Tms).cast::<u8>(), raw.as_mut_ptr(), raw.len());
+    }
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= raw.len() {
+            break;
+        }
+        let n = (raw.len() - pos).min(slice.len());
+        unsafe { core::ptr::copy_nonoverlapping(raw[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        pos += n;
+    }
+    ticks
+}
+
+pub fn sys_uname(buf: *mut u8) -> isize {
+    if buf.is_null() {
+        return -1;
+    }
+    // struct utsname: 6 fields x 65 bytes
+    let mut out = [0u8; 390];
+    let fields: [&[u8]; 6] = [
+        b"rCore\0",
+        b"rCore\0",
+        b"0.1\0",
+        b"0.1\0",
+        b"riscv64\0",
+        b"local\0",
+    ];
+    for (i, field) in fields.iter().enumerate() {
+        let start = i * 65;
+        let n = field.len().min(65);
+        out[start..start + n].copy_from_slice(&field[..n]);
+    }
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, buf, out.len());
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= out.len() {
+            break;
+        }
+        let n = (out.len() - pos).min(slice.len());
+        unsafe { core::ptr::copy_nonoverlapping(out[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        pos += n;
+    }
+    0
+}

@@ -1,0 +1,484 @@
+use super::File;
+use crate::drivers::BLOCK_DEVICE;
+use crate::fs::ext4;
+use crate::mm::UserBuffer;
+use crate::sync::UPSafeCell;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use bitflags::*;
+use easy_fs::{EasyFileSystem, Inode};
+use lazy_static::*;
+
+#[derive(Clone)]
+enum InodeBackend {
+    EasyFs(Arc<Inode>),
+    Ext4File(Vec<u8>),
+    MemFile(String),
+    Dir(String),
+}
+
+/// inode in memory
+pub struct OSInode {
+    readable: bool,
+    writable: bool,
+    inner: UPSafeCell<OSInodeInner>,
+}
+
+/// inner of inode in memory
+pub struct OSInodeInner {
+    offset: usize,
+    backend: InodeBackend,
+}
+
+lazy_static! {
+    pub static ref ROOT_INODE: Option<Arc<Inode>> = BLOCK_DEVICE.as_ref().map(|device| {
+        let efs = EasyFileSystem::open(device.clone());
+        Arc::new(EasyFileSystem::root_inode(&efs))
+    });
+    static ref MEM_FILES: UPSafeCell<BTreeMap<String, Vec<u8>>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref MEM_DIRS: UPSafeCell<BTreeSet<String>> = unsafe {
+        let mut dirs = BTreeSet::new();
+        dirs.insert(String::from("/"));
+        dirs.insert(String::from("/basic"));
+        dirs.insert(String::from("/basic/mnt"));
+        UPSafeCell::new(dirs)
+    };
+}
+
+fn canonicalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+fn mem_parent_exists(path: &str) -> bool {
+    let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+    let parent = if parent.is_empty() { "/" } else { parent };
+    dir_exists(parent)
+}
+
+fn mem_file_exists(path: &str) -> bool {
+    MEM_FILES.exclusive_access().contains_key(path)
+}
+
+fn dir_exists(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    MEM_DIRS.exclusive_access().contains(&path)
+}
+
+fn ext4_dir_entries(path: &str) -> Option<Vec<String>> {
+    ext4::ext4_list_dir(path)
+}
+
+fn mem_dir_entries(path: &str) -> Vec<String> {
+    let path = canonicalize_path(path);
+    let prefix = if path == "/" {
+        String::from("/")
+    } else {
+        let mut s = path.clone();
+        s.push('/');
+        s
+    };
+    let mut out = BTreeSet::new();
+    for key in MEM_DIRS.exclusive_access().iter() {
+        if let Some(rest) = key.strip_prefix(prefix.as_str()) {
+            if !rest.is_empty() && !rest.contains('/') {
+                out.insert(rest.to_string());
+            }
+        }
+    }
+    for key in MEM_FILES.exclusive_access().keys() {
+        if let Some(rest) = key.strip_prefix(prefix.as_str()) {
+            if !rest.is_empty() && !rest.contains('/') {
+                out.insert(rest.to_string());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn read_mem_file(path: &str) -> Option<Vec<u8>> {
+    MEM_FILES.exclusive_access().get(path).cloned()
+}
+
+fn write_mem_file(path: &str, offset: usize, data: &[u8]) -> usize {
+    let mut files = MEM_FILES.exclusive_access();
+    let content = files.entry(path.to_string()).or_insert_with(Vec::new);
+    let end = offset + data.len();
+    if content.len() < end {
+        content.resize(end, 0);
+    }
+    content[offset..end].copy_from_slice(data);
+    data.len()
+}
+
+impl OSInode {
+    fn new_with_backend(readable: bool, writable: bool, backend: InodeBackend) -> Self {
+        Self {
+            readable,
+            writable,
+            inner: unsafe { UPSafeCell::new(OSInodeInner { offset: 0, backend }) },
+        }
+    }
+
+    /// create a new easy-fs backed inode
+    pub fn new(readable: bool, writable: bool, inode: Arc<Inode>) -> Self {
+        trace!("kernel: OSInode::new");
+        Self::new_with_backend(readable, writable, InodeBackend::EasyFs(inode))
+    }
+
+    /// create a read-only ext4-backed pseudo inode
+    pub fn new_ext4(data: Vec<u8>) -> Self {
+        Self::new_with_backend(true, false, InodeBackend::Ext4File(data))
+    }
+
+    /// Create a directory-like inode backed by either ext4 or the in-memory overlay.
+    pub fn new_dir(path: String) -> Self {
+        Self::new_with_backend(true, false, InodeBackend::Dir(path))
+    }
+
+    /// Create a regular file inode backed by the in-memory overlay.
+    pub fn new_memfile(path: String, readable: bool, writable: bool) -> Self {
+        Self::new_with_backend(readable, writable, InodeBackend::MemFile(path))
+    }
+
+    /// read all data from the inode in memory
+    pub fn read_all(&self) -> Vec<u8> {
+        trace!("kernel: OSInode::read_all");
+        let mut inner = self.inner.exclusive_access();
+        let mut offset = inner.offset;
+        let out = match inner.backend.clone() {
+            InodeBackend::Ext4File(data) => data.clone(),
+            InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
+            InodeBackend::Dir(_) => Vec::new(),
+            InodeBackend::EasyFs(inode) => {
+                let mut buffer: Vec<u8> = Vec::with_capacity(512);
+                buffer.resize(512, 0);
+                let mut v: Vec<u8> = Vec::new();
+                loop {
+                    let len = inode.read_at(offset, &mut buffer);
+                    if len == 0 {
+                        break;
+                    }
+                    offset += len;
+                    v.extend_from_slice(&buffer[..len]);
+                }
+                v
+            }
+        };
+        inner.offset = offset;
+        out
+    }
+}
+
+/// List all apps in the root directory
+pub fn list_apps() {
+    println!("/**** APPS ****");
+    if let Some(root) = ROOT_INODE.as_ref() {
+        for app in root.ls() {
+            println!("{}", app);
+        }
+    }
+    println!("**************/");
+}
+
+/// List all entries in root directory.
+pub fn list_root_entries() -> Vec<String> {
+    if let Some(v) = ext4::ext4_list_root() {
+        v
+    } else {
+        ROOT_INODE
+            .as_ref()
+            .map(|root| root.ls())
+            .unwrap_or_default()
+    }
+}
+
+bitflags! {
+    /// Internal open flags used by the kernel.
+    pub struct OpenFlags: u32 {
+        /// Read-only open.
+        const RDONLY = 0;
+        /// Write-only open.
+        const WRONLY = 1 << 0;
+        /// Read-write open.
+        const RDWR = 1 << 1;
+        /// Create the file if it does not exist.
+        const CREATE = 1 << 9;
+        /// Truncate the file to zero length.
+        const TRUNC = 1 << 10;
+        /// Require the target to be a directory.
+        const DIRECTORY = 1 << 11;
+    }
+}
+
+impl OpenFlags {
+    /// Return (readable, writable)
+    pub fn read_write(&self) -> (bool, bool) {
+        if self.is_empty() {
+            (true, false)
+        } else if self.contains(Self::WRONLY) {
+            (false, true)
+        } else {
+            (true, true)
+        }
+    }
+}
+
+/// Open a file or directory by canonical absolute path.
+pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
+    let name = canonicalize_path(name);
+    trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
+    let (readable, writable) = flags.read_write();
+
+    if flags.contains(OpenFlags::DIRECTORY) || dir_exists(name.as_str()) {
+        if dir_exists(name.as_str()) {
+            return Some(Arc::new(OSInode::new_dir(name)));
+        }
+    }
+
+    if flags == OpenFlags::RDONLY {
+        if let Some(data) = ext4::ext4_read_file(name.as_str()) {
+            return Some(Arc::new(OSInode::new_ext4(data)));
+        }
+    }
+
+    if mem_file_exists(name.as_str()) {
+        if flags.contains(OpenFlags::TRUNC) {
+            MEM_FILES
+                .exclusive_access()
+                .insert(name.clone(), Vec::new());
+        }
+        return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
+    }
+
+    if flags.contains(OpenFlags::CREATE) && mem_parent_exists(name.as_str()) {
+        MEM_FILES
+            .exclusive_access()
+            .entry(name.clone())
+            .or_insert_with(Vec::new);
+        return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
+    }
+
+    // fallback to easy-fs only for local helper artifacts like ch8b_initproc
+    let local_name = name.trim_start_matches('/');
+    ROOT_INODE.as_ref().and_then(|root| root.find(local_name)).map(|inode| {
+        if flags.contains(OpenFlags::TRUNC) {
+            inode.clear();
+        }
+        Arc::new(OSInode::new(readable, writable, inode))
+    })
+}
+
+/// Create a directory in the in-memory overlay if its parent exists.
+pub fn mkdir_p(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    if path == "/" || dir_exists(path.as_str()) {
+        return true;
+    }
+    if !mem_parent_exists(path.as_str()) {
+        return false;
+    }
+    MEM_DIRS.exclusive_access().insert(path);
+    true
+}
+
+/// Remove a file or directory from the in-memory overlay.
+pub fn remove_path(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    if MEM_FILES.exclusive_access().remove(path.as_str()).is_some() {
+        return true;
+    }
+    MEM_DIRS.exclusive_access().remove(path.as_str())
+}
+
+impl File for OSInode {
+    fn readable(&self) -> bool {
+        self.readable
+    }
+
+    fn writable(&self) -> bool {
+        self.writable
+    }
+
+    fn read(&self, mut buf: UserBuffer) -> usize {
+        trace!("kernel: OSInode::read");
+        let mut inner = self.inner.exclusive_access();
+        let backend = inner.backend.clone();
+        let mut offset = inner.offset;
+        let total = match backend {
+            InodeBackend::Ext4File(data) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter_mut() {
+                    if offset >= data.len() {
+                        break;
+                    }
+                    let n = (data.len() - offset).min(slice.len());
+                    slice[..n].copy_from_slice(&data[offset..offset + n]);
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+            InodeBackend::MemFile(path) => {
+                let data = read_mem_file(path.as_str()).unwrap_or_default();
+                let mut total = 0usize;
+                for slice in buf.buffers.iter_mut() {
+                    if offset >= data.len() {
+                        break;
+                    }
+                    let n = (data.len() - offset).min(slice.len());
+                    slice[..n].copy_from_slice(&data[offset..offset + n]);
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+            InodeBackend::Dir(_) => 0,
+            InodeBackend::EasyFs(inode) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter_mut() {
+                    let n = inode.read_at(offset, *slice);
+                    if n == 0 {
+                        break;
+                    }
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+        };
+        inner.offset = offset;
+        total
+    }
+
+    fn write(&self, buf: UserBuffer) -> usize {
+        trace!("kernel: OSInode::write");
+        let mut inner = self.inner.exclusive_access();
+        let backend = inner.backend.clone();
+        let mut offset = inner.offset;
+        let total = match backend {
+            InodeBackend::MemFile(path) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter() {
+                    let n = write_mem_file(path.as_str(), offset, slice);
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+            InodeBackend::EasyFs(inode) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter() {
+                    let n = inode.write_at(offset, *slice);
+                    assert_eq!(n, slice.len());
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+            InodeBackend::Ext4File(_) | InodeBackend::Dir(_) => 0,
+        };
+        inner.offset = offset;
+        total
+    }
+
+    fn list_dir(&self) -> Option<Vec<String>> {
+        let inner = self.inner.exclusive_access();
+        let path = match &inner.backend {
+            InodeBackend::Dir(path) => path.clone(),
+            _ => return None,
+        };
+        drop(inner);
+
+        let mut out = BTreeSet::new();
+        if let Some(entries) = ext4_dir_entries(path.as_str()) {
+            for entry in entries {
+                out.insert(entry);
+            }
+        }
+        for entry in mem_dir_entries(path.as_str()) {
+            out.insert(entry);
+        }
+        Some(out.into_iter().collect())
+    }
+
+    fn path(&self) -> Option<String> {
+        let inner = self.inner.exclusive_access();
+        match &inner.backend {
+            InodeBackend::Dir(path) | InodeBackend::MemFile(path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        let inner = self.inner.exclusive_access();
+        matches!(inner.backend, InodeBackend::Dir(_))
+    }
+
+    fn size(&self) -> usize {
+        let inner = self.inner.exclusive_access();
+        match inner.backend.clone() {
+            InodeBackend::Ext4File(data) => data.len(),
+            InodeBackend::MemFile(path) => read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0),
+            InodeBackend::Dir(_) => 0,
+            InodeBackend::EasyFs(inode) => {
+                let mut offset = 0usize;
+                let mut total = 0usize;
+                let mut buffer = [0u8; 512];
+                loop {
+                    let n = inode.read_at(offset, &mut buffer);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    offset += n;
+                }
+                total
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let inner = self.inner.exclusive_access();
+        match inner.backend.clone() {
+            InodeBackend::Ext4File(data) => data,
+            InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
+            InodeBackend::Dir(_) => Vec::new(),
+            InodeBackend::EasyFs(inode) => {
+                let mut offset = 0usize;
+                let mut total = Vec::new();
+                let mut buffer = [0u8; 512];
+                loop {
+                    let n = inode.read_at(offset, &mut buffer);
+                    if n == 0 {
+                        break;
+                    }
+                    total.extend_from_slice(&buffer[..n]);
+                    offset += n;
+                }
+                total
+            }
+        }
+    }
+}
