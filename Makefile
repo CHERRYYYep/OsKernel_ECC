@@ -10,6 +10,8 @@ KERNEL_ELF := $(ROOT_DIR)target/$(TARGET)/$(MODE)/os
 KERNEL_RV := $(ROOT_DIR)kernel-rv
 KERNEL_LA := $(ROOT_DIR)kernel-la
 LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
+CARGO := $(HOME)/.rustup/toolchains/nightly-2024-05-02-x86_64-unknown-linux-gnu/bin/cargo
+RUSTC := $(HOME)/.rustup/toolchains/nightly-2024-05-02-x86_64-unknown-linux-gnu/bin/rustc
 export CARGO_BUILD_TARGET := $(TARGET)
 export CARGO_TARGET_DIR := $(ROOT_DIR)target
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
@@ -22,7 +24,7 @@ build: kernel
 
 kernel:
 	@echo Platform: qemu
-	@cargo build \
+	@RUSTC='$(RUSTC)' $(CARGO) build \
 		--manifest-path $(OS_DIR)/Cargo.toml \
 		--release \
 		--locked
@@ -41,5 +43,5 @@ disk-img-optional:
 	fi
 
 clean:
-	@cargo clean --manifest-path $(OS_DIR)/Cargo.toml
+	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
 	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(ROOT_DIR)disk.img
