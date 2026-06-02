@@ -10,7 +10,9 @@ KERNEL_ELF := $(ROOT_DIR)target/$(TARGET)/$(MODE)/os
 KERNEL_RV := $(ROOT_DIR)kernel-rv
 KERNEL_LA := $(ROOT_DIR)kernel-la
 LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
-RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
+export CARGO_BUILD_TARGET := $(TARGET)
+export CARGO_TARGET_DIR := $(ROOT_DIR)target
+export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 
 .PHONY: all build kernel kernel-rv kernel-la disk-img-optional clean
 
@@ -20,11 +22,9 @@ build: kernel
 
 kernel:
 	@echo Platform: qemu
-	@RUSTFLAGS='$(RUSTFLAGS)' cargo build \
+	@cargo build \
 		--manifest-path $(OS_DIR)/Cargo.toml \
 		--release \
-		--target $(TARGET) \
-		--target-dir $(ROOT_DIR)target \
 		--locked
 
 kernel-rv: kernel

@@ -337,6 +337,9 @@ struct Kstat {
 }
 
 pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
+    if buf.is_null() || len == 0 {
+        return -1;
+    }
     let token = current_user_token();
     let process = current_process();
     let inner = process.inner_exclusive_access();
@@ -349,18 +352,18 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
     let Some(entries) = file.list_dir() else {
         return -1;
     };
-    let user_buf = translated_byte_buffer(token, buf, len);
-    let mut written = 0usize;
+    let mut kbuf = alloc::vec::Vec::new();
     for (idx, name) in entries.iter().enumerate() {
         let name_bytes = name.as_bytes();
         let reclen = size_of::<LinuxDirent64Hdr>() + name_bytes.len() + 1;
-        if written + reclen > len {
+        let padded_reclen = (reclen + 7) & !7;
+        if kbuf.len() + padded_reclen > len {
             break;
         }
         let hdr = LinuxDirent64Hdr {
             d_ino: (idx + 1) as u64,
-            d_off: (written + reclen) as i64,
-            d_reclen: reclen as u16,
+            d_off: (kbuf.len() + padded_reclen) as i64,
+            d_reclen: padded_reclen as u16,
             d_type: 8,
         };
         let mut raw: [u8; size_of::<LinuxDirent64Hdr>()] = [0; size_of::<LinuxDirent64Hdr>()];
@@ -371,23 +374,34 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
                 raw.len(),
             );
         }
-        let mut data = alloc::vec::Vec::with_capacity(reclen);
-        data.extend_from_slice(&raw);
-        data.extend_from_slice(name_bytes);
-        data.push(0);
-        for (i, b) in data.into_iter().enumerate() {
-            let mut off = written + i;
-            for slice in user_buf.iter() {
-                if off < slice.len() {
-                    unsafe { (slice.as_ptr() as *mut u8).add(off).write(b) };
-                    break;
-                }
-                off -= slice.len();
-            }
+        kbuf.extend_from_slice(&raw);
+        kbuf.extend_from_slice(name_bytes);
+        kbuf.push(0);
+        if padded_reclen > reclen {
+            kbuf.resize(kbuf.len() + (padded_reclen - reclen), 0);
         }
-        written += reclen;
     }
-    written as isize
+    let user_buf = translated_byte_buffer(token, buf, kbuf.len());
+    let copied: usize = user_buf.iter().map(|s| s.len()).sum();
+    if copied < kbuf.len() {
+        return -1;
+    }
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= kbuf.len() {
+            break;
+        }
+        let n = (kbuf.len() - pos).min(slice.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                kbuf[pos..pos + n].as_ptr(),
+                slice.as_ptr() as *mut u8,
+                n,
+            );
+        }
+        pos += n;
+    }
+    kbuf.len() as isize
 }
 
 /// YOUR JOB: Implement fstat.
