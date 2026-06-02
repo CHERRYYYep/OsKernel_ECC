@@ -4,7 +4,6 @@ MODE := release
 KERNEL_ELF := target/$(TARGET)/$(MODE)/os
 KERNEL_BIN := $(KERNEL_ELF).bin
 DISASM_TMP := target/$(TARGET)/$(MODE)/asm
-OUT_DIR ?= /home/cherry/testsuits-for-oskernel
 FS_IMG ?= disk.img
 OFFLINE :=
 
@@ -95,22 +94,17 @@ gdbclient:
 	@riscv64-unknown-elf-gdb -ex 'file $(KERNEL_ELF)' -ex 'set arch riscv:rv64' -ex 'target remote localhost:1234'
 
 kernel-rv: kernel
-	@mkdir -p $(OUT_DIR)
 	@cp $(KERNEL_ELF) kernel-rv
-	@cp $(KERNEL_ELF) $(OUT_DIR)/kernel-rv
 
 kernel-la: kernel
-	@mkdir -p $(OUT_DIR)
 	@cp $(KERNEL_ELF) kernel-la
-	@cp $(KERNEL_ELF) $(OUT_DIR)/kernel-la
 
 disk-img-optional:
-	@mkdir -p $(OUT_DIR)
 	@if [ -e "$(FS_IMG)" ]; then \
 		if [ "$(FS_IMG)" = "disk.img" ]; then \
-			cp "$(FS_IMG)" $(OUT_DIR)/disk.img; \
+			:; \
 		else \
-			cp "$(FS_IMG)" disk.img && cp "$(FS_IMG)" $(OUT_DIR)/disk.img; \
+			cp "$(FS_IMG)" disk.img; \
 		fi; \
 	else \
 		echo "skip disk.img: optional image not built"; \
