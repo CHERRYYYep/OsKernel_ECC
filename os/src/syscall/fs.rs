@@ -405,17 +405,32 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
 }
 
 /// YOUR JOB: Implement fstat.
-pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
+pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
+    if st_ptr.is_null() {
+        return -1;
+    }
     let token = current_user_token();
     let process = current_process();
     let inner = process.inner_exclusive_access();
-    if _fd >= inner.fd_table.len() || inner.fd_table[_fd].is_none() {
+    if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
         return -1;
     }
-    let file = inner.fd_table[_fd].as_ref().unwrap();
-    let st = Kstat {
-        st_dev: 0,
-        st_ino: 0,
+    let file = Arc::clone(inner.fd_table[fd].as_ref().unwrap());
+    drop(inner);
+
+    let path = file.path();
+    let ino = path
+        .as_ref()
+        .map(|path| {
+            path.as_bytes()
+                .iter()
+                .fold(1u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(*byte as u64))
+        })
+        .unwrap_or(fd as u64 + 1);
+    let size = file.size() as isize;
+    let kstat = Kstat {
+        st_dev: 1,
+        st_ino: ino,
         st_mode: if file.is_dir() {
             StatMode::DIR.bits()
         } else {
@@ -426,10 +441,10 @@ pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
         st_gid: 0,
         st_rdev: 0,
         __pad: 0,
-        st_size: file.size() as isize,
+        st_size: size,
         st_blksize: 512,
         __pad2: 0,
-        st_blocks: 0,
+        st_blocks: ((size.max(0) as u64) + 511) / 512,
         st_atime_sec: 0,
         st_atime_nsec: 0,
         st_mtime_sec: 0,
@@ -438,10 +453,14 @@ pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
         st_ctime_nsec: 0,
         __unused: [0; 2],
     };
-    let user_buf = translated_byte_buffer(token, _st as *mut u8, size_of::<Kstat>());
+    let user_buf = translated_byte_buffer(token, st_ptr as *mut u8, size_of::<Kstat>());
+    let copied: usize = user_buf.iter().map(|slice| slice.len()).sum();
+    if copied < size_of::<Kstat>() {
+        return -1;
+    }
     let mut raw = [0u8; size_of::<Kstat>()];
     unsafe {
-        core::ptr::copy_nonoverlapping((&st as *const Kstat).cast::<u8>(), raw.as_mut_ptr(), raw.len());
+        core::ptr::copy_nonoverlapping((&kstat as *const Kstat).cast::<u8>(), raw.as_mut_ptr(), raw.len());
     }
     let mut pos = 0usize;
     for slice in user_buf.iter() {
@@ -449,10 +468,12 @@ pub fn sys_fstat(_fd: usize, _st: *mut Stat) -> isize {
             break;
         }
         let n = (raw.len() - pos).min(slice.len());
-        unsafe { core::ptr::copy_nonoverlapping(raw[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(raw[pos..pos + n].as_ptr(), slice.as_ptr() as *mut u8, n)
+        };
         pos += n;
     }
-    0
+    if pos == raw.len() { 0 } else { -1 }
 }
 
 /// YOUR JOB: Implement linkat.

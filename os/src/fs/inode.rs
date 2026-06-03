@@ -251,8 +251,8 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     let (readable, writable) = flags.read_write();
 
-    if flags.contains(OpenFlags::DIRECTORY) || dir_exists(name.as_str()) {
-        if dir_exists(name.as_str()) {
+    if flags.contains(OpenFlags::DIRECTORY) || dir_exists(name.as_str()) || ext4::ext4_is_dir(name.as_str()) {
+        if dir_exists(name.as_str()) || ext4::ext4_is_dir(name.as_str()) {
             return Some(Arc::new(OSInode::new_dir(name)));
         }
     }

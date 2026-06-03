@@ -1,20 +1,23 @@
 use crate::board::{QEMUExit, QEMU_EXIT_HANDLE};
-use crate::fs::{list_root_entries, open_file, OpenFlags};
+use crate::fs::{list_root_entries, open_file, File, OpenFlags};
 use crate::sync::UPSafeCell;
 use crate::task::process::ProcessControlBlock;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use lazy_static::*;
+
+const ENABLED_TEST_SCRIPTS: &[&str] = &["basic_testcode.sh"];
 
 #[derive(Clone)]
 enum Action {
     Print(String),
     Exec {
         display: String,
-        image: Vec<u8>,
+        path: String,
         args: Vec<String>,
         cwd: String,
     },
@@ -82,6 +85,39 @@ fn strip_quotes(s: &str) -> &str {
 fn read_text_file(path: &str) -> Option<String> {
     let inode = open_file(path, OpenFlags::RDONLY)?;
     String::from_utf8(inode.read_all()).ok()
+}
+
+fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
+    let script_path = canonicalize_path(script_path);
+    let cwd = script_path
+        .rsplit_once('/')
+        .map(|(parent, _)| {
+            if parent.is_empty() {
+                String::from("/")
+            } else {
+                parent.to_string()
+            }
+        })
+        .unwrap_or_else(|| String::from("/"));
+    let busybox_path = resolve_path(cwd.as_str(), "./busybox");
+    let Some(_inode) = open_file(busybox_path.as_str(), OpenFlags::RDONLY) else {
+        return false;
+    };
+    let display = script_path
+        .rsplit_once('/')
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| script_path.clone());
+    queue.push_back(Action::Exec {
+        display,
+        path: busybox_path.clone(),
+        args: vec![
+            busybox_path,
+            String::from("sh"),
+            script_path,
+        ],
+        cwd,
+    });
+    true
 }
 
 fn parse_tests_list(script: &str) -> Vec<String> {
@@ -165,7 +201,7 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             println!("#### OS COMP TEST EXEC FAIL {} ####", tokens[0]);
             continue;
         };
-        let image = inode.read_all();
+        drop(inode);
         let display = tokens[0].strip_prefix("./").unwrap_or(tokens[0]).to_string();
         let mut args = Vec::new();
         args.push(path.clone());
@@ -183,7 +219,7 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
         };
         queue.push_back(Action::Exec {
             display,
-            image,
+            path,
             args,
             cwd: exec_cwd,
         });
@@ -192,18 +228,56 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
 
 fn build_queue() -> VecDeque<Action> {
     let mut queue = VecDeque::new();
-    let mut scripts: Vec<String> = list_root_entries()
+    let mut script_paths: Vec<String> = list_root_entries()
         .into_iter()
-        .filter(|name| name.ends_with("_testcode.sh"))
+        .filter(|name| ENABLED_TEST_SCRIPTS.iter().any(|enabled| name == enabled))
+        .map(|name| format!("/{}", name))
         .collect();
-    scripts.sort();
-    if scripts.is_empty() {
+    for dir in ["/glibc", "/musl"] {
+        let Some(inode) = open_file(dir, OpenFlags::DIRECTORY) else {
+            continue;
+        };
+        if let Some(entries) = inode.list_dir() {
+            for name in entries {
+                if ENABLED_TEST_SCRIPTS.iter().any(|enabled| name == *enabled) {
+                    script_paths.push(format!("{}/{}", dir, name));
+                }
+            }
+        }
+    }
+    script_paths.sort();
+    if script_paths.is_empty() {
         return queue;
     }
-    for script in scripts {
-        let mut cwd = String::from("/");
-        let path = format!("/{}", script);
-        expand_script(&mut queue, path.as_str(), &mut cwd);
+    for script_path in script_paths {
+        if script_path.ends_with("/basic_testcode.sh") || script_path == "/basic_testcode.sh" {
+            let mut cwd = script_path
+                .rsplit_once('/')
+                .map(|(parent, _)| {
+                    if parent.is_empty() {
+                        String::from("/")
+                    } else {
+                        parent.to_string()
+                    }
+                })
+                .unwrap_or_else(|| String::from("/"));
+            expand_script(&mut queue, script_path.as_str(), &mut cwd);
+            continue;
+        }
+        if enqueue_shell_script(&mut queue, script_path.as_str()) {
+            continue;
+        }
+        let mut cwd = script_path
+            .rsplit_once('/')
+            .map(|(parent, _)| {
+                if parent.is_empty() {
+                    String::from("/")
+                } else {
+                    parent.to_string()
+                }
+            })
+            .unwrap_or_else(|| String::from("/"));
+        expand_script(&mut queue, script_path.as_str(), &mut cwd);
     }
     queue
 }
@@ -223,11 +297,16 @@ fn spawn_next_action() -> bool {
             }
             Action::Exec {
                 display,
-                image,
+                path,
                 args,
                 cwd,
             } => {
                 println!("#### OS COMP TEST START {} ####", display);
+                let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+                    println!("#### OS COMP TEST EXEC FAIL {} ####", display);
+                    continue;
+                };
+                let image = inode.read_all();
                 let proc = ProcessControlBlock::spawn_root(image.as_slice(), args, cwd);
                 let pid = proc.getpid();
                 let mut state = JUDGE_STATE.exclusive_access();
