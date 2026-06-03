@@ -11,12 +11,9 @@ KERNEL_RV := $(ROOT_DIR)kernel-rv
 KERNEL_LA := $(ROOT_DIR)kernel-la
 LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
 SYSROOT_DIR := $(ROOT_DIR)rustsysroot
-RUSTUP_TOOLCHAIN := nightly-2024-05-02-x86_64-unknown-linux-gnu
-RUSTUP_SKIP_UPDATE_CHECK := 1
-CARGO := $(shell rustup which cargo --toolchain $(RUSTUP_TOOLCHAIN) 2>/dev/null || echo cargo)
-RUSTC := $(shell rustup which rustc --toolchain $(RUSTUP_TOOLCHAIN) 2>/dev/null || echo rustc)
-export RUSTUP_TOOLCHAIN
-export RUSTUP_SKIP_UPDATE_CHECK
+TOOLCHAIN_DIR := $(HOME)/.rustup/toolchains/nightly-2024-05-02-x86_64-unknown-linux-gnu
+CARGO := $(TOOLCHAIN_DIR)/bin/cargo
+RUSTC := $(TOOLCHAIN_DIR)/bin/rustc
 export CARGO_BUILD_TARGET := $(TARGET)
 export CARGO_TARGET_DIR := $(ROOT_DIR)target
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := --sysroot=$(SYSROOT_DIR) -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
