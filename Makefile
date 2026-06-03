@@ -31,6 +31,8 @@ kernel:
 	@RUSTC='$(RUSTC)' $(CARGO) build \
 		--manifest-path $(OS_DIR)/Cargo.toml \
 		--release \
+		-Z build-std=core,alloc,compiler_builtins \
+		-Z build-std-features=panic_immediate_abort \
 		--locked
 
 kernel-rv: kernel
