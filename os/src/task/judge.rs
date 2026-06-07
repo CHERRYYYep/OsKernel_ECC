@@ -1,5 +1,5 @@
 use crate::board::{QEMUExit, QEMU_EXIT_HANDLE};
-use crate::fs::{list_root_entries, open_file, File, OpenFlags};
+use crate::fs::{list_root_entries, open_file, reset_overlay, File, OpenFlags};
 use crate::sync::UPSafeCell;
 use crate::task::process::ProcessControlBlock;
 use alloc::collections::VecDeque;
@@ -302,6 +302,7 @@ fn spawn_next_action() -> bool {
                 cwd,
             } => {
                 println!("#### OS COMP TEST START {} ####", display);
+                reset_overlay();
                 let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
                     println!("#### OS COMP TEST EXEC FAIL {} ####", display);
                     continue;

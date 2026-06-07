@@ -1,5 +1,6 @@
 use super::File;
 use crate::mm::UserBuffer;
+use crate::sbi::console_putchar;
 use crate::sbi::console_getchar;
 use crate::task::suspend_current_and_run_next;
 
@@ -52,7 +53,9 @@ impl File for Stdout {
     }
     fn write(&self, user_buf: UserBuffer) -> usize {
         for buffer in user_buf.buffers.iter() {
-            print!("{}", core::str::from_utf8(*buffer).unwrap());
+            for &byte in buffer.iter() {
+                console_putchar(byte as usize);
+            }
         }
         user_buf.len()
     }

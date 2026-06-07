@@ -22,6 +22,12 @@ pub trait File: Send + Sync {
     fn list_dir(&self) -> Option<alloc::vec::Vec<alloc::string::String>> {
         None
     }
+    /// current directory stream position for `getdents64`
+    fn dir_offset(&self) -> Option<usize> {
+        None
+    }
+    /// update directory stream position for `getdents64`
+    fn set_dir_offset(&self, _offset: usize) {}
     /// canonical path for path-aware syscalls like `openat`
     fn path(&self) -> Option<alloc::string::String> {
         None
@@ -69,6 +75,6 @@ bitflags! {
     }
 }
 
-pub use inode::{list_apps, list_root_entries, mkdir_p, open_file, remove_path, OSInode, OpenFlags};
+pub use inode::{list_apps, list_root_entries, mkdir_p, open_file, remove_path, reset_overlay, OSInode, OpenFlags};
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

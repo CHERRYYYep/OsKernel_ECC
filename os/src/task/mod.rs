@@ -98,6 +98,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     if tid == 0 {
         let pid = process.getpid();
         let is_judge_root = judge::is_judge_root(&process);
+        {
+            let mut process_inner = process.inner_exclusive_access();
+            // Make the exit visible to the parent before any further teardown.
+            process_inner.is_zombie = true;
+            process_inner.exit_code = exit_code;
+        }
         if pid == IDLE_PID {
             println!(
                 "[kernel] Idle process exit with exit_code {} ...",
@@ -115,12 +121,7 @@ pub fn exit_current_and_run_next(exit_code: i32) {
             judge::finish_judge_process(pid, exit_code);
         }
         remove_from_pid2process(pid);
-        let mut process_inner = process.inner_exclusive_access();
-        // mark this process as a zombie process
-        process_inner.is_zombie = true;
-        // record exit code of main process
-        process_inner.exit_code = exit_code;
-
+        let process_inner = process.inner_exclusive_access();
         {
             // orphan child processes if their top-level test exits first
             for child in process_inner.children.iter() {

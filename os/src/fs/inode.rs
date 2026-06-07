@@ -3,6 +3,7 @@ use crate::drivers::BLOCK_DEVICE;
 use crate::fs::ext4;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
+use alloc::format;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -14,7 +15,7 @@ use lazy_static::*;
 #[derive(Clone)]
 enum InodeBackend {
     EasyFs(Arc<Inode>),
-    Ext4File(Vec<u8>),
+    Ext4File { path: String, data: Vec<u8> },
     MemFile(String),
     Dir(String),
 }
@@ -42,10 +43,10 @@ lazy_static! {
     static ref MEM_DIRS: UPSafeCell<BTreeSet<String>> = unsafe {
         let mut dirs = BTreeSet::new();
         dirs.insert(String::from("/"));
-        dirs.insert(String::from("/basic"));
-        dirs.insert(String::from("/basic/mnt"));
         UPSafeCell::new(dirs)
     };
+    static ref DELETED_PATHS: UPSafeCell<BTreeSet<String>> =
+        unsafe { UPSafeCell::new(BTreeSet::new()) };
 }
 
 fn canonicalize_path(path: &str) -> String {
@@ -77,13 +78,24 @@ fn mem_parent_exists(path: &str) -> bool {
     dir_exists(parent)
 }
 
+fn is_deleted(path: &str) -> bool {
+    DELETED_PATHS.exclusive_access().contains(path)
+}
+
 fn mem_file_exists(path: &str) -> bool {
     MEM_FILES.exclusive_access().contains_key(path)
 }
 
 fn dir_exists(path: &str) -> bool {
     let path = canonicalize_path(path);
-    MEM_DIRS.exclusive_access().contains(&path)
+    if MEM_DIRS.exclusive_access().contains(&path) {
+        return true;
+    }
+    if is_deleted(path.as_str()) {
+        return false;
+    }
+    ext4::ext4_is_dir(path.as_str())
+        || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
 }
 
 fn ext4_dir_entries(path: &str) -> Option<Vec<String>> {
@@ -122,6 +134,7 @@ fn read_mem_file(path: &str) -> Option<Vec<u8>> {
 }
 
 fn write_mem_file(path: &str, offset: usize, data: &[u8]) -> usize {
+    DELETED_PATHS.exclusive_access().remove(path);
     let mut files = MEM_FILES.exclusive_access();
     let content = files.entry(path.to_string()).or_insert_with(Vec::new);
     let end = offset + data.len();
@@ -148,8 +161,8 @@ impl OSInode {
     }
 
     /// create a read-only ext4-backed pseudo inode
-    pub fn new_ext4(data: Vec<u8>) -> Self {
-        Self::new_with_backend(true, false, InodeBackend::Ext4File(data))
+    pub fn new_ext4(path: String, data: Vec<u8>, readable: bool, writable: bool) -> Self {
+        Self::new_with_backend(readable, writable, InodeBackend::Ext4File { path, data })
     }
 
     /// Create a directory-like inode backed by either ext4 or the in-memory overlay.
@@ -168,7 +181,7 @@ impl OSInode {
         let mut inner = self.inner.exclusive_access();
         let mut offset = inner.offset;
         let out = match inner.backend.clone() {
-            InodeBackend::Ext4File(data) => data.clone(),
+            InodeBackend::Ext4File { data, .. } => data.clone(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::Dir(_) => Vec::new(),
             InodeBackend::EasyFs(inode) => {
@@ -251,16 +264,51 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     let (readable, writable) = flags.read_write();
 
-    if flags.contains(OpenFlags::DIRECTORY) || dir_exists(name.as_str()) || ext4::ext4_is_dir(name.as_str()) {
-        if dir_exists(name.as_str()) || ext4::ext4_is_dir(name.as_str()) {
-            return Some(Arc::new(OSInode::new_dir(name)));
+    if is_deleted(name.as_str()) {
+        if flags.contains(OpenFlags::CREATE) && mem_parent_exists(name.as_str()) {
+            DELETED_PATHS.exclusive_access().remove(name.as_str());
+            MEM_FILES
+                .exclusive_access()
+                .entry(name.clone())
+                .or_insert_with(Vec::new);
+            return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
         }
+        return None;
     }
 
-    if flags == OpenFlags::RDONLY {
-        if let Some(data) = ext4::ext4_read_file(name.as_str()) {
-            return Some(Arc::new(OSInode::new_ext4(data)));
+    if ext4::ext4_is_file(name.as_str()) {
+        let data = ext4::ext4_read_file(name.as_str())?;
+        if flags.contains(OpenFlags::DIRECTORY) {
+            return None;
         }
+        if writable || flags.contains(OpenFlags::TRUNC) {
+            let init = if flags.contains(OpenFlags::TRUNC) { Vec::new() } else { data };
+            MEM_FILES
+                .exclusive_access()
+                .entry(name.clone())
+                .or_insert(init);
+            return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
+        }
+        return Some(Arc::new(OSInode::new_ext4(name, data, readable, writable)));
+    }
+
+    if dir_exists(name.as_str()) {
+        return Some(Arc::new(OSInode::new_dir(name)));
+    }
+    if flags.contains(OpenFlags::DIRECTORY) {
+        return None;
+    }
+
+    if let Some(data) = ext4::ext4_read_file(name.as_str()) {
+        if writable || flags.contains(OpenFlags::TRUNC) {
+            let init = if flags.contains(OpenFlags::TRUNC) { Vec::new() } else { data };
+            MEM_FILES
+                .exclusive_access()
+                .entry(name.clone())
+                .or_insert(init);
+            return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
+        }
+        return Some(Arc::new(OSInode::new_ext4(name, data, readable, writable)));
     }
 
     if mem_file_exists(name.as_str()) {
@@ -299,6 +347,7 @@ pub fn mkdir_p(path: &str) -> bool {
     if !mem_parent_exists(path.as_str()) {
         return false;
     }
+    DELETED_PATHS.exclusive_access().remove(path.as_str());
     MEM_DIRS.exclusive_access().insert(path);
     true
 }
@@ -306,10 +355,31 @@ pub fn mkdir_p(path: &str) -> bool {
 /// Remove a file or directory from the in-memory overlay.
 pub fn remove_path(path: &str) -> bool {
     let path = canonicalize_path(path);
+    DELETED_PATHS.exclusive_access().remove(path.as_str());
     if MEM_FILES.exclusive_access().remove(path.as_str()).is_some() {
         return true;
     }
-    MEM_DIRS.exclusive_access().remove(path.as_str())
+    if MEM_DIRS.exclusive_access().remove(path.as_str()) {
+        return true;
+    }
+    if ext4::ext4_is_file(path.as_str())
+        || ext4::ext4_is_dir(path.as_str())
+        || ext4_dir_entries(path.as_str()).is_some()
+    {
+        DELETED_PATHS.exclusive_access().insert(path);
+        return true;
+    }
+    false
+}
+
+/// Reset the in-memory writable overlay between independent tests.
+pub fn reset_overlay() {
+    MEM_FILES.exclusive_access().clear();
+    let mut dirs = MEM_DIRS.exclusive_access();
+    dirs.clear();
+    dirs.insert(String::from("/"));
+    drop(dirs);
+    DELETED_PATHS.exclusive_access().clear();
 }
 
 impl File for OSInode {
@@ -327,7 +397,7 @@ impl File for OSInode {
         let backend = inner.backend.clone();
         let mut offset = inner.offset;
         let total = match backend {
-            InodeBackend::Ext4File(data) => {
+            InodeBackend::Ext4File { data, .. } => {
                 let mut total = 0usize;
                 for slice in buf.buffers.iter_mut() {
                     if offset >= data.len() {
@@ -397,7 +467,7 @@ impl File for OSInode {
                 }
                 total
             }
-            InodeBackend::Ext4File(_) | InodeBackend::Dir(_) => 0,
+            InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => 0,
         };
         inner.offset = offset;
         total
@@ -414,7 +484,14 @@ impl File for OSInode {
         let mut out = BTreeSet::new();
         if let Some(entries) = ext4_dir_entries(path.as_str()) {
             for entry in entries {
-                out.insert(entry);
+                let full = if path == "/" {
+                    format!("/{}", entry)
+                } else {
+                    format!("{}/{}", path, entry)
+                };
+                if !is_deleted(full.as_str()) {
+                    out.insert(entry);
+                }
             }
         }
         for entry in mem_dir_entries(path.as_str()) {
@@ -423,10 +500,27 @@ impl File for OSInode {
         Some(out.into_iter().collect())
     }
 
+    fn dir_offset(&self) -> Option<usize> {
+        let inner = self.inner.exclusive_access();
+        match inner.backend {
+            InodeBackend::Dir(_) => Some(inner.offset),
+            _ => None,
+        }
+    }
+
+    fn set_dir_offset(&self, offset: usize) {
+        let mut inner = self.inner.exclusive_access();
+        if matches!(inner.backend, InodeBackend::Dir(_)) {
+            inner.offset = offset;
+        }
+    }
+
     fn path(&self) -> Option<String> {
         let inner = self.inner.exclusive_access();
         match &inner.backend {
-            InodeBackend::Dir(path) | InodeBackend::MemFile(path) => Some(path.clone()),
+            InodeBackend::Ext4File { path, .. } | InodeBackend::Dir(path) | InodeBackend::MemFile(path) => {
+                Some(path.clone())
+            }
             _ => None,
         }
     }
@@ -439,7 +533,7 @@ impl File for OSInode {
     fn size(&self) -> usize {
         let inner = self.inner.exclusive_access();
         match inner.backend.clone() {
-            InodeBackend::Ext4File(data) => data.len(),
+            InodeBackend::Ext4File { data, .. } => data.len(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0),
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
@@ -462,7 +556,7 @@ impl File for OSInode {
     fn snapshot(&self) -> Vec<u8> {
         let inner = self.inner.exclusive_access();
         match inner.backend.clone() {
-            InodeBackend::Ext4File(data) => data,
+            InodeBackend::Ext4File { data, .. } => data,
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::Dir(_) => Vec::new(),
             InodeBackend::EasyFs(inode) => {

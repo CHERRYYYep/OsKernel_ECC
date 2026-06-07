@@ -30,7 +30,14 @@ pub fn get_time_ms() -> usize {
 
 /// get current time in microseconds
 pub fn get_time_us() -> usize {
-    time::read() * MICRO_PER_SEC / CLOCK_FREQ
+    let raw = ((time::read() as u128) * (MICRO_PER_SEC as u128) / (CLOCK_FREQ as u128)) as usize;
+    let mut last = LAST_TIME_US.exclusive_access();
+    if raw > *last {
+        *last = raw;
+    } else {
+        *last += 1;
+    }
+    *last
 }
 
 /// Set the next timer interrupt
@@ -70,6 +77,7 @@ lazy_static! {
     /// TIMERS: global instance: set of timer condvars
     static ref TIMERS: UPSafeCell<BinaryHeap<TimerCondVar>> =
         unsafe { UPSafeCell::new(BinaryHeap::<TimerCondVar>::new()) };
+    static ref LAST_TIME_US: UPSafeCell<usize> = unsafe { UPSafeCell::new(0) };
 }
 
 /// Add a timer

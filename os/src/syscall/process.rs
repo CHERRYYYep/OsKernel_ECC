@@ -7,7 +7,7 @@ use crate::{
     },
     timer::get_time_us,
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use core::mem::size_of;
 use super::sync::sys_sleep;
 use xmas_elf::ElfFile;
@@ -97,7 +97,7 @@ pub fn sys_clone(_flags: usize, user_stack: usize) -> isize {
     new_pid as isize
 }
 /// exec syscall
-pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
+pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) -> isize {
     trace!(
         "kernel:pid[{}] sys_exec",
         current_task().unwrap().process.upgrade().unwrap().getpid()
@@ -105,7 +105,7 @@ pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
     let token = current_user_token();
     let raw_path = translated_str(token, path);
     let path = if raw_path.starts_with('/') {
-        raw_path
+        raw_path.clone()
     } else {
         let cwd = current_process().inner_exclusive_access().cwd.clone();
         if cwd == "/" {
@@ -115,15 +115,25 @@ pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
         }
     };
     let mut args_vec: Vec<String> = Vec::new();
-    loop {
-        let arg_str_ptr = *translated_ref(token, args);
-        if arg_str_ptr == 0 {
-            break;
+    if !args.is_null() {
+        loop {
+            let arg_str_ptr = *translated_ref(token, args);
+            if arg_str_ptr == 0 {
+                break;
+            }
+            args_vec.push(translated_str(token, arg_str_ptr as *const u8));
+            unsafe {
+                args = args.add(1);
+            }
         }
-        args_vec.push(translated_str(token, arg_str_ptr as *const u8));
-        unsafe {
-            args = args.add(1);
-        }
+    }
+    if args_vec.is_empty() {
+        let fallback = raw_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(raw_path.as_str())
+            .to_string();
+        args_vec.push(fallback);
     }
     if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
         let all_data = app_inode.read_all();
@@ -142,32 +152,44 @@ pub fn sys_exec(path: *const u8, mut args: *const usize) -> isize {
 
 /// waitpid syscall
 ///
-/// If there is not a child process whose pid is same as given, return -1.
-/// Else if there is a child process but it is still running, return -2.
+/// Return `-1` if there is no matching child.
+/// Otherwise block until the matching child becomes zombie, then reap it.
 pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
+    if pid < -1 {
+        return -1;
+    }
     loop {
         let process = current_process();
         let mut inner = process.inner_exclusive_access();
-        if !inner
+        let zombie_idx = inner
             .children
             .iter()
-            .any(|p| pid == -1 || pid as usize == p.getpid())
-        {
-            return -1;
-        }
-        let pair = inner.children.iter().enumerate().find(|(_, p)| {
-            p.inner_exclusive_access().is_zombie && (pid == -1 || pid as usize == p.getpid())
-        });
-        if let Some((idx, _)) = pair {
+            .enumerate()
+            .find(|(_, child)| {
+                (pid == -1 || pid as usize == child.getpid())
+                    && child.inner_exclusive_access().is_zombie
+            })
+            .map(|(idx, _)| idx);
+        if let Some(idx) = zombie_idx {
             let child = inner.children.remove(idx);
             let found_pid = child.getpid();
-            let exit_code = child.inner_exclusive_access().exit_code;
+            let mut child_inner = child.inner_exclusive_access();
+            let exit_code = child_inner.exit_code;
+            child_inner.parent = None;
+            drop(child_inner);
             let token = inner.memory_set.token();
             drop(inner);
             if !exit_code_ptr.is_null() {
                 *translated_refmut(token, exit_code_ptr) = exit_code << 8;
             }
             return found_pid as isize;
+        }
+        let has_match = inner
+            .children
+            .iter()
+            .any(|child| pid == -1 || pid as usize == child.getpid());
+        if !has_match {
+            return -1;
         }
         drop(inner);
         suspend_current_and_run_next();
@@ -246,8 +268,21 @@ pub fn sys_mmap(_start: usize, _len: usize, _port: usize, _flags: usize, fd: usi
     let process = current_process();
     let file_data = {
         let inner = process.inner_exclusive_access();
-        if fd < inner.fd_table.len() {
-            inner.fd_table[fd].as_ref().map(|f| f.snapshot())
+        if fd == usize::MAX {
+            None
+        } else if fd < inner.fd_table.len() {
+            inner.fd_table[fd].as_ref().and_then(|f| {
+                if !f.readable() {
+                    None
+                } else {
+                    let data = f.snapshot();
+                    if _off >= data.len() {
+                        Some(Vec::new())
+                    } else {
+                        Some(data[_off..].to_vec())
+                    }
+                }
+            })
         } else {
             None
         }

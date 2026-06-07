@@ -66,10 +66,51 @@ fn norm(path: &str) -> String {
     }
 }
 
+fn path_variants(path: &str) -> [String; 2] {
+    let normalized = norm(path);
+    let stripped = normalized
+        .strip_prefix('/')
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| normalized.clone());
+    [normalized, stripped]
+}
+
+/// Best-effort metadata for an ext4 path on the judge disk.
+#[derive(Clone, Copy)]
+pub struct Ext4Meta {
+    /// Whether the path is a directory.
+    pub is_dir: bool,
+    /// Whether the path is a regular file.
+    pub is_regular: bool,
+    /// File length in bytes for regular files, or directory size as reported by ext4 metadata.
+    pub len: usize,
+}
+
+/// Query metadata for a path on the judge ext4 disk.
+pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
+    for p in path_variants(path) {
+        if let Some(meta) = with_ext4(|fs| {
+            let md = fs.metadata(p.as_str()).ok()?;
+            Some(Ext4Meta {
+                is_dir: md.is_dir(),
+                is_regular: md.file_type().is_regular_file(),
+                len: md.len() as usize,
+            })
+        }) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
 /// Read an ext4 file from judge disk into memory.
 pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
-    let p = norm(path);
-    with_ext4(|fs| fs.read(p.as_str()).ok())
+    for p in path_variants(path) {
+        if let Some(data) = with_ext4(|fs| fs.read(p.as_str()).ok()) {
+            return Some(data);
+        }
+    }
+    None
 }
 
 /// List root directory entries from judge ext4 disk.
@@ -79,23 +120,34 @@ pub fn ext4_list_root() -> Option<Vec<String>> {
 
 /// List directory entries from a directory on judge ext4 disk.
 pub fn ext4_list_dir(path: &str) -> Option<Vec<String>> {
-    let p = norm(path);
-    with_ext4(|fs| {
-        let mut out = Vec::new();
-        let rd = fs.read_dir(p.as_str()).ok()?;
-        for ent in rd {
-            let ent = ent.ok()?;
-            let name = match ent.file_name().as_str() {
-                Ok(s) => s.to_string(),
-                Err(_) => continue,
-            };
-            out.push(name);
+    for p in path_variants(path) {
+        if let Some(entries) = with_ext4(|fs| {
+            let mut out = Vec::new();
+            let rd = fs.read_dir(p.as_str()).ok()?;
+            for ent in rd {
+                let ent = ent.ok()?;
+                let name = match ent.file_name().as_str() {
+                    Ok(s) => s.to_string(),
+                    Err(_) => continue,
+                };
+                out.push(name);
+            }
+            Some(out)
+        }) {
+            return Some(entries);
         }
-        Some(out)
-    })
+    }
+    None
 }
 
 /// Return true if the given path is a readable directory on judge disk.
 pub fn ext4_is_dir(path: &str) -> bool {
-    ext4_list_dir(path).is_some()
+    ext4_metadata(path).map(|md| md.is_dir).unwrap_or(false)
+}
+
+/// Return true if the given path is a regular file on judge disk.
+pub fn ext4_is_file(path: &str) -> bool {
+    ext4_metadata(path)
+        .map(|md| md.is_regular)
+        .unwrap_or(false)
 }

@@ -1,13 +1,14 @@
-use crate::fs::{list_root_entries, make_pipe, mkdir_p, open_file, remove_path, OpenFlags, Stat, StatMode};
+use crate::fs::{ext4, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, File, OpenFlags, Stat, StatMode};
 use crate::mm::{translated_byte_buffer, translated_refmut, translated_str, UserBuffer};
 use crate::task::{current_process, current_task, current_user_token};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::size_of;
+//use core::mem::size_of;
 
 const AT_FDCWD: isize = -100;
+const AT_REMOVEDIR: u32 = 0x200;
 const LINUX_O_WRONLY: u32 = 0x001;
 const LINUX_O_RDWR: u32 = 0x002;
 const LINUX_O_CREAT: u32 = 0x040;
@@ -63,7 +64,11 @@ fn resolve_path(dirfd: usize, path: &str) -> Option<String> {
         if dirfd >= inner.fd_table.len() {
             return None;
         }
-        inner.fd_table[dirfd].as_ref()?.path()?
+        let file = inner.fd_table[dirfd].as_ref()?;
+        if !file.is_dir() {
+            return None;
+        }
+        file.path()?
     };
     Some(join_path(base.as_str(), path))
 }
@@ -116,6 +121,12 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
         "kernel:pid[{}] sys_read",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
+    if len == 0 {
+        return 0;
+    }
+    if buf.is_null() {
+        return -1;
+    }
     let token = current_user_token();
     let process = current_process();
     let inner = process.inner_exclusive_access();
@@ -265,7 +276,10 @@ pub fn sys_chdir(path: *const u8) -> isize {
     let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
         return -1;
     };
-    if open_file(path.as_str(), OpenFlags::DIRECTORY).is_none() {
+    let Some(inode) = open_file(path.as_str(), OpenFlags::DIRECTORY) else {
+        return -1;
+    };
+    if !inode.is_dir() {
         return -1;
     }
     current_process().inner_exclusive_access().cwd = path;
@@ -305,13 +319,7 @@ pub fn sys_list_root(buf: *mut u8, len: usize) -> isize {
     written as isize
 }
 
-#[repr(C)]
-struct LinuxDirent64Hdr {
-    d_ino: u64,
-    d_off: i64,
-    d_reclen: u16,
-    d_type: u8,
-}
+const LINUX_DIRENT64_HDR_LEN: usize = 8 + 8 + 2 + 1;
 
 #[repr(C)]
 struct Kstat {
@@ -322,17 +330,17 @@ struct Kstat {
     st_uid: u32,
     st_gid: u32,
     st_rdev: u64,
-    __pad: usize,
-    st_size: isize,
-    st_blksize: u32,
+    __pad: u64,
+    st_size: i64,
+    st_blksize: i32,
     __pad2: i32,
-    st_blocks: u64,
-    st_atime_sec: isize,
-    st_atime_nsec: isize,
-    st_mtime_sec: isize,
-    st_mtime_nsec: isize,
-    st_ctime_sec: isize,
-    st_ctime_nsec: isize,
+    st_blocks: i64,
+    st_atime_sec: i64,
+    st_atime_nsec: i64,
+    st_mtime_sec: i64,
+    st_mtime_nsec: i64,
+    st_ctime_sec: i64,
+    st_ctime_nsec: i64,
     __unused: [u32; 2],
 }
 
@@ -349,38 +357,51 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
     let Some(file) = &inner.fd_table[fd] else {
         return -1;
     };
+    let file = Arc::clone(file);
+    drop(inner);
     let Some(entries) = file.list_dir() else {
         return -1;
     };
+    let start_idx = file.dir_offset().unwrap_or(0);
+    if start_idx >= entries.len() {
+        return 0;
+    }
     let mut kbuf = alloc::vec::Vec::new();
-    for (idx, name) in entries.iter().enumerate() {
+    let mut consumed = 0usize;
+    for (idx, name) in entries.iter().enumerate().skip(start_idx) {
         let name_bytes = name.as_bytes();
-        let reclen = size_of::<LinuxDirent64Hdr>() + name_bytes.len() + 1;
+        let reclen = LINUX_DIRENT64_HDR_LEN + name_bytes.len() + 1;
         let padded_reclen = (reclen + 7) & !7;
         if kbuf.len() + padded_reclen > len {
             break;
         }
-        let hdr = LinuxDirent64Hdr {
-            d_ino: (idx + 1) as u64,
-            d_off: (kbuf.len() + padded_reclen) as i64,
-            d_reclen: padded_reclen as u16,
-            d_type: 8,
+        let entry_start = kbuf.len();
+        let full = if let Some(base) = file.path() {
+            if base == "/" {
+                format!("/{}", name)
+            } else {
+                format!("{}/{}", base, name)
+            }
+        } else {
+            name.clone()
         };
-        let mut raw: [u8; size_of::<LinuxDirent64Hdr>()] = [0; size_of::<LinuxDirent64Hdr>()];
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                (&hdr as *const LinuxDirent64Hdr).cast::<u8>(),
-                raw.as_mut_ptr(),
-                raw.len(),
-            );
-        }
-        kbuf.extend_from_slice(&raw);
+        let d_type = if let Some(entry) = open_file(full.as_str(), OpenFlags::DIRECTORY) {
+            if entry.is_dir() { 4 } else { 8 }
+        } else {
+            8
+        };
+        kbuf.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
+        kbuf.extend_from_slice(&((entry_start + padded_reclen) as i64).to_le_bytes());
+        kbuf.extend_from_slice(&(padded_reclen as u16).to_le_bytes());
+        kbuf.push(d_type);
         kbuf.extend_from_slice(name_bytes);
         kbuf.push(0);
         if padded_reclen > reclen {
             kbuf.resize(kbuf.len() + (padded_reclen - reclen), 0);
         }
+        consumed += 1;
     }
+    file.set_dir_offset(start_idx + consumed);
     let user_buf = translated_byte_buffer(token, buf, kbuf.len());
     let copied: usize = user_buf.iter().map(|s| s.len()).sum();
     if copied < kbuf.len() {
@@ -419,6 +440,9 @@ pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
     drop(inner);
 
     let path = file.path();
+    let ext4_meta = path
+        .as_ref()
+        .and_then(|path| ext4::ext4_metadata(path.as_str()));
     let ino = path
         .as_ref()
         .map(|path| {
@@ -427,14 +451,17 @@ pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
                 .fold(1u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(*byte as u64))
         })
         .unwrap_or(fd as u64 + 1);
-    let size = file.size() as isize;
+    let is_dir = ext4_meta.map(|meta| meta.is_dir).unwrap_or_else(|| file.is_dir());
+    let size = ext4_meta
+        .map(|meta| meta.len as i64)
+        .unwrap_or_else(|| file.size() as i64);
     let kstat = Kstat {
         st_dev: 1,
         st_ino: ino,
-        st_mode: if file.is_dir() {
-            StatMode::DIR.bits()
+        st_mode: if is_dir {
+            StatMode::DIR.bits() | 0o755
         } else {
-            StatMode::FILE.bits()
+            StatMode::FILE.bits() | 0o644
         },
         st_nlink: 1,
         st_uid: 0,
@@ -444,7 +471,7 @@ pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
         st_size: size,
         st_blksize: 512,
         __pad2: 0,
-        st_blocks: ((size.max(0) as u64) + 511) / 512,
+        st_blocks: ((size.max(0) as u64).div_ceil(512)) as i64,
         st_atime_sec: 0,
         st_atime_nsec: 0,
         st_mtime_sec: 0,
@@ -453,27 +480,8 @@ pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
         st_ctime_nsec: 0,
         __unused: [0; 2],
     };
-    let user_buf = translated_byte_buffer(token, st_ptr as *mut u8, size_of::<Kstat>());
-    let copied: usize = user_buf.iter().map(|slice| slice.len()).sum();
-    if copied < size_of::<Kstat>() {
-        return -1;
-    }
-    let mut raw = [0u8; size_of::<Kstat>()];
-    unsafe {
-        core::ptr::copy_nonoverlapping((&kstat as *const Kstat).cast::<u8>(), raw.as_mut_ptr(), raw.len());
-    }
-    let mut pos = 0usize;
-    for slice in user_buf.iter() {
-        if pos >= raw.len() {
-            break;
-        }
-        let n = (raw.len() - pos).min(slice.len());
-        unsafe {
-            core::ptr::copy_nonoverlapping(raw[pos..pos + n].as_ptr(), slice.as_ptr() as *mut u8, n)
-        };
-        pos += n;
-    }
-    if pos == raw.len() { 0 } else { -1 }
+    *translated_refmut(token, st_ptr as *mut Kstat) = kstat;
+    0
 }
 
 /// YOUR JOB: Implement linkat.
@@ -486,12 +494,20 @@ pub fn sys_linkat(_old_name: *const u8, _new_name: *const u8) -> isize {
 }
 
 /// YOUR JOB: Implement unlinkat.
-pub fn sys_unlinkat(_name: *const u8) -> isize {
+pub fn sys_unlinkat(dirfd: usize, name: *const u8, flags: u32) -> isize {
     let token = current_user_token();
-    let path = translated_str(token, _name);
-    let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
+    let path = translated_str(token, name);
+    let Some(path) = resolve_path(dirfd, path.as_str()) else {
         return -1;
     };
+    if (flags & AT_REMOVEDIR) != 0 {
+        let Some(inode) = open_file(path.as_str(), OpenFlags::DIRECTORY) else {
+            return -1;
+        };
+        if !inode.is_dir() {
+            return -1;
+        }
+    }
     if remove_path(path.as_str()) { 0 } else { -1 }
 }
 
