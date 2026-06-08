@@ -10,7 +10,47 @@ use crate::{
 use alloc::{format, string::{String, ToString}, vec::Vec};
 use core::mem::size_of;
 use super::sync::sys_sleep;
-use xmas_elf::ElfFile;
+
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+fn resolve_exec_path(raw_path: &str) -> String {
+    if raw_path.starts_with('/') {
+        return normalize_path(raw_path);
+    }
+    let cwd = current_process().inner_exclusive_access().cwd.clone();
+    if cwd == "/" {
+        normalize_path(&format!("/{}", raw_path))
+    } else {
+        normalize_path(&format!("{}/{}", cwd, raw_path))
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<String>, path: String) {
+    if !paths.iter().any(|item| item == &path) {
+        paths.push(path);
+    }
+}
 
 #[repr(C)]
 #[derive(Debug)]
@@ -104,16 +144,7 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
     );
     let token = current_user_token();
     let raw_path = translated_str(token, path);
-    let path = if raw_path.starts_with('/') {
-        raw_path.clone()
-    } else {
-        let cwd = current_process().inner_exclusive_access().cwd.clone();
-        if cwd == "/" {
-            format!("/{}", raw_path)
-        } else {
-            format!("{}/{}", cwd, raw_path)
-        }
-    };
+    let path = resolve_exec_path(raw_path.as_str());
     let mut args_vec: Vec<String> = Vec::new();
     if !args.is_null() {
         loop {
@@ -135,19 +166,38 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
             .to_string();
         args_vec.push(fallback);
     }
-    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+    let mut candidates = Vec::new();
+    push_unique_path(&mut candidates, path.clone());
+    if path.starts_with('/') {
+        push_unique_path(&mut candidates, path.trim_start_matches('/').to_string());
+    }
+    if !raw_path.starts_with('/') {
+        let name = raw_path.rsplit('/').next().unwrap_or(raw_path.as_str());
+        let cwd = current_process().inner_exclusive_access().cwd.clone();
+        if cwd.starts_with("/musl/") {
+            push_unique_path(&mut candidates, format!("/musl/basic/{}", name));
+        }
+        if cwd.starts_with("/glibc/") {
+            push_unique_path(&mut candidates, format!("/glibc/basic/{}", name));
+        }
+        push_unique_path(&mut candidates, format!("/glibc/basic/{}", name));
+        push_unique_path(&mut candidates, format!("/musl/basic/{}", name));
+    }
+    for candidate in candidates {
+        let Some(app_inode) = open_file(candidate.as_str(), OpenFlags::RDONLY) else {
+            continue;
+        };
         let all_data = app_inode.read_all();
-        if ElfFile::new(all_data.as_slice()).is_err() {
-            return -1;
+        if all_data.is_empty() {
+            continue;
         }
         let process = current_process();
         let argc = args_vec.len();
         process.exec(all_data.as_slice(), args_vec);
         // return argc because cx.x[10] will be covered with it later
-        argc as isize
-    } else {
-        -1
+        return argc as isize;
     }
+    -1
 }
 
 /// waitpid syscall

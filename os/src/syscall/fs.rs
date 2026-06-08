@@ -1,11 +1,10 @@
-use crate::fs::{ext4, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, File, OpenFlags, Stat, StatMode};
+use crate::fs::{ext4, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, File, OpenFlags, StatMode};
 use crate::mm::{translated_byte_buffer, translated_refmut, translated_str, UserBuffer};
 use crate::task::{current_process, current_task, current_user_token};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-//use core::mem::size_of;
 
 const AT_FDCWD: isize = -100;
 const AT_REMOVEDIR: u32 = 0x200;
@@ -359,9 +358,12 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
     };
     let file = Arc::clone(file);
     drop(inner);
-    let Some(entries) = file.list_dir() else {
+    let Some(mut entries) = file.list_dir() else {
         return -1;
     };
+    if entries.is_empty() {
+        entries.push(String::from("."));
+    }
     let start_idx = file.dir_offset().unwrap_or(0);
     if start_idx >= entries.len() {
         return 0;
@@ -426,7 +428,7 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
 }
 
 /// YOUR JOB: Implement fstat.
-pub fn sys_fstat(fd: usize, st_ptr: *mut Stat) -> isize {
+pub fn sys_fstat(fd: usize, st_ptr: *mut u8) -> isize {
     if st_ptr.is_null() {
         return -1;
     }

@@ -263,6 +263,7 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let name = canonicalize_path(name);
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     let (readable, writable) = flags.read_write();
+    let directory_only = flags.contains(OpenFlags::DIRECTORY);
 
     if is_deleted(name.as_str()) {
         if flags.contains(OpenFlags::CREATE) && mem_parent_exists(name.as_str()) {
@@ -276,11 +277,15 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
         return None;
     }
 
-    if ext4::ext4_is_file(name.as_str()) {
-        let data = ext4::ext4_read_file(name.as_str())?;
-        if flags.contains(OpenFlags::DIRECTORY) {
-            return None;
-        }
+    if directory_only {
+        return if dir_exists(name.as_str()) {
+            Some(Arc::new(OSInode::new_dir(name)))
+        } else {
+            None
+        };
+    }
+
+    if let Some(data) = ext4::ext4_read_file(name.as_str()) {
         if writable || flags.contains(OpenFlags::TRUNC) {
             let init = if flags.contains(OpenFlags::TRUNC) { Vec::new() } else { data };
             MEM_FILES
@@ -294,21 +299,6 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
 
     if dir_exists(name.as_str()) {
         return Some(Arc::new(OSInode::new_dir(name)));
-    }
-    if flags.contains(OpenFlags::DIRECTORY) {
-        return None;
-    }
-
-    if let Some(data) = ext4::ext4_read_file(name.as_str()) {
-        if writable || flags.contains(OpenFlags::TRUNC) {
-            let init = if flags.contains(OpenFlags::TRUNC) { Vec::new() } else { data };
-            MEM_FILES
-                .exclusive_access()
-                .entry(name.clone())
-                .or_insert(init);
-            return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
-        }
-        return Some(Arc::new(OSInode::new_ext4(name, data, readable, writable)));
     }
 
     if mem_file_exists(name.as_str()) {

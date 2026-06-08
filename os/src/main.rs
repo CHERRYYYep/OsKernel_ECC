@@ -20,6 +20,7 @@
 
 #![deny(missing_docs)]
 #![deny(warnings)]
+#![allow(function_casts_as_integer)]
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
