@@ -40,7 +40,7 @@ fn set_kernel_trap_entry() {
         fn __trap_from_kernel();
     }
     unsafe {
-        stvec::write(__trap_from_kernel as usize, TrapMode::Direct);
+        stvec::write(__trap_from_kernel as *const () as usize, TrapMode::Direct);
     }
 }
 /// set trap entry for traps happen in user mode
@@ -69,9 +69,10 @@ pub fn trap_handler() -> ! {
             // jump to next instruction anyway
             let mut cx = current_trap_cx();
             cx.sepc += 4;
+            let syscall_id = cx.x[17];
             // get system call return value
             let result = syscall(
-                cx.x[17],
+                syscall_id,
                 [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
             );
             // cx is changed during sys_exec, so we have to call it again
@@ -127,7 +128,8 @@ pub fn trap_return() -> ! {
         fn __alltraps();
         fn __restore();
     }
-    let restore_va = __restore as usize - __alltraps as usize + TRAMPOLINE;
+    let restore_va =
+        __restore as *const () as usize - __alltraps as *const () as usize + TRAMPOLINE;
     // trace!("[kernel] trap_return: ..before return");
     unsafe {
         asm!(

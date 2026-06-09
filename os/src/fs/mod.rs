@@ -44,6 +44,10 @@ pub trait File: Send + Sync {
     fn snapshot(&self) -> alloc::vec::Vec<u8> {
         alloc::vec::Vec::new()
     }
+    /// update/read the file offset for seekable files
+    fn seek(&self, _offset: isize, _whence: usize) -> Option<usize> {
+        None
+    }
 }
 
 /// The stat of a inode

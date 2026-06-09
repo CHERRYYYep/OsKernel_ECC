@@ -145,6 +145,20 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
         -1
     }
 }
+
+pub fn sys_lseek(fd: usize, offset: isize, whence: usize) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    let Some(file) = &inner.fd_table[fd] else {
+        return -1;
+    };
+    let file = Arc::clone(file);
+    drop(inner);
+    file.seek(offset, whence).map(|pos| pos as isize).unwrap_or(-1)
+}
 /// open sys
 pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isize {
     trace!(
@@ -448,9 +462,11 @@ pub fn sys_fstat(fd: usize, st_ptr: *mut u8) -> isize {
     let ino = path
         .as_ref()
         .map(|path| {
-            path.as_bytes()
+            let hash = path
+                .as_bytes()
                 .iter()
-                .fold(1u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(*byte as u64))
+                .fold(1u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(*byte as u64));
+            (hash & 0x7fff_ffff).max(1)
         })
         .unwrap_or(fd as u64 + 1);
     let is_dir = ext4_meta.map(|meta| meta.is_dir).unwrap_or_else(|| file.is_dir());

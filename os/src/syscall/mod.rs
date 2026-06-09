@@ -22,6 +22,8 @@ pub const SYSCALL_MKDIRAT: usize = 34;
 pub const SYSCALL_CLOSE: usize = 57;
 /// getdents64 syscall
 pub const SYSCALL_GETDENTS64: usize = 61;
+/// lseek syscall
+pub const SYSCALL_LSEEK: usize = 62;
 /// read syscall
 pub const SYSCALL_READ: usize = 63;
 /// write syscall
@@ -36,6 +38,14 @@ pub const SYSCALL_MOUNT: usize = 40;
 pub const SYSCALL_UMOUNT2: usize = 39;
 /// fstat syscall
 pub const SYSCALL_FSTAT: usize = 80;
+/// exit_group syscall
+pub const SYSCALL_EXIT_GROUP: usize = 94;
+/// set_tid_address syscall
+pub const SYSCALL_SET_TID_ADDRESS: usize = 96;
+/// futex syscall
+pub const SYSCALL_FUTEX: usize = 98;
+/// clock_gettime syscall
+pub const SYSCALL_CLOCK_GETTIME: usize = 113;
 /// exit syscall
 pub const SYSCALL_EXIT: usize = 93;
 /// sleep syscall
@@ -64,6 +74,8 @@ pub const SYSCALL_GETPPID: usize = 173;
 pub const SYSCALL_TIMES: usize = 153;
 /// gettid syscall
 pub const SYSCALL_GETTID: usize = 178;
+/// statx syscall
+pub const SYSCALL_STATX: usize = 291;
 /// fork syscall
 pub const SYSCALL_FORK: usize = 220;
 /// exec syscall
@@ -119,6 +131,8 @@ pub const SYSCALL_CONDVAR_WAIT: usize = 473;
 /// list root dir entries
 pub const SYSCALL_LIST_ROOT: usize = 474;
 
+const ENOSYS: isize = -38;
+
 mod fs;
 mod process;
 mod sync;
@@ -144,6 +158,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_CLOSE => sys_close(args[0]),
         SYSCALL_PIPE => sys_pipe(args[0] as *mut u32),
         SYSCALL_GETDENTS64 => sys_getdents64(args[0], args[1] as *mut u8, args[2]),
+        SYSCALL_LSEEK => sys_lseek(args[0], args[1] as isize, args[2]),
         SYSCALL_READ => sys_read(args[0], args[1] as *const u8, args[2]),
         SYSCALL_WRITE => sys_write(args[0], args[1] as *const u8, args[2]),
         SYSCALL_FSTAT => sys_fstat(args[0], args[1] as *mut u8),
@@ -155,7 +170,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
             args[4] as *const u8,
         ),
         SYSCALL_UMOUNT2 => sys_umount2(args[0] as *const u8, args[1]),
-        SYSCALL_EXIT => sys_exit(args[0] as i32),
+        SYSCALL_EXIT | SYSCALL_EXIT_GROUP => sys_exit(args[0] as i32),
         SYSCALL_SLEEP => sys_nanosleep(args[0] as *const usize, args[1] as *mut usize),
         SYSCALL_YIELD => sys_yield(),
         SYSCALL_UNAME => sys_uname(args[0] as *mut u8),
@@ -167,6 +182,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_EXEC => sys_exec(args[0] as *const u8, args[1] as *const usize, args[2] as *const usize),
         SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32),
         SYSCALL_GETTIMEOFDAY => sys_get_time(args[0] as *mut TimeVal, args[1]),
+        SYSCALL_CLOCK_GETTIME => sys_get_time(args[1] as *mut TimeVal, 0),
         SYSCALL_MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         SYSCALL_MUNMAP => sys_munmap(args[0], args[1]),
         SYSCALL_SBRK => sys_sbrk(args[0] as i32),
@@ -186,6 +202,8 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_CONDVAR_WAIT => sys_condvar_wait(args[0], args[1]),
         SYSCALL_LIST_ROOT => sys_list_root(args[0] as *mut u8, args[1]),
         SYSCALL_KILL => sys_kill(args[0], args[1] as u32),
-        _ => panic!("Unsupported syscall_id: {}", syscall_id),
+        SYSCALL_SET_TID_ADDRESS => sys_gettid(),
+        SYSCALL_FUTEX | SYSCALL_STATX => ENOSYS,
+        _ => ENOSYS,
     }
 }

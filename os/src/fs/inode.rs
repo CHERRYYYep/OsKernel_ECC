@@ -565,4 +565,39 @@ impl File for OSInode {
             }
         }
     }
+
+    fn seek(&self, offset: isize, whence: usize) -> Option<usize> {
+        let mut inner = self.inner.exclusive_access();
+        let size = match inner.backend.clone() {
+            InodeBackend::Ext4File { data, .. } => data.len(),
+            InodeBackend::MemFile(path) => read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0),
+            InodeBackend::Dir(_) => 0,
+            InodeBackend::EasyFs(inode) => {
+                let mut offset = 0usize;
+                let mut total = 0usize;
+                let mut buffer = [0u8; 512];
+                loop {
+                    let n = inode.read_at(offset, &mut buffer);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    offset += n;
+                }
+                total
+            }
+        };
+        let base = match whence {
+            0 => 0isize,
+            1 => inner.offset as isize,
+            2 => size as isize,
+            _ => return None,
+        };
+        let new_offset = base.checked_add(offset)?;
+        if new_offset < 0 {
+            return None;
+        }
+        inner.offset = new_offset as usize;
+        Some(inner.offset)
+    }
 }

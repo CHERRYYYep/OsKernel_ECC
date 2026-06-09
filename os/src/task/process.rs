@@ -118,7 +118,7 @@ impl ProcessControlBlock {
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),
             kstack_top,
-            trap_handler as usize,
+            trap_handler as *const () as usize,
         );
         if argc > 0 {
             cx.x[10] = argc;
@@ -283,7 +283,7 @@ impl ProcessControlBlock {
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),
             task.kstack.get_top(),
-            trap_handler as usize,
+            trap_handler as *const () as usize,
         );
         if argc > 0 {
             trap_cx.x[10] = argc;

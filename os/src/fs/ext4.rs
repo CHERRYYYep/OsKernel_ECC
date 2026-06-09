@@ -1,4 +1,5 @@
 use crate::drivers::block::TEST_BLOCK_DEVICE;
+use crate::sync::UPSafeCell;
 use alloc::format;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -6,8 +7,14 @@ use alloc::vec::Vec;
 use core::fmt::{Display, Formatter, Result as FmtResult};
 use easy_fs::BlockDevice;
 use ext4_view::{Ext4, Ext4Read, IoError};
+use lazy_static::*;
 
 const BLOCK_SIZE: usize = 512;
+
+lazy_static! {
+    static ref EXT4_BOUNCE_BUFFER: UPSafeCell<[u8; BLOCK_SIZE]> =
+        unsafe { UPSafeCell::new([0; BLOCK_SIZE]) };
+}
 
 #[derive(Debug)]
 struct Ext4IoError;
@@ -39,8 +46,8 @@ impl Ext4Read for Ext4BlockReader {
             let abs = start_byte as usize + pos;
             let block_id = abs / BLOCK_SIZE;
             let block_off = abs % BLOCK_SIZE;
-            let mut block = [0u8; BLOCK_SIZE];
-            self.dev.read_block(block_id, &mut block);
+            let mut block = EXT4_BOUNCE_BUFFER.exclusive_access();
+            self.dev.read_block(block_id, &mut *block);
             let n = (dst.len() - pos).min(BLOCK_SIZE - block_off);
             dst[pos..pos + n].copy_from_slice(&block[block_off..block_off + n]);
             pos += n;

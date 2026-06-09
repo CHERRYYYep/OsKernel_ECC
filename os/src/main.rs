@@ -20,7 +20,6 @@
 
 #![deny(missing_docs)]
 #![deny(warnings)]
-//#![allow(function_casts_as_integer)]
 #![no_std]
 #![no_main]
 #![feature(alloc_error_handler)]
@@ -61,8 +60,9 @@ fn clear_bss() {
         fn ebss();
     }
     unsafe {
-        core::slice::from_raw_parts_mut(sbss as usize as *mut u8, ebss as usize - sbss as usize)
-            .fill(0);
+        let start = sbss as *const () as usize;
+        let end = ebss as *const () as usize;
+        core::slice::from_raw_parts_mut(start as *mut u8, end - start).fill(0);
     }
 }
 
