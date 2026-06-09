@@ -30,9 +30,11 @@ kernel:
 		--locked
 
 kernel-rv: kernel
+	@rm -f $(KERNEL_RV)
 	@cp $(KERNEL_ELF) $(KERNEL_RV)
 
 kernel-la: kernel
+	@rm -f $(KERNEL_LA)
 	@cp $(KERNEL_ELF) $(KERNEL_LA)
 
 disk-img-optional:

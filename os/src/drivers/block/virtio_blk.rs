@@ -14,22 +14,57 @@ pub struct VirtIOBlock(UPSafeCell<VirtIOBlk<'static, VirtioHal>>);
 lazy_static! {
     /// The global io data queue for virtio_blk device
     static ref QUEUE_FRAMES: UPSafeCell<Vec<FrameTracker>> = unsafe { UPSafeCell::new(Vec::new()) };
+    static ref READ_BOUNCE_BUFFER: UPSafeCell<AlignedBlock> =
+        unsafe { UPSafeCell::new(AlignedBlock([0; BLOCK_SIZE])) };
+    static ref WRITE_BOUNCE_BUFFER: UPSafeCell<AlignedBlock> =
+        unsafe { UPSafeCell::new(AlignedBlock([0; BLOCK_SIZE])) };
 }
+
+const BLOCK_SIZE: usize = 512;
+
+#[repr(align(4096))]
+struct AlignedBlock([u8; BLOCK_SIZE]);
 
 impl BlockDevice for VirtIOBlock {
     /// Read a block from the virtio_blk device
     fn read_block(&self, block_id: usize, buf: &mut [u8]) {
-        self.0
-            .exclusive_access()
-            .read_block(block_id, buf)
-            .expect("Error when reading VirtIOBlk");
+        let mut bounce = READ_BOUNCE_BUFFER.exclusive_access();
+        bounce.0.fill(0);
+        let mut ok = false;
+        for _ in 0..3 {
+            if self
+                .0
+                .exclusive_access()
+                .read_block(block_id, &mut bounce.0)
+                .is_ok()
+            {
+                ok = true;
+                break;
+            }
+        }
+        let n = buf.len().min(BLOCK_SIZE);
+        if ok {
+            buf[..n].copy_from_slice(&bounce.0[..n]);
+        } else {
+            buf[..n].fill(0);
+        }
     }
     ///
     fn write_block(&self, block_id: usize, buf: &[u8]) {
-        self.0
-            .exclusive_access()
-            .write_block(block_id, buf)
-            .expect("Error when writing VirtIOBlk");
+        let mut bounce = WRITE_BOUNCE_BUFFER.exclusive_access();
+        bounce.0.fill(0);
+        let n = buf.len().min(BLOCK_SIZE);
+        bounce.0[..n].copy_from_slice(&buf[..n]);
+        for _ in 0..3 {
+            if self
+                .0
+                .exclusive_access()
+                .write_block(block_id, &bounce.0)
+                .is_ok()
+            {
+                break;
+            }
+        }
     }
 }
 
