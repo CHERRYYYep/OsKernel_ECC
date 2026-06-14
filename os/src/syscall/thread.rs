@@ -74,6 +74,13 @@ pub fn sys_gettid() -> isize {
         .tid as isize
 }
 
+pub fn sys_set_tid_address(tidptr: usize) -> isize {
+    let task = current_task().unwrap();
+    let mut task_inner = task.inner_exclusive_access();
+    task_inner.clear_child_tid = tidptr;
+    task_inner.res.as_ref().unwrap().tid as isize
+}
+
 /// wait for a thread to exit syscall
 ///
 /// thread does not exist, return -1

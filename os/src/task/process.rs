@@ -40,6 +40,8 @@ pub struct ProcessControlBlockInner {
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
     /// current working directory
     pub cwd: String,
+    /// Scheduling priority hint. Lower values mean higher priority.
+    pub priority: isize,
     /// signal flags
     pub signals: SignalFlags,
     /// initial program break
@@ -196,6 +198,7 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                     ],
                     cwd: String::from("/"),
+                    priority: 2,
                     signals: SignalFlags::empty(),
                     heap_bottom: ustack_base + USER_STACK_SIZE,
                     program_brk: ustack_base + USER_STACK_SIZE,
@@ -232,6 +235,7 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                     ],
                     cwd,
+                    priority: 2,
                     signals: SignalFlags::empty(),
                     heap_bottom: ustack_base + USER_STACK_SIZE,
                     program_brk: ustack_base + USER_STACK_SIZE,
@@ -322,6 +326,7 @@ impl ProcessControlBlock {
                     exit_code: 0,
                     fd_table: new_fd_table,
                     cwd: parent.cwd.clone(),
+                    priority: parent.priority,
                     signals: SignalFlags::empty(),
                     heap_bottom: parent.heap_bottom,
                     program_brk: parent.program_brk,

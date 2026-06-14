@@ -23,6 +23,7 @@ mod task;
 use self::id::TaskUserRes;
 use crate::task::manager::add_stopping_task;
 use crate::timer::remove_timer;
+use crate::mm::translated_refmut;
 use alloc::{sync::Arc, vec::Vec};
 use manager::fetch_task;
 use switch::__switch;
@@ -80,6 +81,11 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     let mut task_inner = task.inner_exclusive_access();
     let process = task.process.upgrade().unwrap();
     let tid = task_inner.res.as_ref().unwrap().tid;
+    let clear_child_tid = task_inner.clear_child_tid;
+    if clear_child_tid != 0 {
+        let token = process.inner_exclusive_access().memory_set.token();
+        *translated_refmut(token, clear_child_tid as *mut i32) = 0;
+    }
     // record exit code
     task_inner.exit_code = Some(exit_code);
     task_inner.res = None;

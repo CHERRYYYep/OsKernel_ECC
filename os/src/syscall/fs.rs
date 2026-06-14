@@ -1,10 +1,13 @@
 use crate::fs::{ext4, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, File, OpenFlags, StatMode};
 use crate::mm::{translated_byte_buffer, translated_refmut, translated_str, UserBuffer};
+use crate::sync::UPSafeCell;
 use crate::task::{current_process, current_task, current_user_token};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use lazy_static::*;
 
 const AT_FDCWD: isize = -100;
 const AT_REMOVEDIR: u32 = 0x200;
@@ -13,6 +16,17 @@ const LINUX_O_RDWR: u32 = 0x002;
 const LINUX_O_CREAT: u32 = 0x040;
 const LINUX_O_TRUNC: u32 = 0x200;
 const LINUX_O_DIRECTORY: u32 = 0x10000;
+
+struct MountEntry {
+    _source: String,
+    _fstype: String,
+    _flags: usize,
+}
+
+lazy_static! {
+    static ref MOUNT_TABLE: UPSafeCell<BTreeMap<String, MountEntry>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+}
 
 fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -530,15 +544,64 @@ pub fn sys_unlinkat(dirfd: usize, name: *const u8, flags: u32) -> isize {
 }
 
 pub fn sys_mount(
-    _special: *const u8,
-    _dir: *const u8,
-    _fstype: *const u8,
-    _flags: usize,
+    special: *const u8,
+    dir: *const u8,
+    fstype: *const u8,
+    flags: usize,
     _data: *const u8,
 ) -> isize {
+    if dir.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let raw_dir = translated_str(token, dir);
+    let Some(target) = resolve_path(AT_FDCWD as usize, raw_dir.as_str()) else {
+        return -1;
+    };
+    let Some(inode) = open_file(target.as_str(), OpenFlags::DIRECTORY) else {
+        return -1;
+    };
+    if !inode.is_dir() {
+        return -1;
+    }
+    let source = if special.is_null() {
+        String::new()
+    } else {
+        translated_str(token, special)
+    };
+    let fstype = if fstype.is_null() {
+        String::new()
+    } else {
+        translated_str(token, fstype)
+    };
+    let mut table = MOUNT_TABLE.exclusive_access();
+    if table.contains_key(target.as_str()) {
+        return -1;
+    }
+    table.insert(
+        target,
+        MountEntry {
+            _source: source,
+            _fstype: fstype,
+            _flags: flags,
+        },
+    );
     0
 }
 
-pub fn sys_umount2(_special: *const u8, _flags: usize) -> isize {
-    0
+pub fn sys_umount2(special: *const u8, _flags: usize) -> isize {
+    if special.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let raw_target = translated_str(token, special);
+    let Some(target) = resolve_path(AT_FDCWD as usize, raw_target.as_str()) else {
+        return -1;
+    };
+    let mut table = MOUNT_TABLE.exclusive_access();
+    if table.remove(target.as_str()).is_some() {
+        0
+    } else {
+        -1
+    }
 }

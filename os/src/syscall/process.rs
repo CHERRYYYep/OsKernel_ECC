@@ -46,17 +46,17 @@ fn resolve_exec_path(raw_path: &str) -> String {
     }
 }
 
-fn push_unique_path(paths: &mut Vec<String>, path: String) {
-    if !paths.iter().any(|item| item == &path) {
-        paths.push(path);
-    }
-}
-
 #[repr(C)]
 #[derive(Debug)]
 pub struct TimeVal {
     pub sec: usize,
     pub usec: usize,
+}
+
+#[repr(C)]
+pub struct TimeSpec {
+    pub sec: usize,
+    pub nsec: usize,
 }
 
 #[repr(C)]
@@ -166,38 +166,18 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
             .to_string();
         args_vec.push(fallback);
     }
-    let mut candidates = Vec::new();
-    push_unique_path(&mut candidates, path.clone());
-    if path.starts_with('/') {
-        push_unique_path(&mut candidates, path.trim_start_matches('/').to_string());
+    let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+        return -1;
+    };
+    let all_data = app_inode.read_all();
+    if all_data.is_empty() {
+        return -1;
     }
-    if !raw_path.starts_with('/') {
-        let name = raw_path.rsplit('/').next().unwrap_or(raw_path.as_str());
-        let cwd = current_process().inner_exclusive_access().cwd.clone();
-        if cwd.starts_with("/musl/") {
-            push_unique_path(&mut candidates, format!("/musl/basic/{}", name));
-        }
-        if cwd.starts_with("/glibc/") {
-            push_unique_path(&mut candidates, format!("/glibc/basic/{}", name));
-        }
-        push_unique_path(&mut candidates, format!("/glibc/basic/{}", name));
-        push_unique_path(&mut candidates, format!("/musl/basic/{}", name));
-    }
-    for candidate in candidates {
-        let Some(app_inode) = open_file(candidate.as_str(), OpenFlags::RDONLY) else {
-            continue;
-        };
-        let all_data = app_inode.read_all();
-        if all_data.is_empty() {
-            continue;
-        }
-        let process = current_process();
-        let argc = args_vec.len();
-        process.exec(all_data.as_slice(), args_vec);
-        // return argc because cx.x[10] will be covered with it later
-        return argc as isize;
-    }
-    -1
+    let process = current_process();
+    let argc = args_vec.len();
+    process.exec(all_data.as_slice(), args_vec);
+    // return argc because cx.x[10] will be covered with it later
+    argc as isize
 }
 
 /// waitpid syscall
@@ -270,6 +250,9 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
 /// HINT: You might reimplement it with virtual memory management.
 /// HINT: What if [`TimeVal`] is splitted by two pages ?
 pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+    if _ts.is_null() {
+        return -1;
+    }
     let us = get_time_us();
     let tv = TimeVal {
         sec: us / 1_000_000,
@@ -285,6 +268,37 @@ pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
     }
     let token = current_user_token();
     let user_buf = translated_byte_buffer(token, _ts as *mut u8, raw.len());
+    let mut pos = 0usize;
+    for slice in user_buf.iter() {
+        if pos >= raw.len() {
+            break;
+        }
+        let n = (raw.len() - pos).min(slice.len());
+        unsafe { core::ptr::copy_nonoverlapping(raw[pos..].as_ptr(), slice.as_ptr() as *mut u8, n) };
+        pos += n;
+    }
+    0
+}
+
+pub fn sys_clock_gettime(_clock_id: usize, ts: *mut TimeSpec) -> isize {
+    if ts.is_null() {
+        return -1;
+    }
+    let us = get_time_us();
+    let tv = TimeSpec {
+        sec: us / 1_000_000,
+        nsec: (us % 1_000_000) * 1_000,
+    };
+    let mut raw = [0u8; size_of::<TimeSpec>()];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (&tv as *const TimeSpec).cast::<u8>(),
+            raw.as_mut_ptr(),
+            raw.len(),
+        );
+    }
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, ts as *mut u8, raw.len());
     let mut pos = 0usize;
     for slice in user_buf.iter() {
         if pos >= raw.len() {
@@ -462,15 +476,15 @@ pub fn sys_spawn(_path: *const u8) -> isize {
 /// YOUR JOB: Set task priority
 pub fn sys_set_priority(_prio: isize) -> isize {
     if _prio < 2 {
-        -1
-    } else {
-        _prio
+        return -1;
     }
+    current_process().inner_exclusive_access().priority = _prio;
+    _prio
 }
 
 pub fn sys_nanosleep(req: *const usize, _rem: *mut usize) -> isize {
     if req.is_null() {
-        return 0;
+        return -1;
     }
     let token = current_user_token();
     let sec = *translated_ref(token, req);
