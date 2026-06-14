@@ -79,6 +79,9 @@ bitflags! {
     }
 }
 
-pub use inode::{list_apps, list_root_entries, mkdir_p, open_file, remove_path, reset_overlay, OSInode, OpenFlags};
+pub use inode::{
+    list_apps, list_root_entries, mkdir_p, open_file, remove_path, rename_path, reset_overlay,
+    OSInode, OpenFlags,
+};
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

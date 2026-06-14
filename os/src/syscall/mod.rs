@@ -16,6 +16,8 @@ pub const SYSCALL_OPENAT: usize = 56;
 pub const SYSCALL_GETCWD: usize = 17;
 /// chdir syscall
 pub const SYSCALL_CHDIR: usize = 49;
+/// faccessat syscall
+pub const SYSCALL_FACCESSAT: usize = 48;
 /// mkdirat syscall
 pub const SYSCALL_MKDIRAT: usize = 34;
 /// close syscall
@@ -28,10 +30,36 @@ pub const SYSCALL_LSEEK: usize = 62;
 pub const SYSCALL_READ: usize = 63;
 /// write syscall
 pub const SYSCALL_WRITE: usize = 64;
+/// readv syscall
+pub const SYSCALL_READV: usize = 65;
+/// pread64 syscall
+pub const SYSCALL_PREAD64: usize = 67;
+/// pwrite64 syscall
+pub const SYSCALL_PWRITE64: usize = 68;
+/// sendfile syscall
+pub const SYSCALL_SENDFILE: usize = 71;
+/// pselect6 syscall
+pub const SYSCALL_PSELECT6: usize = 72;
+/// ppoll syscall
+pub const SYSCALL_PPOLL: usize = 73;
+/// writev syscall
+pub const SYSCALL_WRITEV: usize = 66;
+/// readlinkat syscall
+pub const SYSCALL_READLINKAT: usize = 78;
+/// newfstatat syscall
+pub const SYSCALL_NEWFSTATAT: usize = 79;
+/// utimensat syscall
+pub const SYSCALL_UTIMENSAT: usize = 88;
+/// fcntl syscall
+pub const SYSCALL_FCNTL: usize = 25;
+/// ioctl syscall
+pub const SYSCALL_IOCTL: usize = 29;
 /// unlinkat syscall
 pub const SYSCALL_UNLINKAT: usize = 35;
 /// linkat syscall
 pub const SYSCALL_LINKAT: usize = 37;
+/// renameat syscall
+pub const SYSCALL_RENAMEAT: usize = 38;
 /// mount syscall
 pub const SYSCALL_MOUNT: usize = 40;
 /// umount2 syscall
@@ -42,10 +70,22 @@ pub const SYSCALL_FSTAT: usize = 80;
 pub const SYSCALL_EXIT_GROUP: usize = 94;
 /// set_tid_address syscall
 pub const SYSCALL_SET_TID_ADDRESS: usize = 96;
+/// set_robust_list syscall
+pub const SYSCALL_SET_ROBUST_LIST: usize = 99;
 /// futex syscall
 pub const SYSCALL_FUTEX: usize = 98;
 /// clock_gettime syscall
 pub const SYSCALL_CLOCK_GETTIME: usize = 113;
+/// clock_nanosleep syscall
+pub const SYSCALL_CLOCK_NANOSLEEP: usize = 115;
+/// syslog syscall
+pub const SYSCALL_SYSLOG: usize = 116;
+/// mprotect syscall
+pub const SYSCALL_MPROTECT: usize = 226;
+/// prlimit64 syscall
+pub const SYSCALL_PRLIMIT64: usize = 261;
+/// getrandom syscall
+pub const SYSCALL_GETRANDOM: usize = 278;
 /// exit syscall
 pub const SYSCALL_EXIT: usize = 93;
 /// sleep syscall
@@ -56,26 +96,34 @@ pub const SYSCALL_YIELD: usize = 124;
 pub const SYSCALL_KILL: usize = 129;
 /// uname syscall
 pub const SYSCALL_UNAME: usize = 160;
-/*
 /// sigaction syscall
-pub const SYSCALL_SIGACTION: usize = 134;
+pub const SYSCALL_RT_SIGACTION: usize = 134;
 /// sigprocmask syscall
-pub const SYSCALL_SIGPROCMASK: usize = 135;
-/// sigreturn syscall
-pub const SYSCALL_SIGRETURN: usize = 139;
-*/
+pub const SYSCALL_RT_SIGPROCMASK: usize = 135;
 /// gettimeofday syscall
 pub const SYSCALL_GETTIMEOFDAY: usize = 169;
 /// getpid syscall
 pub const SYSCALL_GETPID: usize = 172;
 /// getppid syscall
 pub const SYSCALL_GETPPID: usize = 173;
+/// getuid syscall
+pub const SYSCALL_GETUID: usize = 174;
+/// geteuid syscall
+pub const SYSCALL_GETEUID: usize = 175;
+/// getgid syscall
+pub const SYSCALL_GETGID: usize = 176;
+/// getegid syscall
+pub const SYSCALL_GETEGID: usize = 177;
+/// sysinfo syscall
+pub const SYSCALL_SYSINFO: usize = 179;
 /// times syscall
 pub const SYSCALL_TIMES: usize = 153;
 /// gettid syscall
 pub const SYSCALL_GETTID: usize = 178;
 /// statx syscall
 pub const SYSCALL_STATX: usize = 291;
+/// renameat2 syscall
+pub const SYSCALL_RENAMEAT2: usize = 276;
 /// fork syscall
 pub const SYSCALL_FORK: usize = 220;
 /// exec syscall
@@ -106,6 +154,8 @@ pub const SYSCALL_DUP3: usize = 24;
 pub const SYSCALL_PIPE: usize = 59;
 /// thread_create syscall
 pub const SYSCALL_THREAD_CREATE: usize = 460;
+/// faccessat2 syscall
+pub const SYSCALL_FACCESSAT2: usize = 439;
 /// waittid syscall
 pub const SYSCALL_WAITTID: usize = 462;
 /// mutex_create syscall
@@ -146,13 +196,20 @@ use thread::*;
 
 /// handle syscall exception with `syscall_id` and other arguments
 pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
-    match syscall_id {
+    let ret = match syscall_id {
         SYSCALL_DUP => sys_dup(args[0]),
         SYSCALL_DUP3 => sys_dup3(args[0], args[1]),
+        SYSCALL_FCNTL => sys_fcntl(args[0], args[1], args[2]),
+        SYSCALL_IOCTL => sys_ioctl(args[0], args[1], args[2]),
         SYSCALL_GETCWD => sys_getcwd(args[0] as *mut u8, args[1]),
         SYSCALL_CHDIR => sys_chdir(args[0] as *const u8),
+        SYSCALL_FACCESSAT | SYSCALL_FACCESSAT2 => {
+            sys_faccessat(args[0], args[1] as *const u8, args[2], args[3])
+        }
         SYSCALL_MKDIRAT => sys_mkdirat(args[0], args[1] as *const u8, args[2] as u32),
         SYSCALL_LINKAT => sys_linkat(args[1] as *const u8, args[3] as *const u8),
+        SYSCALL_RENAMEAT => sys_renameat(args[0], args[1] as *const u8, args[2], args[3] as *const u8),
+        SYSCALL_RENAMEAT2 => sys_renameat(args[0], args[1] as *const u8, args[2], args[3] as *const u8),
         SYSCALL_UNLINKAT => sys_unlinkat(args[0], args[1] as *const u8, args[2] as u32),
         SYSCALL_OPENAT => sys_openat(args[0], args[1] as *const u8, args[2] as u32, args[3] as u32),
         SYSCALL_CLOSE => sys_close(args[0]),
@@ -161,6 +218,20 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_LSEEK => sys_lseek(args[0], args[1] as isize, args[2]),
         SYSCALL_READ => sys_read(args[0], args[1] as *const u8, args[2]),
         SYSCALL_WRITE => sys_write(args[0], args[1] as *const u8, args[2]),
+        SYSCALL_READV => sys_readv(args[0], args[1] as *const usize, args[2]),
+        SYSCALL_PREAD64 => sys_pread64(args[0], args[1] as *const u8, args[2], args[3]),
+        SYSCALL_PWRITE64 => sys_pwrite64(args[0], args[1] as *const u8, args[2], args[3]),
+        SYSCALL_SENDFILE => sys_sendfile(args[0], args[1], args[2], args[3]),
+        SYSCALL_PSELECT6 => 0,
+        SYSCALL_PPOLL => sys_ppoll(args[0] as *mut u8, args[1], args[2], args[3], args[4]),
+        SYSCALL_WRITEV => sys_writev(args[0], args[1] as *const usize, args[2]),
+        SYSCALL_READLINKAT => {
+            sys_readlinkat(args[0], args[1] as *const u8, args[2] as *mut u8, args[3])
+        }
+        SYSCALL_NEWFSTATAT => {
+            sys_newfstatat(args[0], args[1] as *const u8, args[2] as *mut u8, args[3] as u32)
+        }
+        SYSCALL_UTIMENSAT => sys_utimensat(args[0], args[1] as *const u8, args[2], args[3] as u32),
         SYSCALL_FSTAT => sys_fstat(args[0], args[1] as *mut u8),
         SYSCALL_MOUNT => sys_mount(
             args[0] as *const u8,
@@ -177,14 +248,21 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_TIMES => sys_times(args[0] as *mut usize),
         SYSCALL_GETPID => sys_getpid(),
         SYSCALL_GETPPID => sys_getppid(),
+        SYSCALL_GETUID | SYSCALL_GETEUID | SYSCALL_GETGID | SYSCALL_GETEGID => sys_get_identity(),
         SYSCALL_GETTID => sys_gettid(),
         SYSCALL_FORK => sys_clone(args[0], args[1]),
         SYSCALL_EXEC => sys_exec(args[0] as *const u8, args[1] as *const usize, args[2] as *const usize),
         SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32),
         SYSCALL_GETTIMEOFDAY => sys_get_time(args[0] as *mut TimeVal, args[1]),
         SYSCALL_CLOCK_GETTIME => sys_clock_gettime(args[0], args[1] as *mut TimeSpec),
+        SYSCALL_CLOCK_NANOSLEEP => sys_nanosleep(args[2] as *const usize, args[3] as *mut usize),
+        SYSCALL_SYSLOG => sys_syslog(args[0], args[1] as *mut u8, args[2]),
+        SYSCALL_SYSINFO => sys_sysinfo(args[0] as *mut SysInfo),
         SYSCALL_MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
+        SYSCALL_MPROTECT => sys_mprotect(args[0], args[1], args[2]),
         SYSCALL_MUNMAP => sys_munmap(args[0], args[1]),
+        SYSCALL_PRLIMIT64 => sys_prlimit64(args[0], args[1], args[2], args[3]),
+        SYSCALL_GETRANDOM => sys_getrandom(args[0] as *mut u8, args[1], args[2]),
         SYSCALL_SBRK => sys_sbrk(args[0] as i32),
         SYSCALL_SET_PRIORITY => sys_set_priority(args[0] as isize),
         SYSCALL_SPAWN => sys_spawn(args[0] as *const u8),
@@ -203,7 +281,14 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_LIST_ROOT => sys_list_root(args[0] as *mut u8, args[1]),
         SYSCALL_KILL => sys_kill(args[0], args[1] as u32),
         SYSCALL_SET_TID_ADDRESS => sys_set_tid_address(args[0]),
-        SYSCALL_FUTEX | SYSCALL_STATX => ENOSYS,
+        SYSCALL_SET_ROBUST_LIST => sys_set_robust_list(args[0], args[1]),
+        SYSCALL_RT_SIGACTION => sys_rt_sigaction(args[0], args[1], args[2], args[3]),
+        SYSCALL_RT_SIGPROCMASK => sys_rt_sigprocmask(args[0], args[1], args[2], args[3]),
+        SYSCALL_STATX => {
+            sys_statx(args[0], args[1] as *const u8, args[2] as u32, args[3] as u32, args[4] as *mut u8)
+        }
+        SYSCALL_FUTEX => ENOSYS,
         _ => ENOSYS,
-    }
+    };
+    ret
 }

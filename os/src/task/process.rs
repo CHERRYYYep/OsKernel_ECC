@@ -7,7 +7,7 @@ use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
 use crate::fs::{File, Stdin, Stdout};
 use crate::config::USER_STACK_SIZE;
-use crate::mm::{translated_refmut, MemorySet, KERNEL_SPACE};
+use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
 use alloc::string::String;
@@ -15,6 +15,25 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefMut;
+use core::mem::size_of;
+
+const AT_NULL: usize = 0;
+const AT_PHDR: usize = 3;
+const AT_PHENT: usize = 4;
+const AT_PHNUM: usize = 5;
+const AT_PAGESZ: usize = 6;
+const AT_BASE: usize = 7;
+const AT_FLAGS: usize = 8;
+const AT_ENTRY: usize = 9;
+const AT_UID: usize = 11;
+const AT_EUID: usize = 12;
+const AT_GID: usize = 13;
+const AT_EGID: usize = 14;
+const AT_CLKTCK: usize = 17;
+const AT_SECURE: usize = 23;
+const AT_RANDOM: usize = 25;
+const RISCV_TLS_TP_OFFSET: usize = 0x800;
+const USER_PAGE_SIZE: usize = 4096;
 
 /// Process Control Block
 pub struct ProcessControlBlock {
@@ -40,10 +59,18 @@ pub struct ProcessControlBlockInner {
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
     /// current working directory
     pub cwd: String,
+    /// executable path used by readlinkat("/proc/self/exe")
+    pub exe_path: String,
     /// Scheduling priority hint. Lower values mean higher priority.
     pub priority: isize,
     /// signal flags
     pub signals: SignalFlags,
+    /// Linux rt_sigaction compatibility storage.
+    pub sigactions: [[usize; 4]; 65],
+    /// Linux rt_sigprocmask compatibility storage.
+    pub sigmask: usize,
+    /// Linux robust futex list head, stored for ABI compatibility.
+    pub robust_list: usize,
     /// initial program break
     pub heap_bottom: usize,
     /// current program break
@@ -101,7 +128,7 @@ impl ProcessControlBlock {
     fn init_main_task(
         process: &Arc<Self>,
         ustack_base: usize,
-        entry_point: usize,
+        elf_info: ElfInfo,
         args: Vec<String>,
     ) {
         let task = Arc::new(TaskControlBlock::new(
@@ -114,18 +141,17 @@ impl ProcessControlBlock {
         let ustack_top = task_inner.res.as_ref().unwrap().ustack_top();
         let kstack_top = task.kstack.get_top();
         drop(task_inner);
-        let (user_sp, argc, argv_base) = Self::push_args(process, args, ustack_top);
+        let (user_sp, argc, argv_base, tp) =
+            Self::push_args(process, args, ustack_top, elf_info);
         let mut cx = TrapContext::app_init_context(
-            entry_point,
+            elf_info.entry,
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),
             kstack_top,
             trap_handler as *const () as usize,
         );
-        if argc > 0 {
-            cx.x[10] = argc;
-            cx.x[11] = argv_base;
-        }
+        let _ = (argc, argv_base);
+        cx.x[4] = tp;
         *trap_cx = cx;
         let mut process_inner = process.inner_exclusive_access();
         process_inner.tasks.push(Some(Arc::clone(&task)));
@@ -138,35 +164,107 @@ impl ProcessControlBlock {
         process: &Arc<Self>,
         args: Vec<String>,
         ustack_top: usize,
-    ) -> (usize, usize, usize) {
+        elf_info: ElfInfo,
+    ) -> (usize, usize, usize, usize) {
         let token = process.inner_exclusive_access().memory_set.token();
         let mut user_sp = ustack_top;
-        if args.is_empty() {
-            return (user_sp, 0, 0);
+        let mut tp = 0usize;
+
+        if elf_info.tls_memsz != 0 {
+            tp = elf_info.tls_base + RISCV_TLS_TP_OFFSET;
+            let tls_data = tp - RISCV_TLS_TP_OFFSET;
+            for i in 0..elf_info.tls_memsz {
+                *translated_refmut(token, (tls_data + i) as *mut u8) = 0;
+            }
+            for i in 0..elf_info.tls_filesz {
+                let byte = *translated_refmut(token, (elf_info.tls_vaddr + i) as *mut u8);
+                *translated_refmut(token, (tls_data + i) as *mut u8) = byte;
+            }
         }
-        user_sp -= (args.len() + 1) * core::mem::size_of::<usize>();
-        let argv_base = user_sp;
-        let mut argv: Vec<_> = (0..=args.len())
-            .map(|arg| {
-                translated_refmut(
-                    token,
-                    (argv_base + arg * core::mem::size_of::<usize>()) as *mut usize,
-                )
-            })
-            .collect();
-        *argv[args.len()] = 0;
-        for i in 0..args.len() {
-            user_sp -= args[i].len() + 1;
-            *argv[i] = user_sp;
-            let mut p = user_sp;
-            for c in args[i].as_bytes() {
+
+        let mut arg_ptrs = Vec::new();
+        for arg in args.iter().rev() {
+            user_sp -= arg.len() + 1;
+            let ptr = user_sp;
+            let mut p = ptr;
+            for c in arg.as_bytes() {
                 *translated_refmut(token, p as *mut u8) = *c;
                 p += 1;
             }
             *translated_refmut(token, p as *mut u8) = 0;
+            arg_ptrs.push(ptr);
         }
-        user_sp -= user_sp % core::mem::size_of::<usize>();
-        (user_sp, args.len(), argv_base)
+        arg_ptrs.reverse();
+
+        let envs = ["PATH=/bin:/sbin:/usr/bin:/usr/sbin:.", "HOME=/", "TERM=vt100"];
+        let mut env_ptrs = Vec::new();
+        for env in envs.iter().rev() {
+            user_sp -= env.len() + 1;
+            let ptr = user_sp;
+            let mut p = ptr;
+            for c in env.as_bytes() {
+                *translated_refmut(token, p as *mut u8) = *c;
+                p += 1;
+            }
+            *translated_refmut(token, p as *mut u8) = 0;
+            env_ptrs.push(ptr);
+        }
+        env_ptrs.reverse();
+
+        user_sp -= 16;
+        let random_addr = user_sp;
+        for i in 0..16 {
+            *translated_refmut(token, (random_addr + i) as *mut u8) =
+                (0x5au8).wrapping_add(i as u8);
+        }
+        user_sp &= !0xf;
+
+        let mut stack = Vec::new();
+        stack.push(args.len());
+        for ptr in arg_ptrs {
+            stack.push(ptr);
+        }
+        stack.push(0);
+        for ptr in env_ptrs {
+            stack.push(ptr);
+        }
+        stack.push(0);
+
+        let auxv = [
+            (AT_PHDR, elf_info.phdr),
+            (AT_PHENT, elf_info.phent),
+            (AT_PHNUM, elf_info.phnum),
+            (AT_PAGESZ, USER_PAGE_SIZE),
+            (AT_BASE, 0),
+            (AT_FLAGS, 0),
+            (AT_ENTRY, elf_info.entry),
+            (AT_UID, 0),
+            (AT_EUID, 0),
+            (AT_GID, 0),
+            (AT_EGID, 0),
+            (AT_CLKTCK, 100),
+            (AT_SECURE, 0),
+            (AT_RANDOM, random_addr),
+            (AT_NULL, 0),
+        ];
+        for (key, value) in auxv {
+            stack.push(key);
+            stack.push(value);
+        }
+
+        user_sp = (user_sp - stack.len() * size_of::<usize>()) & !0xf;
+        for (i, value) in stack.iter().enumerate() {
+            *translated_refmut(
+                token,
+                (user_sp + i * size_of::<usize>()) as *mut usize,
+            ) = *value;
+        }
+        let argv_base = if args.is_empty() {
+            0
+        } else {
+            user_sp + size_of::<usize>()
+        };
+        (user_sp, args.len(), argv_base, tp)
     }
 
     /// inner_exclusive_access
@@ -177,7 +275,7 @@ impl ProcessControlBlock {
     pub fn new(elf_data: &[u8]) -> Arc<Self> {
         trace!("kernel: ProcessControlBlock::new");
         // memory_set with elf program headers/trampoline/trap context/user stack
-        let (memory_set, ustack_base, entry_point) = MemorySet::from_elf(elf_data);
+        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
         // allocate a pid
         let pid_handle = pid_alloc();
         let process = Arc::new(Self {
@@ -198,8 +296,12 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                     ],
                     cwd: String::from("/"),
+                    exe_path: String::new(),
                     priority: 2,
                     signals: SignalFlags::empty(),
+                    sigactions: [[0; 4]; 65],
+                    sigmask: 0,
+                    robust_list: 0,
                     heap_bottom: ustack_base + USER_STACK_SIZE,
                     program_brk: ustack_base + USER_STACK_SIZE,
                     next_mmap: 0x1000_0000,
@@ -212,13 +314,13 @@ impl ProcessControlBlock {
                 })
             },
         });
-        Self::init_main_task(&process, ustack_base, entry_point, Vec::new());
+        Self::init_main_task(&process, ustack_base, elf_info, Vec::new());
         process
     }
 
     /// spawn a top-level user process with argv and cwd supplied by the kernel.
     pub fn spawn_root(elf_data: &[u8], args: Vec<String>, cwd: String) -> Arc<Self> {
-        let (memory_set, ustack_base, entry_point) = MemorySet::from_elf(elf_data);
+        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
         let pid_handle = pid_alloc();
         let process = Arc::new(Self {
             pid: pid_handle,
@@ -235,8 +337,12 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                     ],
                     cwd,
+                    exe_path: String::new(),
                     priority: 2,
                     signals: SignalFlags::empty(),
+                    sigactions: [[0; 4]; 65],
+                    sigmask: 0,
+                    robust_list: 0,
                     heap_bottom: ustack_base + USER_STACK_SIZE,
                     program_brk: ustack_base + USER_STACK_SIZE,
                     next_mmap: 0x1000_0000,
@@ -249,7 +355,7 @@ impl ProcessControlBlock {
                 })
             },
         });
-        Self::init_main_task(&process, ustack_base, entry_point, args);
+        Self::init_main_task(&process, ustack_base, elf_info, args);
         process
     }
 
@@ -259,7 +365,7 @@ impl ProcessControlBlock {
         assert_eq!(self.inner_exclusive_access().thread_count(), 1);
         // memory_set with elf program headers/trampoline/trap context/user stack
         trace!("kernel: exec .. MemorySet::from_elf");
-        let (memory_set, ustack_base, entry_point) = MemorySet::from_elf(elf_data);
+        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
         // substitute memory_set
         trace!("kernel: exec .. substitute memory_set");
         {
@@ -278,21 +384,19 @@ impl ProcessControlBlock {
         task_inner.res.as_mut().unwrap().alloc_user_res();
         task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
         trace!("kernel: exec .. push arguments on user stack");
-        let (user_sp, argc, argv_base) =
-            Self::push_args(self, args.clone(), task_inner.res.as_mut().unwrap().ustack_top());
+        let (user_sp, argc, argv_base, tp) =
+            Self::push_args(self, args.clone(), task_inner.res.as_mut().unwrap().ustack_top(), elf_info);
         // initialize trap_cx
         trace!("kernel: exec .. initialize trap_cx");
         let mut trap_cx = TrapContext::app_init_context(
-            entry_point,
+            elf_info.entry,
             user_sp,
             KERNEL_SPACE.exclusive_access().token(),
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
-        if argc > 0 {
-            trap_cx.x[10] = argc;
-            trap_cx.x[11] = argv_base;
-        }
+        let _ = (argc, argv_base);
+        trap_cx.x[4] = tp;
         *task_inner.get_trap_cx() = trap_cx;
     }
 
@@ -326,8 +430,12 @@ impl ProcessControlBlock {
                     exit_code: 0,
                     fd_table: new_fd_table,
                     cwd: parent.cwd.clone(),
+                    exe_path: parent.exe_path.clone(),
                     priority: parent.priority,
                     signals: SignalFlags::empty(),
+                    sigactions: parent.sigactions,
+                    sigmask: parent.sigmask,
+                    robust_list: 0,
                     heap_bottom: parent.heap_bottom,
                     program_brk: parent.program_brk,
                     next_mmap: parent.next_mmap,

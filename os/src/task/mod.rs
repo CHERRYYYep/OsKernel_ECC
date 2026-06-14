@@ -23,7 +23,7 @@ mod task;
 use self::id::TaskUserRes;
 use crate::task::manager::add_stopping_task;
 use crate::timer::remove_timer;
-use crate::mm::translated_refmut;
+use crate::mm::{PageTable, VirtAddr};
 use alloc::{sync::Arc, vec::Vec};
 use manager::fetch_task;
 use switch::__switch;
@@ -84,7 +84,9 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     let clear_child_tid = task_inner.clear_child_tid;
     if clear_child_tid != 0 {
         let token = process.inner_exclusive_access().memory_set.token();
-        *translated_refmut(token, clear_child_tid as *mut i32) = 0;
+        if let Some(pa) = PageTable::from_token(token).translate_va(VirtAddr::from(clear_child_tid)) {
+            *pa.get_mut::<i32>() = 0;
+        }
     }
     // record exit code
     task_inner.exit_code = Some(exit_code);

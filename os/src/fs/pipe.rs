@@ -166,12 +166,12 @@ impl File for Pipe {
         loop {
             let mut ring_buffer = self.buffer.exclusive_access();
             if ring_buffer.all_read_ends_closed() {
-                return already_write;
+                return if already_write == 0 { usize::MAX } else { already_write };
             }
             let loop_write = ring_buffer.available_write();
             if loop_write == 0 {
                 if ring_buffer.all_read_ends_closed() {
-                    return already_write;
+                    return if already_write == 0 { usize::MAX } else { already_write };
                 }
                 drop(ring_buffer);
                 suspend_current_and_run_next();

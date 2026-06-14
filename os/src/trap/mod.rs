@@ -96,6 +96,9 @@ pub fn trap_handler() -> ! {
         Trap::Exception(Exception::IllegalInstruction) => {
             current_add_signal(SignalFlags::SIGILL);
         }
+        Trap::Exception(Exception::Breakpoint) => {
+            current_add_signal(SignalFlags::SIGABRT);
+        }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
             set_next_trigger();
             check_timer();
@@ -147,8 +150,12 @@ pub fn trap_return() -> ! {
 #[no_mangle]
 pub fn trap_from_kernel() -> ! {
     use riscv::register::sepc;
-    trace!("stval = {:#x}, sepc = {:#x}", stval::read(), sepc::read());
-    panic!("a trap {:?} from kernel!", scause::read().cause());
+    panic!(
+        "a trap {:?} from kernel! stval={:#x} sepc={:#x}",
+        scause::read().cause(),
+        stval::read(),
+        sepc::read(),
+    );
 }
 
 pub use context::TrapContext;

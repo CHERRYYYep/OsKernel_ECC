@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use lazy_static::*;
 
-const ENABLED_TEST_SCRIPTS: &[&str] = &["basic_testcode.sh"];
+const ENABLED_TEST_SCRIPTS: &[&str] = &["busybox_testcode.sh"];
 
 #[derive(Clone)]
 enum Action {

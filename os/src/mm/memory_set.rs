@@ -45,6 +45,29 @@ pub struct MemorySet {
     pub areas: Vec<MapArea>,
 }
 
+/// Metadata needed to build a Linux-compatible initial user stack.
+#[derive(Clone, Copy)]
+pub struct ElfInfo {
+    /// Program entry address.
+    pub entry: usize,
+    /// Virtual address of the ELF program header table.
+    pub phdr: usize,
+    /// Size of each program header entry.
+    pub phent: usize,
+    /// Number of program header entries.
+    pub phnum: usize,
+    /// Virtual address of PT_TLS initialization image.
+    pub tls_vaddr: usize,
+    /// File-backed bytes in PT_TLS.
+    pub tls_filesz: usize,
+    /// Total PT_TLS memory size, including zeroed tbss.
+    pub tls_memsz: usize,
+    /// PT_TLS alignment.
+    pub tls_align: usize,
+    /// Base of the kernel-created static TLS area.
+    pub tls_base: usize,
+}
+
 impl MemorySet {
     /// Create a new empty `MemorySet`.
     pub fn new_bare() -> Self {
@@ -187,7 +210,7 @@ impl MemorySet {
     }
     /// Include sections in elf and trampoline and TrapContext and user stack,
     /// also returns user_sp_base and entry point.
-    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, usize) {
+    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, ElfInfo) {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
@@ -197,10 +220,29 @@ impl MemorySet {
         let magic = elf_header.pt1.magic;
         assert_eq!(magic, [0x7f, 0x45, 0x4c, 0x46], "invalid elf!");
         let ph_count = elf_header.pt2.ph_count();
+        let ph_offset = elf_header.pt2.ph_offset() as usize;
+        let ph_entry_size = elf_header.pt2.ph_entry_size() as usize;
+        let mut phdr = 0usize;
+        let mut tls_vaddr = 0usize;
+        let mut tls_filesz = 0usize;
+        let mut tls_memsz = 0usize;
+        let mut tls_align = 1usize;
         let mut max_end_vpn = VirtPageNum(0);
         for i in 0..ph_count {
             let ph = elf.program_header(i).unwrap();
-            if ph.get_type().unwrap() == xmas_elf::program::Type::Load {
+            let ph_type = ph.get_type().unwrap();
+            if ph_type == xmas_elf::program::Type::Tls {
+                tls_vaddr = ph.virtual_addr() as usize;
+                tls_filesz = ph.file_size() as usize;
+                tls_memsz = ph.mem_size() as usize;
+                tls_align = ph.align() as usize;
+            }
+            if ph_type == xmas_elf::program::Type::Load {
+                let file_start = ph.offset() as usize;
+                let file_end = file_start + ph.file_size() as usize;
+                if phdr == 0 && ph_offset >= file_start && ph_offset < file_end {
+                    phdr = ph.virtual_addr() as usize + (ph_offset - file_start);
+                }
                 let start_va: VirtAddr = (ph.virtual_addr() as usize).into();
                 let end_va: VirtAddr = ((ph.virtual_addr() + ph.mem_size()) as usize).into();
                 let mut map_perm = MapPermission::U;
@@ -216,20 +258,43 @@ impl MemorySet {
                 }
                 let map_area = MapArea::new(start_va, end_va, MapType::Framed, map_perm);
                 max_end_vpn = map_area.vpn_range.get_end();
-                memory_set.push(
-                    map_area,
-                    Some(&elf.input[ph.offset() as usize..(ph.offset() + ph.file_size()) as usize]),
+                memory_set.push(map_area, None);
+                let area = memory_set.areas.last_mut().unwrap();
+                area.copy_data_with_offset(
+                    &mut memory_set.page_table,
+                    start_va.page_offset(),
+                    &elf.input[ph.offset() as usize..(ph.offset() + ph.file_size()) as usize],
                 );
             }
         }
-        // map user stack with U flags
         let max_end_va: VirtAddr = max_end_vpn.into();
         let mut user_stack_base: usize = max_end_va.into();
         user_stack_base += PAGE_SIZE;
+        let mut tls_base = 0usize;
+        if tls_memsz != 0 {
+            tls_base = user_stack_base;
+            let tls_len = (0x1000usize).max(0x800 + tls_memsz + 256);
+            memory_set.insert_framed_area(
+                tls_base.into(),
+                (tls_base + tls_len).into(),
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            );
+            user_stack_base = tls_base + tls_len + PAGE_SIZE;
+        }
         (
             memory_set,
             user_stack_base,
-            elf.header.pt2.entry_point() as usize,
+            ElfInfo {
+                entry: elf.header.pt2.entry_point() as usize,
+                phdr,
+                phent: ph_entry_size,
+                phnum: ph_count as usize,
+                tls_vaddr,
+                tls_filesz,
+                tls_memsz,
+                tls_align,
+                tls_base,
+            },
         )
     }
     /// Create a new address space by copy code&data from a exited process's address space.
@@ -380,23 +445,35 @@ impl MapArea {
     /// data: start-aligned but maybe with shorter length
     /// assume that all frames were cleared before
     pub fn copy_data(&mut self, page_table: &mut PageTable, data: &[u8]) {
+        self.copy_data_with_offset(page_table, 0, data);
+    }
+
+    /// Copy data into an area whose first byte may start inside the first page.
+    pub fn copy_data_with_offset(
+        &mut self,
+        page_table: &mut PageTable,
+        mut page_offset: usize,
+        data: &[u8],
+    ) {
         assert_eq!(self.map_type, MapType::Framed);
         let mut start: usize = 0;
         let mut current_vpn = self.vpn_range.get_start();
         let len = data.len();
         loop {
-            let src = &data[start..len.min(start + PAGE_SIZE)];
+            let copy_len = (PAGE_SIZE - page_offset).min(len - start);
+            let src = &data[start..start + copy_len];
             let dst = &mut page_table
                 .translate(current_vpn)
                 .unwrap()
                 .ppn()
-                .get_bytes_array()[..src.len()];
+                .get_bytes_array()[page_offset..page_offset + src.len()];
             dst.copy_from_slice(src);
-            start += PAGE_SIZE;
+            start += copy_len;
             if start >= len {
                 break;
             }
             current_vpn.step();
+            page_offset = 0;
         }
     }
 }

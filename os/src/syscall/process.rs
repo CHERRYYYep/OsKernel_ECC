@@ -11,6 +11,30 @@ use alloc::{format, string::{String, ToString}, vec::Vec};
 use core::mem::size_of;
 use super::sync::sys_sleep;
 
+#[repr(C)]
+struct RLimit {
+    cur: usize,
+    max: usize,
+}
+
+#[repr(C)]
+pub struct SysInfo {
+    uptime: isize,
+    loads: [usize; 3],
+    totalram: usize,
+    freeram: usize,
+    sharedram: usize,
+    bufferram: usize,
+    totalswap: usize,
+    freeswap: usize,
+    procs: u16,
+    pad: u16,
+    totalhigh: usize,
+    freehigh: usize,
+    mem_unit: u32,
+    _f: [u8; 0],
+}
+
 fn normalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -174,10 +198,11 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
         return -1;
     }
     let process = current_process();
-    let argc = args_vec.len();
+    process.inner_exclusive_access().exe_path = path.clone();
     process.exec(all_data.as_slice(), args_vec);
-    // return argc because cx.x[10] will be covered with it later
-    argc as isize
+    // Linux ELF entry receives argc/argv on the user stack. Keep a0 zero so
+    // glibc does not treat argc as the rtld_fini callback at process exit.
+    0
 }
 
 /// waitpid syscall
@@ -233,12 +258,20 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
     if let Some(process) = pid2process(pid) {
-        if let Some(flag) = SignalFlags::from_bits(signal) {
-            process.inner_exclusive_access().signals |= flag;
-            0
-        } else {
-            -1
+        if signal == 0 {
+            return 0;
         }
+        let flag = match signal {
+            2 => SignalFlags::SIGINT,
+            4 => SignalFlags::SIGILL,
+            6 => SignalFlags::SIGABRT,
+            8 => SignalFlags::SIGFPE,
+            9 | 15 => SignalFlags::SIGINT,
+            11 => SignalFlags::SIGSEGV,
+            _ => return 0,
+        };
+        process.inner_exclusive_access().signals |= flag;
+        0
     } else {
         -1
     }
@@ -397,6 +430,14 @@ pub fn sys_mmap(_start: usize, _len: usize, _port: usize, _flags: usize, fd: usi
     start as isize
 }
 
+/// mprotect syscall
+pub fn sys_mprotect(_start: usize, _len: usize, _prot: usize) -> isize {
+    if _start & 0xfff != 0 || _len == 0 {
+        return -1;
+    }
+    0
+}
+
 /// munmap syscall
 ///
 /// YOUR JOB: Implement munmap.
@@ -482,6 +523,137 @@ pub fn sys_set_priority(_prio: isize) -> isize {
     _prio
 }
 
+/// getuid/geteuid/getgid/getegid syscall
+pub fn sys_get_identity() -> isize {
+    0
+}
+
+/// prlimit64 syscall
+pub fn sys_prlimit64(_pid: usize, _resource: usize, _new_limit: usize, old_limit: usize) -> isize {
+    if old_limit != 0 {
+        let token = current_user_token();
+        *translated_refmut(
+            token,
+            old_limit as *mut RLimit,
+        ) = RLimit {
+            cur: usize::MAX,
+            max: usize::MAX,
+        };
+    }
+    0
+}
+
+/// getrandom syscall
+pub fn sys_getrandom(buf: *mut u8, len: usize, _flags: usize) -> isize {
+    if buf.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let user_buf = translated_byte_buffer(token, buf, len);
+    let mut seed = get_time_us() as u8;
+    for slice in user_buf {
+        for byte in slice.iter_mut() {
+            seed = seed.wrapping_mul(37).wrapping_add(17);
+            *byte = seed;
+        }
+    }
+    len as isize
+}
+
+/// syslog/klogctl syscall.
+pub fn sys_syslog(_typ: usize, buf: *mut u8, len: usize) -> isize {
+    if !buf.is_null() && len > 0 {
+        let token = current_user_token();
+        let user_buf = translated_byte_buffer(token, buf, len);
+        if let Some(slice) = user_buf.first() {
+            unsafe { (slice.as_ptr() as *mut u8).write(0) };
+        }
+    }
+    0
+}
+
+/// sysinfo syscall.
+pub fn sys_sysinfo(info: *mut SysInfo) -> isize {
+    if info.is_null() {
+        return -1;
+    }
+    let sysinfo = SysInfo {
+        uptime: (get_time_us() / 1_000_000) as isize,
+        loads: [0; 3],
+        totalram: 1024 * 1024 * 1024,
+        freeram: 512 * 1024 * 1024,
+        sharedram: 0,
+        bufferram: 0,
+        totalswap: 0,
+        freeswap: 0,
+        procs: 1,
+        pad: 0,
+        totalhigh: 0,
+        freehigh: 0,
+        mem_unit: 1,
+        _f: [],
+    };
+    let token = current_user_token();
+    *translated_refmut(token, info) = sysinfo;
+    0
+}
+
+/// set_robust_list syscall.
+pub fn sys_set_robust_list(head: usize, _len: usize) -> isize {
+    current_process().inner_exclusive_access().robust_list = head;
+    0
+}
+
+/// rt_sigaction syscall.
+pub fn sys_rt_sigaction(signum: usize, act: usize, oldact: usize, sigsetsize: usize) -> isize {
+    if signum == 0 || signum >= 65 || sigsetsize != size_of::<usize>() {
+        return -1;
+    }
+    let token = current_user_token();
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if oldact != 0 {
+        let old = inner.sigactions[signum];
+        for (idx, value) in old.iter().enumerate() {
+            *translated_refmut(token, (oldact + idx * size_of::<usize>()) as *mut usize) = *value;
+        }
+    }
+    if act != 0 {
+        let mut new_action = [0usize; 4];
+        for (idx, slot) in new_action.iter_mut().enumerate() {
+            *slot = *translated_ref(token, (act + idx * size_of::<usize>()) as *const usize);
+        }
+        inner.sigactions[signum] = new_action;
+    }
+    0
+}
+
+/// rt_sigprocmask syscall.
+pub fn sys_rt_sigprocmask(how: usize, set: usize, oldset: usize, sigsetsize: usize) -> isize {
+    if sigsetsize != size_of::<usize>() {
+        return -1;
+    }
+    const SIG_BLOCK: usize = 0;
+    const SIG_UNBLOCK: usize = 1;
+    const SIG_SETMASK: usize = 2;
+    let token = current_user_token();
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if oldset != 0 {
+        *translated_refmut(token, oldset as *mut usize) = inner.sigmask;
+    }
+    if set != 0 {
+        let new_mask = *translated_ref(token, set as *const usize);
+        match how {
+            SIG_BLOCK => inner.sigmask |= new_mask,
+            SIG_UNBLOCK => inner.sigmask &= !new_mask,
+            SIG_SETMASK => inner.sigmask = new_mask,
+            _ => return -1,
+        }
+    }
+    0
+}
+
 pub fn sys_nanosleep(req: *const usize, _rem: *mut usize) -> isize {
     if req.is_null() {
         return -1;
@@ -531,8 +703,8 @@ pub fn sys_uname(buf: *mut u8) -> isize {
     let fields: [&[u8]; 6] = [
         b"rCore\0",
         b"rCore\0",
-        b"0.1\0",
-        b"0.1\0",
+        b"5.10.0\0",
+        b"5.10.0\0",
         b"riscv64\0",
         b"local\0",
     ];
