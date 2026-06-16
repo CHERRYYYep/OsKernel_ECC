@@ -10,7 +10,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use lazy_static::*;
 
-const ENABLED_TEST_SCRIPTS: &[&str] = &["busybox_testcode.sh"];
+const ENABLED_TEST_SCRIPTS: &[&str] = &[
+    "basic_testcode.sh",
+    "busybox_testcode.sh",
+    "lua_testcode.sh",
+];
 
 #[derive(Clone)]
 enum Action {
@@ -309,6 +313,7 @@ fn spawn_next_action() -> bool {
                 };
                 let image = inode.read_all();
                 let proc = ProcessControlBlock::spawn_root(image.as_slice(), args, cwd);
+                proc.inner_exclusive_access().exe_path = path;
                 let pid = proc.getpid();
                 let mut state = JUDGE_STATE.exclusive_access();
                 state.running = Some(Running { pid, display });

@@ -568,7 +568,13 @@ impl File for OSInode {
                 if matches!(path.as_str(), "/glibc" | "/musl")
                     && !matches!(
                         entry.as_str(),
-                        "busybox" | "busybox_cmd.txt" | "busybox_testcode.sh"
+                        "basic"
+                            | "basic_testcode.sh"
+                            | "busybox"
+                            | "busybox_cmd.txt"
+                            | "busybox_testcode.sh"
+                            | "lua"
+                            | "lua_testcode.sh"
                     )
                 {
                     continue;

@@ -1,9 +1,16 @@
 .altmacro
+.option arch, +f, +d
 .macro SAVE_GP n
     sd x\n, \n*8(sp)
 .endm
 .macro LOAD_GP n
     ld x\n, \n*8(sp)
+.endm
+.macro SAVE_FP n
+    fsd f\n, (37+\n)*8(sp)
+.endm
+.macro LOAD_FP n
+    fld f\n, (37+\n)*8(sp)
 .endm
     .section .text.trampoline
     .globl __alltraps
@@ -28,6 +35,16 @@ __alltraps:
     csrr t1, sepc
     sd t0, 32*8(sp)
     sd t1, 33*8(sp)
+    # enable FPU access in S-mode before touching f-registers
+    li t2, 3 << 13
+    csrs sstatus, t2
+    .set n, 0
+    .rept 32
+        SAVE_FP %n
+        .set n, n+1
+    .endr
+    frcsr t2
+    sd t2, 69*8(sp)
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
@@ -51,11 +68,21 @@ __restore:
     csrw sscratch, a0
     mv sp, a0
     # now sp points to TrapContext in user space, start restoring based on it
-    # restore sstatus/sepc
+    # restore sstatus/sepc after f-registers; f-register restore itself
+    # needs FPU access enabled in current S-mode status.
     ld t0, 32*8(sp)
     ld t1, 33*8(sp)
-    csrw sstatus, t0
     csrw sepc, t1
+    li t2, 3 << 13
+    csrs sstatus, t2
+    .set n, 0
+    .rept 32
+        LOAD_FP %n
+        .set n, n+1
+    .endr
+    ld t2, 69*8(sp)
+    fscsr t2
+    csrw sstatus, t0
     # restore general purpose registers except x0/sp
     ld x1, 1*8(sp)
     ld x3, 3*8(sp)

@@ -6,7 +6,6 @@ use super::TaskControlBlock;
 use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
 use crate::fs::{File, Stdin, Stdout};
-use crate::config::USER_STACK_SIZE;
 use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
@@ -141,7 +140,7 @@ impl ProcessControlBlock {
         let ustack_top = task_inner.res.as_ref().unwrap().ustack_top();
         let kstack_top = task.kstack.get_top();
         drop(task_inner);
-        let (user_sp, argc, argv_base, tp) =
+        let (user_sp, _argc, _argv_base, tp) =
             Self::push_args(process, args, ustack_top, elf_info);
         let mut cx = TrapContext::app_init_context(
             elf_info.entry,
@@ -150,7 +149,6 @@ impl ProcessControlBlock {
             kstack_top,
             trap_handler as *const () as usize,
         );
-        let _ = (argc, argv_base);
         cx.x[4] = tp;
         *trap_cx = cx;
         let mut process_inner = process.inner_exclusive_access();
@@ -238,10 +236,10 @@ impl ProcessControlBlock {
             (AT_BASE, 0),
             (AT_FLAGS, 0),
             (AT_ENTRY, elf_info.entry),
-            (AT_UID, 0),
-            (AT_EUID, 0),
-            (AT_GID, 0),
-            (AT_EGID, 0),
+            (AT_UID, 1000),
+            (AT_EUID, 1000),
+            (AT_GID, 1000),
+            (AT_EGID, 1000),
             (AT_CLKTCK, 100),
             (AT_SECURE, 0),
             (AT_RANDOM, random_addr),
@@ -302,8 +300,8 @@ impl ProcessControlBlock {
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
-                    heap_bottom: ustack_base + USER_STACK_SIZE,
-                    program_brk: ustack_base + USER_STACK_SIZE,
+                    heap_bottom: elf_info.heap_bottom,
+                    program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -343,8 +341,8 @@ impl ProcessControlBlock {
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
-                    heap_bottom: ustack_base + USER_STACK_SIZE,
-                    program_brk: ustack_base + USER_STACK_SIZE,
+                    heap_bottom: elf_info.heap_bottom,
+                    program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
@@ -371,8 +369,8 @@ impl ProcessControlBlock {
         {
             let mut inner = self.inner_exclusive_access();
             inner.memory_set = memory_set;
-            inner.heap_bottom = ustack_base + USER_STACK_SIZE;
-            inner.program_brk = ustack_base + USER_STACK_SIZE;
+            inner.heap_bottom = elf_info.heap_bottom;
+            inner.program_brk = elf_info.heap_bottom;
             inner.next_mmap = 0x1000_0000;
         }
         // then we alloc user resource for main thread again
@@ -384,7 +382,7 @@ impl ProcessControlBlock {
         task_inner.res.as_mut().unwrap().alloc_user_res();
         task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
         trace!("kernel: exec .. push arguments on user stack");
-        let (user_sp, argc, argv_base, tp) =
+        let (user_sp, _argc, _argv_base, tp) =
             Self::push_args(self, args.clone(), task_inner.res.as_mut().unwrap().ustack_top(), elf_info);
         // initialize trap_cx
         trace!("kernel: exec .. initialize trap_cx");
@@ -395,7 +393,6 @@ impl ProcessControlBlock {
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
-        let _ = (argc, argv_base);
         trap_cx.x[4] = tp;
         *task_inner.get_trap_cx() = trap_cx;
     }

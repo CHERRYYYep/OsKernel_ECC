@@ -198,7 +198,7 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         st_rdev: 0,
         __pad: 0,
         st_size: size,
-        st_blksize: 512,
+        st_blksize: 4096,
         __pad2: 0,
         st_blocks: ((size.max(0) as u64).div_ceil(512)) as i64,
         st_atime_sec: 0,

@@ -70,6 +70,24 @@ fn resolve_exec_path(raw_path: &str) -> String {
     }
 }
 
+fn resolve_interpreter_path(raw_path: &str, script_path: &str) -> String {
+    let resolved = if raw_path == "/bin/busybox" || raw_path == "/busybox" {
+        script_path
+            .rsplit_once('/')
+            .map(|(parent, _)| {
+                if parent.is_empty() {
+                    String::from("/busybox")
+                } else {
+                    format!("{}/busybox", parent)
+                }
+            })
+            .unwrap_or_else(|| String::from("/busybox"))
+    } else {
+        raw_path.to_string()
+    };
+    resolve_exec_path(resolved.as_str())
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct TimeVal {
@@ -168,7 +186,7 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
     );
     let token = current_user_token();
     let raw_path = translated_str(token, path);
-    let path = resolve_exec_path(raw_path.as_str());
+    let mut path = resolve_exec_path(raw_path.as_str());
     let mut args_vec: Vec<String> = Vec::new();
     if !args.is_null() {
         loop {
@@ -193,12 +211,47 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
     let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
         return -1;
     };
-    let all_data = app_inode.read_all();
+    let mut all_data = app_inode.read_all();
     if all_data.is_empty() {
         return -1;
     }
+    if all_data.len() >= 2 && &all_data[..2] == b"#!" {
+        let Some(line_end) = all_data.iter().position(|byte| *byte == b'\n') else {
+            return -1;
+        };
+        let line = core::str::from_utf8(&all_data[2..line_end]).unwrap_or("").trim();
+        let mut parts = line.split_whitespace();
+        let Some(interpreter) = parts.next().map(|part| part.to_string()) else {
+            return -1;
+        };
+        let interp_args: Vec<String> = parts.map(|arg| arg.to_string()).collect();
+        let old_path = path.clone();
+        let old_args = args_vec;
+        path = resolve_interpreter_path(interpreter.as_str(), old_path.as_str());
+        let Some(interp_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+            return -1;
+        };
+        all_data = interp_inode.read_all();
+        if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
+            return -1;
+        }
+        args_vec = Vec::new();
+        args_vec.push(path.clone());
+        for arg in interp_args {
+            args_vec.push(arg);
+        }
+        args_vec.push(old_path);
+        for arg in old_args.into_iter().skip(1) {
+            args_vec.push(arg);
+        }
+    } else if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
+        return -1;
+    }
     let process = current_process();
-    process.inner_exclusive_access().exe_path = path.clone();
+    {
+        let mut inner = process.inner_exclusive_access();
+        inner.exe_path = path.clone();
+    }
     process.exec(all_data.as_slice(), args_vec);
     // Linux ELF entry receives argc/argv on the user stack. Keep a0 zero so
     // glibc does not treat argc as the rtld_fini callback at process exit.
@@ -525,18 +578,28 @@ pub fn sys_set_priority(_prio: isize) -> isize {
 
 /// getuid/geteuid/getgid/getegid syscall
 pub fn sys_get_identity() -> isize {
+    1000
+}
+
+/// setuid/setgid syscall
+pub fn sys_set_identity(_id: usize) -> isize {
     0
 }
 
 /// prlimit64 syscall
 pub fn sys_prlimit64(_pid: usize, _resource: usize, _new_limit: usize, old_limit: usize) -> isize {
     if old_limit != 0 {
+        let cur = if _resource == 3 {
+            8 * 1024 * 1024
+        } else {
+            usize::MAX
+        };
         let token = current_user_token();
         *translated_refmut(
             token,
             old_limit as *mut RLimit,
         ) = RLimit {
-            cur: usize::MAX,
+            cur,
             max: usize::MAX,
         };
     }
@@ -601,7 +664,7 @@ pub fn sys_sysinfo(info: *mut SysInfo) -> isize {
 /// set_robust_list syscall.
 pub fn sys_set_robust_list(head: usize, _len: usize) -> isize {
     current_process().inner_exclusive_access().robust_list = head;
-    0
+    -38
 }
 
 /// rt_sigaction syscall.

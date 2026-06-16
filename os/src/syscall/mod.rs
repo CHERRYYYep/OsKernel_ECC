@@ -114,6 +114,10 @@ pub const SYSCALL_GETEUID: usize = 175;
 pub const SYSCALL_GETGID: usize = 176;
 /// getegid syscall
 pub const SYSCALL_GETEGID: usize = 177;
+/// setgid syscall
+pub const SYSCALL_SETGID: usize = 144;
+/// setuid syscall
+pub const SYSCALL_SETUID: usize = 146;
 /// sysinfo syscall
 pub const SYSCALL_SYSINFO: usize = 179;
 /// times syscall
@@ -249,6 +253,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_GETPID => sys_getpid(),
         SYSCALL_GETPPID => sys_getppid(),
         SYSCALL_GETUID | SYSCALL_GETEUID | SYSCALL_GETGID | SYSCALL_GETEGID => sys_get_identity(),
+        SYSCALL_SETUID | SYSCALL_SETGID => sys_set_identity(args[0]),
         SYSCALL_GETTID => sys_gettid(),
         SYSCALL_FORK => sys_clone(args[0], args[1]),
         SYSCALL_EXEC => sys_exec(args[0] as *const u8, args[1] as *const usize, args[2] as *const usize),

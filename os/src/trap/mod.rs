@@ -15,7 +15,7 @@
 mod context;
 
 use crate::config::TRAMPOLINE;
-use crate::syscall::syscall;
+use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
     check_signals_of_current, current_add_signal, current_trap_cx, current_trap_cx_user_va,
     current_user_token, exit_current_and_run_next, suspend_current_and_run_next, SignalFlags,
@@ -77,7 +77,9 @@ pub fn trap_handler() -> ! {
             );
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
-            cx.x[10] = result as usize;
+            if syscall_id != SYSCALL_EXEC || result < 0 {
+                cx.x[10] = result as usize;
+            }
         }
         Trap::Exception(Exception::StoreFault)
         | Trap::Exception(Exception::StorePageFault)

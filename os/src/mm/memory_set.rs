@@ -66,6 +66,8 @@ pub struct ElfInfo {
     pub tls_align: usize,
     /// Base of the kernel-created static TLS area.
     pub tls_base: usize,
+    /// Initial program break, placed after the loaded ELF image.
+    pub heap_bottom: usize,
 }
 
 impl MemorySet {
@@ -268,8 +270,8 @@ impl MemorySet {
             }
         }
         let max_end_va: VirtAddr = max_end_vpn.into();
-        let mut user_stack_base: usize = max_end_va.into();
-        user_stack_base += PAGE_SIZE;
+        let heap_bottom: usize = max_end_va.into();
+        let mut user_stack_base: usize = heap_bottom + 0x0100_0000;
         let mut tls_base = 0usize;
         if tls_memsz != 0 {
             tls_base = user_stack_base;
@@ -294,6 +296,7 @@ impl MemorySet {
                 tls_memsz,
                 tls_align,
                 tls_base,
+                heap_bottom,
             },
         )
     }
