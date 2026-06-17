@@ -346,6 +346,13 @@ impl OpenFlags {
 /// Open a file or directory by canonical absolute path.
 pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let name = canonicalize_path(name);
+    let name = match name.as_str() {
+        "/lib/ld-musl-riscv64-sf.so.1" | "/lib/libc.so" => String::from("/musl/lib/libc.so"),
+        path if path.starts_with("/lib/") && path.ends_with(".so") => {
+            format!("/musl/lib/{}", &path[5..])
+        }
+        _ => name,
+    };
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     if let Some(target) = busybox_applet_target(name.as_str()) {
         return open_file(target, flags);

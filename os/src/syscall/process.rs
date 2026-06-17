@@ -689,7 +689,7 @@ pub fn sys_sysinfo(info: *mut SysInfo) -> isize {
 /// set_robust_list syscall.
 pub fn sys_set_robust_list(head: usize, _len: usize) -> isize {
     current_process().inner_exclusive_access().robust_list = head;
-    -38
+    0
 }
 
 /// rt_sigaction syscall.

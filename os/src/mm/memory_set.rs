@@ -56,6 +56,8 @@ pub struct ElfInfo {
     pub phent: usize,
     /// Number of program header entries.
     pub phnum: usize,
+    /// Base address where the ELF interpreter is loaded, or 0 for static ELF.
+    pub at_base: usize,
     /// Virtual address of PT_TLS initialization image.
     pub tls_vaddr: usize,
     /// File-backed bytes in PT_TLS.
@@ -210,17 +212,12 @@ impl MemorySet {
         }
         memory_set
     }
-    /// Include sections in elf and trampoline and TrapContext and user stack,
-    /// also returns user_sp_base and entry point.
-    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, ElfInfo) {
-        let mut memory_set = Self::new_bare();
-        // map trampoline
-        memory_set.map_trampoline();
-        // map program headers of elf, with U flag
-        let elf = xmas_elf::ElfFile::new(elf_data).unwrap();
+    fn map_elf_loads(
+        memory_set: &mut Self,
+        elf: &xmas_elf::ElfFile,
+        load_bias: usize,
+    ) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
         let elf_header = elf.header;
-        let magic = elf_header.pt1.magic;
-        assert_eq!(magic, [0x7f, 0x45, 0x4c, 0x46], "invalid elf!");
         let ph_count = elf_header.pt2.ph_count();
         let ph_offset = elf_header.pt2.ph_offset() as usize;
         let ph_entry_size = elf_header.pt2.ph_entry_size() as usize;
@@ -234,7 +231,7 @@ impl MemorySet {
             let ph = elf.program_header(i).unwrap();
             let ph_type = ph.get_type().unwrap();
             if ph_type == xmas_elf::program::Type::Tls {
-                tls_vaddr = ph.virtual_addr() as usize;
+                tls_vaddr = load_bias + ph.virtual_addr() as usize;
                 tls_filesz = ph.file_size() as usize;
                 tls_memsz = ph.mem_size() as usize;
                 tls_align = ph.align() as usize;
@@ -243,10 +240,10 @@ impl MemorySet {
                 let file_start = ph.offset() as usize;
                 let file_end = file_start + ph.file_size() as usize;
                 if phdr == 0 && ph_offset >= file_start && ph_offset < file_end {
-                    phdr = ph.virtual_addr() as usize + (ph_offset - file_start);
+                    phdr = load_bias + ph.virtual_addr() as usize + (ph_offset - file_start);
                 }
-                let start_va: VirtAddr = (ph.virtual_addr() as usize).into();
-                let end_va: VirtAddr = ((ph.virtual_addr() + ph.mem_size()) as usize).into();
+                let start_va: VirtAddr = (load_bias + ph.virtual_addr() as usize).into();
+                let end_va: VirtAddr = (load_bias + (ph.virtual_addr() + ph.mem_size()) as usize).into();
                 let mut map_perm = MapPermission::U;
                 let ph_flags = ph.flags();
                 if ph_flags.is_read() {
@@ -269,8 +266,104 @@ impl MemorySet {
                 );
             }
         }
-        let max_end_va: VirtAddr = max_end_vpn.into();
-        let heap_bottom: usize = max_end_va.into();
+        (
+            phdr,
+            ph_entry_size,
+            ph_count as usize,
+            tls_vaddr,
+            tls_filesz,
+            tls_memsz,
+            tls_align,
+            VirtAddr::from(max_end_vpn).into(),
+        )
+    }
+
+    /// Include sections in elf and trampoline and TrapContext and user stack,
+    /// also returns user_sp_base and entry point.
+    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, ElfInfo) {
+        let mut memory_set = Self::new_bare();
+        // map trampoline
+        memory_set.map_trampoline();
+        // map program headers of elf, with U flag
+        let elf = xmas_elf::ElfFile::new(elf_data).unwrap();
+        let elf_header = elf.header;
+        let magic = elf_header.pt1.magic;
+        assert_eq!(magic, [0x7f, 0x45, 0x4c, 0x46], "invalid elf!");
+        let (
+            phdr,
+            ph_entry_size,
+            ph_count,
+            tls_vaddr,
+            tls_filesz,
+            tls_memsz,
+            tls_align,
+            max_end_va,
+        ) = Self::map_elf_loads(&mut memory_set, &elf, 0);
+        Self::finish_elf_load(
+            memory_set,
+            elf.header.pt2.entry_point() as usize,
+            phdr,
+            ph_entry_size,
+            ph_count,
+            0,
+            tls_vaddr,
+            tls_filesz,
+            tls_memsz,
+            tls_align,
+            max_end_va,
+        )
+    }
+
+    /// Load an ELF together with its PT_INTERP dynamic loader.
+    pub fn from_elf_with_interp(elf_data: &[u8], interp_data: &[u8]) -> (Self, usize, ElfInfo) {
+        const INTERP_BASE: usize = 0x4000_0000;
+        let mut memory_set = Self::new_bare();
+        memory_set.map_trampoline();
+        let elf = xmas_elf::ElfFile::new(elf_data).unwrap();
+        let interp = xmas_elf::ElfFile::new(interp_data).unwrap();
+        assert_eq!(elf.header.pt1.magic, [0x7f, 0x45, 0x4c, 0x46], "invalid elf!");
+        assert_eq!(interp.header.pt1.magic, [0x7f, 0x45, 0x4c, 0x46], "invalid interpreter elf!");
+        let (
+            phdr,
+            ph_entry_size,
+            ph_count,
+            tls_vaddr,
+            tls_filesz,
+            tls_memsz,
+            tls_align,
+            app_end_va,
+        ) = Self::map_elf_loads(&mut memory_set, &elf, 0);
+        let (_, _, _, _, _, _, _, interp_end_va) =
+            Self::map_elf_loads(&mut memory_set, &interp, INTERP_BASE);
+        Self::finish_elf_load(
+            memory_set,
+            INTERP_BASE + interp.header.pt2.entry_point() as usize,
+            phdr,
+            ph_entry_size,
+            ph_count,
+            INTERP_BASE,
+            tls_vaddr,
+            tls_filesz,
+            tls_memsz,
+            tls_align,
+            app_end_va.max(interp_end_va),
+        )
+    }
+
+    fn finish_elf_load(
+        mut memory_set: Self,
+        entry: usize,
+        phdr: usize,
+        ph_entry_size: usize,
+        ph_count: usize,
+        at_base: usize,
+        tls_vaddr: usize,
+        tls_filesz: usize,
+        tls_memsz: usize,
+        tls_align: usize,
+        max_end_va: usize,
+    ) -> (Self, usize, ElfInfo) {
+        let heap_bottom: usize = max_end_va;
         let mut user_stack_base: usize = heap_bottom + 0x0100_0000;
         let mut tls_base = 0usize;
         if tls_memsz != 0 {
@@ -287,10 +380,11 @@ impl MemorySet {
             memory_set,
             user_stack_base,
             ElfInfo {
-                entry: elf.header.pt2.entry_point() as usize,
+                entry,
                 phdr,
                 phent: ph_entry_size,
-                phnum: ph_count as usize,
+                phnum: ph_count,
+                at_base,
                 tls_vaddr,
                 tls_filesz,
                 tls_memsz,

@@ -242,7 +242,7 @@ impl ProcessControlBlock {
             (AT_PHENT, elf_info.phent),
             (AT_PHNUM, elf_info.phnum),
             (AT_PAGESZ, USER_PAGE_SIZE),
-            (AT_BASE, 0),
+            (AT_BASE, elf_info.at_base),
             (AT_FLAGS, 0),
             (AT_ENTRY, elf_info.entry),
             (AT_UID, 1000),
@@ -372,11 +372,24 @@ impl ProcessControlBlock {
 
     /// Only support processes with a single thread.
     pub fn exec(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>) {
+        self.exec_inner(elf_data, None, args);
+    }
+
+    /// Replace the process image with an ELF and a separately loaded interpreter.
+    pub fn exec_with_interp(self: &Arc<Self>, elf_data: &[u8], interp_data: &[u8], args: Vec<String>) {
+        self.exec_inner(elf_data, Some(interp_data), args);
+    }
+
+    fn exec_inner(self: &Arc<Self>, elf_data: &[u8], interp_data: Option<&[u8]>, args: Vec<String>) {
         trace!("kernel: exec");
         assert_eq!(self.inner_exclusive_access().thread_count(), 1);
         // memory_set with elf program headers/trampoline/trap context/user stack
         trace!("kernel: exec .. MemorySet::from_elf");
-        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
+        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
+            MemorySet::from_elf_with_interp(elf_data, interp_data)
+        } else {
+            MemorySet::from_elf(elf_data)
+        };
         // substitute memory_set
         trace!("kernel: exec .. substitute memory_set");
         {
