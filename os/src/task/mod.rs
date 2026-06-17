@@ -31,7 +31,7 @@ use switch::__switch;
 pub use context::TaskContext;
 pub use id::{init_idle_pid, kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
-pub use process::ProcessControlBlock;
+pub use process::{ProcessControlBlock, MAX_FD};
 pub use processor::{
     current_kstack_top, current_process, current_task, current_trap_cx, current_trap_cx_user_va,
     current_user_token, run_tasks, schedule, take_current_task,
@@ -168,6 +168,7 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         process_inner.memory_set.recycle_data_pages();
         // drop file descriptors
         process_inner.fd_table.clear();
+        process_inner.fd_flags.clear();
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);

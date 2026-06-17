@@ -129,13 +129,16 @@ impl File for Pipe {
         trace!("kernel: Pipe::read");
         assert!(self.readable());
         let want_to_read = buf.len();
+        if want_to_read == 0 {
+            return 0;
+        }
         let mut buf_iter = buf.into_iter();
         let mut already_read = 0usize;
         loop {
             let mut ring_buffer = self.buffer.exclusive_access();
             let loop_read = ring_buffer.available_read();
             if loop_read == 0 {
-                if ring_buffer.all_write_ends_closed() {
+                if already_read > 0 || ring_buffer.all_write_ends_closed() {
                     return already_read;
                 }
                 drop(ring_buffer);
@@ -154,6 +157,9 @@ impl File for Pipe {
                 } else {
                     return already_read;
                 }
+            }
+            if already_read > 0 {
+                return already_read;
             }
         }
     }

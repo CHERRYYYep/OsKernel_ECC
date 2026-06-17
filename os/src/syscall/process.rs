@@ -3,7 +3,7 @@ use crate::{
     mm::{translated_byte_buffer, translated_ref, translated_refmut, translated_str, MapPermission, VirtAddr},
     task::{
         current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
-        suspend_current_and_run_next, SignalFlags,
+        suspend_current_and_run_next, SignalFlags, MAX_FD,
     },
     timer::get_time_us,
 };
@@ -145,6 +145,15 @@ pub fn sys_getppid() -> isize {
     }
     1
 }
+
+/// setsid syscall.
+///
+/// The kernel does not maintain process groups yet. For libc compatibility,
+/// make the caller a successful session leader and return its pid.
+pub fn sys_setsid() -> isize {
+    sys_getpid()
+}
+
 /// fork child process syscall
 #[allow(dead_code)]
 pub fn sys_fork() -> isize {
@@ -209,11 +218,11 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
         args_vec.push(fallback);
     }
     let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
-        return -1;
+        return -2;
     };
     let mut all_data = app_inode.read_all();
     if all_data.is_empty() {
-        return -1;
+        return -8;
     }
     if all_data.len() >= 2 && &all_data[..2] == b"#!" {
         let Some(line_end) = all_data.iter().position(|byte| *byte == b'\n') else {
@@ -229,11 +238,11 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
         let old_args = args_vec;
         path = resolve_interpreter_path(interpreter.as_str(), old_path.as_str());
         let Some(interp_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
-            return -1;
+            return -2;
         };
         all_data = interp_inode.read_all();
         if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
-            return -1;
+            return -8;
         }
         args_vec = Vec::new();
         args_vec.push(path.clone());
@@ -245,7 +254,7 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, _envp: *const usize) ->
             args_vec.push(arg);
         }
     } else if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
-        return -1;
+        return -8;
     }
     let process = current_process();
     {
@@ -399,8 +408,12 @@ pub fn sys_clock_gettime(_clock_id: usize, ts: *mut TimeSpec) -> isize {
 
 /// mmap syscall
 pub fn sys_mmap(_start: usize, _len: usize, _port: usize, _flags: usize, fd: usize, _off: usize) -> isize {
+    const MAX_MMAP_ALLOC: usize = 32 * 1024 * 1024;
     if _len == 0 {
         return -1;
+    }
+    if _len > MAX_MMAP_ALLOC {
+        return -12;
     }
     let mut perm = MapPermission::U;
     if (_port & 0x1) != 0 {
@@ -508,6 +521,7 @@ pub fn sys_munmap(_start: usize, _len: usize) -> isize {
 
 /// Linux `brk`-like syscall used by the competition tests.
 pub fn sys_sbrk(addr: i32) -> isize {
+    const MAX_HEAP_SIZE: usize = 32 * 1024 * 1024;
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     let old_brk = inner.program_brk;
@@ -518,6 +532,9 @@ pub fn sys_sbrk(addr: i32) -> isize {
     let new_brk = addr as usize;
     if new_brk < heap_bottom {
         return -1;
+    }
+    if new_brk.saturating_sub(heap_bottom) > MAX_HEAP_SIZE {
+        return old_brk as isize;
     }
     if new_brk > old_brk {
         if old_brk == heap_bottom {
@@ -588,11 +605,14 @@ pub fn sys_set_identity(_id: usize) -> isize {
 
 /// prlimit64 syscall
 pub fn sys_prlimit64(_pid: usize, _resource: usize, _new_limit: usize, old_limit: usize) -> isize {
+    const RLIMIT_STACK: usize = 3;
+    const RLIMIT_NOFILE: usize = 7;
+    let process = current_process();
     if old_limit != 0 {
-        let cur = if _resource == 3 {
-            8 * 1024 * 1024
-        } else {
-            usize::MAX
+        let cur = match _resource {
+            RLIMIT_STACK => 8 * 1024 * 1024,
+            RLIMIT_NOFILE => process.inner_exclusive_access().fd_limit,
+            _ => usize::MAX,
         };
         let token = current_user_token();
         *translated_refmut(
@@ -600,8 +620,13 @@ pub fn sys_prlimit64(_pid: usize, _resource: usize, _new_limit: usize, old_limit
             old_limit as *mut RLimit,
         ) = RLimit {
             cur,
-            max: usize::MAX,
+            max: if _resource == RLIMIT_NOFILE { cur } else { usize::MAX },
         };
+    }
+    if _new_limit != 0 && _resource == RLIMIT_NOFILE {
+        let token = current_user_token();
+        let limit = translated_ref(token, _new_limit as *const RLimit);
+        process.inner_exclusive_access().fd_limit = limit.cur.min(MAX_FD);
     }
     0
 }
@@ -715,6 +740,45 @@ pub fn sys_rt_sigprocmask(how: usize, set: usize, oldset: usize, sigsetsize: usi
         }
     }
     0
+}
+
+/// rt_sigtimedwait syscall.
+///
+/// Minimal signal-wait support for libc-test's runner: it blocks on SIGCHLD
+/// after spawning a child and expects this call to return SIGCHLD once a child
+/// exits. Other signals are treated as unavailable.
+pub fn sys_rt_sigtimedwait(set: usize, _info: usize, timeout: usize, sigsetsize: usize) -> isize {
+    const SIGCHLD: usize = 17;
+    const EAGAIN: isize = -11;
+    if sigsetsize != size_of::<usize>() || set == 0 {
+        return -1;
+    }
+    let token = current_user_token();
+    let mask = *translated_ref(token, set as *const usize);
+    if (mask & (1usize << (SIGCHLD - 1))) == 0 {
+        return EAGAIN;
+    }
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        let ts = translated_ref(token, timeout as *const TimeSpec);
+        Some(get_time_us() + ts.sec.saturating_mul(1_000_000) + ts.nsec / 1_000)
+    };
+    loop {
+        {
+            let process = current_process();
+            let inner = process.inner_exclusive_access();
+            if inner.children.iter().any(|child| child.inner_exclusive_access().is_zombie) {
+                return SIGCHLD as isize;
+            }
+        }
+        if let Some(deadline) = deadline {
+            if get_time_us() >= deadline {
+                return EAGAIN;
+            }
+        }
+        suspend_current_and_run_next();
+    }
 }
 
 pub fn sys_nanosleep(req: *const usize, _rem: *mut usize) -> isize {

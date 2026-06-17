@@ -33,6 +33,8 @@ const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
 const RISCV_TLS_TP_OFFSET: usize = 0x800;
 const USER_PAGE_SIZE: usize = 4096;
+/// Per-process file descriptor limit used for Linux EMFILE compatibility.
+pub const MAX_FD: usize = 128;
 
 /// Process Control Block
 pub struct ProcessControlBlock {
@@ -56,6 +58,10 @@ pub struct ProcessControlBlockInner {
     pub exit_code: i32,
     /// file descriptor table
     pub fd_table: Vec<Option<Arc<dyn File + Send + Sync>>>,
+    /// Linux open status flags associated with each file descriptor.
+    pub fd_flags: Vec<u32>,
+    /// soft file descriptor limit for RLIMIT_NOFILE.
+    pub fd_limit: usize,
     /// current working directory
     pub cwd: String,
     /// executable path used by readlinkat("/proc/self/exe")
@@ -97,12 +103,15 @@ impl ProcessControlBlockInner {
         self.memory_set.token()
     }
     /// allocate a new file descriptor
-    pub fn alloc_fd(&mut self) -> usize {
+    pub fn alloc_fd(&mut self) -> Option<usize> {
         if let Some(fd) = (0..self.fd_table.len()).find(|fd| self.fd_table[*fd].is_none()) {
-            fd
+            Some(fd)
         } else {
+            if self.fd_table.len() >= self.fd_limit.min(MAX_FD) {
+                return None;
+            }
             self.fd_table.push(None);
-            self.fd_table.len() - 1
+            Some(self.fd_table.len() - 1)
         }
     }
     /// allocate a new task id
@@ -293,6 +302,8 @@ impl ProcessControlBlock {
                         // 2 -> stderr
                         Some(Arc::new(Stdout)),
                     ],
+                    fd_flags: vec![0, 1, 1],
+                    fd_limit: MAX_FD,
                     cwd: String::from("/"),
                     exe_path: String::new(),
                     priority: 2,
@@ -334,6 +345,8 @@ impl ProcessControlBlock {
                         Some(Arc::new(Stdout)),
                         Some(Arc::new(Stdout)),
                     ],
+                    fd_flags: vec![0, 1, 1],
+                    fd_limit: MAX_FD,
                     cwd,
                     exe_path: String::new(),
                     priority: 2,
@@ -426,6 +439,8 @@ impl ProcessControlBlock {
                     children: Vec::new(),
                     exit_code: 0,
                     fd_table: new_fd_table,
+                    fd_flags: parent.fd_flags.clone(),
+                    fd_limit: parent.fd_limit,
                     cwd: parent.cwd.clone(),
                     exe_path: parent.exe_path.clone(),
                     priority: parent.priority,

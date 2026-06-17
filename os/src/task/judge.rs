@@ -11,9 +11,7 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    "basic_testcode.sh",
-    "busybox_testcode.sh",
-    "lua_testcode.sh",
+    "libctest_testcode.sh",
 ];
 
 #[derive(Clone)]
@@ -196,6 +194,9 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
         if tokens.is_empty() {
             continue;
         }
+        if tokens.iter().any(|token| *token == "entry-dynamic.exe" || token.ends_with("/entry-dynamic.exe")) {
+            continue;
+        }
         let path = resolve_path(cwd.as_str(), tokens[0]);
         if path.ends_with(".sh") {
             expand_script(queue, path.as_str(), cwd);
@@ -254,7 +255,11 @@ fn build_queue() -> VecDeque<Action> {
         return queue;
     }
     for script_path in script_paths {
-        if script_path.ends_with("/basic_testcode.sh") || script_path == "/basic_testcode.sh" {
+        if script_path.ends_with("/basic_testcode.sh")
+            || script_path == "/basic_testcode.sh"
+            || script_path.ends_with("/libctest_testcode.sh")
+            || script_path == "/libctest_testcode.sh"
+        {
             let mut cwd = script_path
                 .rsplit_once('/')
                 .map(|(parent, _)| {

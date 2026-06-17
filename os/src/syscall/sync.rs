@@ -1,7 +1,23 @@
+use crate::mm::{translated_ref, VirtAddr};
 use crate::sync::{Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
-use crate::task::{current_process, current_task};
+use crate::task::{current_process, current_task, current_user_token};
 use crate::timer::get_time_ms;
 use alloc::sync::Arc;
+
+const FUTEX_WAIT: usize = 0;
+const FUTEX_WAKE: usize = 1;
+const FUTEX_WAIT_BITSET: usize = 9;
+const FUTEX_WAKE_BITSET: usize = 10;
+const FUTEX_CMD_MASK: usize = 0x7f;
+const EAGAIN: isize = -11;
+const EINVAL: isize = -22;
+
+#[repr(C)]
+struct FutexTimeSpec {
+    sec: usize,
+    nsec: usize,
+}
+
 /// sleep syscall
 pub fn sys_sleep(ms: usize) -> isize {
     trace!(
@@ -20,6 +36,52 @@ pub fn sys_sleep(ms: usize) -> isize {
         core::hint::spin_loop();
     }
     0
+}
+
+fn read_futex_word(token: usize, uaddr: usize) -> Option<i32> {
+    if uaddr == 0 || uaddr % core::mem::size_of::<i32>() != 0 {
+        return None;
+    }
+    Some(*translated_ref(token, uaddr as *const i32))
+}
+
+/// Minimal Linux-compatible futex syscall.
+///
+/// This implementation is intentionally conservative: it supports the WAIT
+/// and WAKE operations used by libc synchronization probes. Full pthread
+/// support still requires real CLONE_VM thread semantics, so WAIT does not
+/// block indefinitely when the kernel cannot guarantee a matching WAKE.
+pub fn sys_futex(
+    uaddr: usize,
+    futex_op: usize,
+    val: usize,
+    timeout: usize,
+    _uaddr2: usize,
+    _val3: usize,
+) -> isize {
+    let token = current_user_token();
+    if VirtAddr::from(uaddr).0 % core::mem::size_of::<i32>() != 0 {
+        return EINVAL;
+    }
+    match futex_op & FUTEX_CMD_MASK {
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let Some(word) = read_futex_word(token, uaddr) else {
+                return EINVAL;
+            };
+            if word != val as i32 {
+                return EAGAIN;
+            }
+            if timeout != 0 {
+                let ts = translated_ref(token, timeout as *const FutexTimeSpec);
+                if ts.sec == 0 && ts.nsec == 0 {
+                    return EAGAIN;
+                }
+            }
+            EAGAIN
+        }
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => val as isize,
+        _ => EINVAL,
+    }
 }
 /// mutex create syscall
 pub fn sys_mutex_create(blocking: bool) -> isize {

@@ -76,6 +76,8 @@ bitflags! {
         const DIR   = 0o040000;
         /// ordinary regular file
         const FILE  = 0o100000;
+        /// character device
+        const CHR   = 0o020000;
     }
 }
 

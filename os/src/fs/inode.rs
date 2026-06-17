@@ -18,6 +18,7 @@ enum InodeBackend {
     Ext4File { path: String, data: Vec<u8> },
     MemFile(String),
     DevNull,
+    DevZero,
     Dir(String),
 }
 
@@ -44,6 +45,7 @@ lazy_static! {
     static ref MEM_DIRS: UPSafeCell<BTreeSet<String>> = unsafe {
         let mut dirs = BTreeSet::new();
         dirs.insert(String::from("/"));
+        dirs.insert(String::from("/tmp"));
         UPSafeCell::new(dirs)
     };
     static ref DELETED_PATHS: UPSafeCell<BTreeSet<String>> =
@@ -89,7 +91,7 @@ fn mem_file_exists(path: &str) -> bool {
 
 fn dir_exists(path: &str) -> bool {
     let path = canonicalize_path(path);
-    if matches!(path.as_str(), "/proc" | "/dev" | "/dev/misc") {
+    if matches!(path.as_str(), "/proc" | "/dev" | "/dev/misc" | "/tmp") {
         return true;
     }
     if MEM_DIRS.exclusive_access().contains(&path) {
@@ -252,6 +254,11 @@ impl OSInode {
         Self::new_with_backend(true, true, InodeBackend::DevNull)
     }
 
+    /// Create a /dev/zero-like inode.
+    pub fn new_dev_zero() -> Self {
+        Self::new_with_backend(true, true, InodeBackend::DevZero)
+    }
+
     /// read all data from the inode in memory
     pub fn read_all(&self) -> Vec<u8> {
         trace!("kernel: OSInode::read_all");
@@ -260,7 +267,7 @@ impl OSInode {
         let out = match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.clone(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
-            InodeBackend::DevNull => Vec::new(),
+            InodeBackend::DevNull | InodeBackend::DevZero => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
             InodeBackend::EasyFs(inode) => {
                 let mut buffer: Vec<u8> = Vec::with_capacity(512);
@@ -369,6 +376,9 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     if name == "/dev/null" || name == "/dev/misc/rtc" {
         return Some(Arc::new(OSInode::new_dev_null()));
     }
+    if name == "/dev/zero" {
+        return Some(Arc::new(OSInode::new_dev_zero()));
+    }
 
     if let Some(data) = virtual_file_data(name.as_str()) {
         return Some(Arc::new(OSInode::new_ext4(name, data, readable, false)));
@@ -457,6 +467,7 @@ pub fn reset_overlay() {
     let mut dirs = MEM_DIRS.exclusive_access();
     dirs.clear();
     dirs.insert(String::from("/"));
+    dirs.insert(String::from("/tmp"));
     drop(dirs);
     DELETED_PATHS.exclusive_access().clear();
 }
@@ -504,6 +515,13 @@ impl File for OSInode {
                 total
             }
             InodeBackend::DevNull => 0,
+            InodeBackend::DevZero => {
+                let total = buf.buffers.iter().map(|slice| slice.len()).sum();
+                for slice in buf.buffers.iter_mut() {
+                    slice.fill(0);
+                }
+                total
+            }
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut total = 0usize;
@@ -547,7 +565,9 @@ impl File for OSInode {
                 }
                 total
             }
-            InodeBackend::DevNull => buf.buffers.iter().map(|slice| slice.len()).sum(),
+            InodeBackend::DevNull | InodeBackend::DevZero => {
+                buf.buffers.iter().map(|slice| slice.len()).sum()
+            }
             InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => 0,
         };
         inner.offset = offset;
@@ -573,8 +593,14 @@ impl File for OSInode {
                             | "busybox"
                             | "busybox_cmd.txt"
                             | "busybox_testcode.sh"
+                            | "entry-dynamic.exe"
+                            | "entry-static.exe"
+                            | "libctest_testcode.sh"
                             | "lua"
                             | "lua_testcode.sh"
+                            | "run-dynamic.sh"
+                            | "run-static.sh"
+                            | "runtest.exe"
                     )
                 {
                     continue;
@@ -617,6 +643,7 @@ impl File for OSInode {
                 Some(path.clone())
             }
             InodeBackend::DevNull => Some(String::from("/dev/null")),
+            InodeBackend::DevZero => Some(String::from("/dev/zero")),
             _ => None,
         }
     }
@@ -631,7 +658,7 @@ impl File for OSInode {
         match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.len(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0),
-            InodeBackend::DevNull => 0,
+            InodeBackend::DevNull | InodeBackend::DevZero => 0,
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut offset = 0usize;
@@ -655,7 +682,7 @@ impl File for OSInode {
         match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data,
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
-            InodeBackend::DevNull => Vec::new(),
+            InodeBackend::DevNull | InodeBackend::DevZero => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
             InodeBackend::EasyFs(inode) => {
                 let mut offset = 0usize;
@@ -679,7 +706,7 @@ impl File for OSInode {
         let size = match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.len(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0),
-            InodeBackend::DevNull => 0,
+            InodeBackend::DevNull | InodeBackend::DevZero => 0,
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut offset = 0usize;
