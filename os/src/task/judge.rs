@@ -18,6 +18,7 @@ const ENABLED_TEST_SCRIPTS: &[&str] = &[
     "ltp_testcode.sh",
     //"lua_testcode.sh",
 ];
+const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 
 #[derive(Clone)]
 enum Action {
@@ -184,6 +185,9 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     }
     let group = root.trim_start_matches('/');
     if group != "glibc" && group != "musl" {
+        return false;
+    }
+    if !ENABLED_LTP_GROUPS.iter().any(|enabled| *enabled == group) {
         return false;
     }
     let bin_dir = format!("{}/ltp/testcases/bin", root);

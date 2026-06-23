@@ -224,7 +224,11 @@ fn write_user_bytes(ptr: usize, raw: &[u8]) -> isize {
             break;
         }
     }
-    0
+    if pos == raw.len() {
+        0
+    } else {
+        -14
+    }
 }
 
 fn user_range_mapped(ptr: usize, len: usize) -> bool {
@@ -1760,6 +1764,9 @@ pub fn sys_clock_nanosleep(
     }
     if !sleep_supported_clock_id(clock_id) || (flags & !TIMER_ABSTIME) != 0 {
         return -22;
+    }
+    if !rem.is_null() && !user_range_mapped(rem as usize, size_of::<TimeSpec>()) {
+        return -14;
     }
     let deadline_us = if (flags & TIMER_ABSTIME) != 0 {
         req.sec
