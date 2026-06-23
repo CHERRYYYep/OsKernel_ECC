@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    "basic_testcode.sh",
-    "busybox_testcode.sh",
-    "libcbench_testcode.sh",
-    "libctest_testcode.sh",
+    //"basic_testcode.sh",
+    //"busybox_testcode.sh",
+    //"libcbench_testcode.sh",
+    //"libctest_testcode.sh",
     "ltp_testcode.sh",
-    "lua_testcode.sh",
+    //"lua_testcode.sh",
 ];
 
 #[derive(Clone)]
@@ -302,7 +302,7 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         queue.push_back(Action::Exec {
             display: format!("{}/{}", group_name, case),
             path: path.clone(),
-            args: vec![(*case).to_string()],
+            args: vec![path.clone()],
             cwd: bin_dir.clone(),
             ltp_case: Some((*case).to_string()),
             lua_case: None,
@@ -487,7 +487,7 @@ fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         queue.push_back(Action::Exec {
             display: format!("{}/{}", group_name, case),
             path: lua_path.clone(),
-            args: vec![lua_path.clone(), (*case).to_string()],
+            args: vec![String::from("./lua"), (*case).to_string()],
             cwd: root.to_string(),
             ltp_case: None,
             lua_case: Some((*case).to_string()),

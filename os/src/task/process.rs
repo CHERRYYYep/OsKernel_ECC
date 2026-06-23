@@ -246,11 +246,16 @@ impl ProcessControlBlock {
 
         let envs = envs.unwrap_or_else(|| {
             let cwd = process.inner_exclusive_access().cwd.clone();
+            let lib_path = if cwd.starts_with("/glibc") {
+                "/glibc/lib:/musl/lib:./lib:../lib"
+            } else {
+                "/musl/lib:/glibc/lib:./lib:../lib"
+            };
             vec![
                 format!("PATH=.:{}:/bin:/sbin:/usr/bin:/usr/sbin", cwd),
                 String::from("HOME=/"),
                 String::from("TERM=vt100"),
-                String::from("LD_LIBRARY_PATH=/glibc/lib:/musl/lib:./lib:../lib"),
+                format!("LD_LIBRARY_PATH={}", lib_path),
             ]
         });
         let mut env_ptrs = Vec::new();

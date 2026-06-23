@@ -808,16 +808,41 @@ impl OpenFlags {
     }
 }
 
+fn current_abi_lib_root() -> &'static str {
+    let Some(task) = current_task() else {
+        return "/musl/lib";
+    };
+    let Some(process) = task.process.upgrade() else {
+        return "/musl/lib";
+    };
+    let inner = process.inner_exclusive_access();
+    if inner.exe_path.starts_with("/glibc/") || inner.cwd.starts_with("/glibc") {
+        "/glibc/lib"
+    } else {
+        "/musl/lib"
+    }
+}
+
+fn resolve_abi_lib_path(path: &str) -> String {
+    match path {
+        "/lib/ld-linux-riscv64-lp64d.so.1" => {
+            String::from("/glibc/lib/ld-linux-riscv64-lp64d.so.1")
+        }
+        "/lib/ld-musl-riscv64-sf.so.1" | "/lib/ld-musl-riscv64.so.1" => {
+            String::from("/musl/lib/libc.so")
+        }
+        path if path.starts_with("/lib/") => {
+            let name = &path[5..];
+            format!("{}/{}", current_abi_lib_root(), name)
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// Open a file or directory by canonical absolute path.
 pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let name = canonicalize_path(name);
-    let name = match name.as_str() {
-        "/lib/ld-musl-riscv64-sf.so.1" | "/lib/libc.so" => String::from("/musl/lib/libc.so"),
-        path if path.starts_with("/lib/") && path.ends_with(".so") => {
-            format!("/musl/lib/{}", &path[5..])
-        }
-        _ => name,
-    };
+    let name = resolve_abi_lib_path(name.as_str());
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     if let Some(target) = busybox_applet_target(name.as_str()) {
         return open_file(target, flags);
