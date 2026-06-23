@@ -604,7 +604,9 @@ fn spawn_next_action() -> bool {
                 ltp_case,
                 lua_case,
             } => {
-                println!("#### OS COMP TEST START {} ####", display);
+                if ltp_case.is_none() {
+                    println!("#### OS COMP TEST START {} ####", display);
+                }
                 reset_overlay();
                 let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
                     println!("#### OS COMP TEST EXEC FAIL {} ####", display);
@@ -693,10 +695,12 @@ pub fn finish_judge_process(pid: usize, exit_code: i32) {
             .map(|running| (running.display, running.ltp_case, running.lua_case))
             .unwrap_or_else(|| (String::from("unknown"), None, None))
     };
-    println!(
-        "#### OS COMP TEST END {} pid={} wait_pid={} code={} ####",
-        display, pid, pid, exit_code
-    );
+    if ltp_case.is_none() {
+        println!(
+            "#### OS COMP TEST END {} pid={} wait_pid={} code={} ####",
+            display, pid, pid, exit_code
+        );
+    }
     if let Some(ltp_case) = ltp_case {
         if exit_code == 0 {
             println!("PASS LTP CASE {} : {}", ltp_case, exit_code);
