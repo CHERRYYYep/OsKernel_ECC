@@ -51,6 +51,8 @@ lazy_static! {
         unsafe { UPSafeCell::new(RecycleAllocator::new()) };
     /// Reserve pid 0 for the kernel idle flow so user processes start at pid 1.
     static ref IDLE_PID_HANDLE: PidHandle = PidHandle(PID_ALLOCATOR.exclusive_access().alloc());
+    /// Reserve pid 1 so LTP test processes are not mistaken for init by libc helpers.
+    static ref INIT_PID_HANDLE: PidHandle = PidHandle(PID_ALLOCATOR.exclusive_access().alloc());
     /// Global allocator for kernel stack
     static ref KSTACK_ALLOCATOR: UPSafeCell<RecycleAllocator> =
         unsafe { UPSafeCell::new(RecycleAllocator::new()) };
@@ -70,6 +72,7 @@ pub fn pid_alloc() -> PidHandle {
 /// Initialize the reserved idle pid.
 pub fn init_idle_pid() {
     lazy_static::initialize(&IDLE_PID_HANDLE);
+    lazy_static::initialize(&INIT_PID_HANDLE);
 }
 
 impl Drop for PidHandle {
@@ -137,6 +140,8 @@ impl KernelStack {
 pub struct TaskUserRes {
     /// task id
     pub tid: usize,
+    /// Linux-visible thread id.
+    pub linux_tid: usize,
     /// user stack base
     pub ustack_base: usize,
     /// process belongs to
@@ -158,9 +163,19 @@ impl TaskUserRes {
         ustack_base: usize,
         alloc_user_res: bool,
     ) -> Self {
-        let tid = process.inner_exclusive_access().alloc_tid();
+        let (tid, linux_tid) = {
+            let mut process_inner = process.inner_exclusive_access();
+            let tid = process_inner.alloc_tid();
+            let linux_tid = if tid == 0 {
+                process.getpid()
+            } else {
+                process_inner.alloc_linux_tid()
+            };
+            (tid, linux_tid)
+        };
         let task_user_res = Self {
             tid,
+            linux_tid,
             ustack_base,
             process: Arc::downgrade(&process),
         };

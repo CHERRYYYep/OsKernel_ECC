@@ -139,6 +139,14 @@ impl PageTable {
             }
         }
     }
+    /// Add permissions to an existing mapping.
+    pub fn add_flags(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
+        if let Some(pte) = self.find_pte(vpn) {
+            if pte.is_valid() {
+                *pte = PageTableEntry::new(pte.ppn(), pte.flags() | flags | PTEFlags::V);
+            }
+        }
+    }
     /// get the page table entry from the virtual page number
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.find_pte(vpn)

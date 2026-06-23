@@ -1,8 +1,13 @@
 use crate::mm::{translated_ref, VirtAddr};
+use crate::sync::UPSafeCell;
 use crate::sync::{Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
-use crate::task::{current_process, current_task, current_user_token};
-use crate::timer::get_time_ms;
+use crate::task::{
+    block_current_and_run_next, current_process, current_task, current_user_token, wakeup_task,
+    TaskControlBlock,
+};
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
+use lazy_static::*;
 
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
@@ -18,24 +23,28 @@ struct FutexTimeSpec {
     nsec: usize,
 }
 
-/// sleep syscall
-pub fn sys_sleep(ms: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] tid[{}] sys_sleep",
-        current_task().unwrap().process.upgrade().unwrap().getpid(),
-        current_task()
-            .unwrap()
-            .inner_exclusive_access()
-            .res
-            .as_ref()
-            .unwrap()
-            .tid
-    );
-    let expire_ms = get_time_ms().saturating_add(ms);
-    while get_time_ms() < expire_ms {
-        core::hint::spin_loop();
+lazy_static! {
+    static ref FUTEX_WAITERS: UPSafeCell<BTreeMap<usize, VecDeque<Arc<TaskControlBlock>>>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+}
+
+/// Wake up to `limit` tasks sleeping on a futex word.
+pub fn wake_futex_waiters(uaddr: usize, limit: usize) -> usize {
+    let mut woke = 0usize;
+    let mut waiters = FUTEX_WAITERS.exclusive_access();
+    if let Some(queue) = waiters.get_mut(&uaddr) {
+        while woke < limit {
+            let Some(task) = queue.pop_front() else {
+                break;
+            };
+            wakeup_task(task);
+            woke += 1;
+        }
+        if queue.is_empty() {
+            waiters.remove(&uaddr);
+        }
     }
-    0
+    woke
 }
 
 fn read_futex_word(token: usize, uaddr: usize) -> Option<i32> {
@@ -48,9 +57,8 @@ fn read_futex_word(token: usize, uaddr: usize) -> Option<i32> {
 /// Minimal Linux-compatible futex syscall.
 ///
 /// This implementation is intentionally conservative: it supports the WAIT
-/// and WAKE operations used by libc synchronization probes. Full pthread
-/// support still requires real CLONE_VM thread semantics, so WAIT does not
-/// block indefinitely when the kernel cannot guarantee a matching WAKE.
+/// and WAKE operations used by libc synchronization probes and LTP
+/// checkpoints. More advanced futex commands are rejected with `EINVAL`.
 pub fn sys_futex(
     uaddr: usize,
     futex_op: usize,
@@ -77,9 +85,20 @@ pub fn sys_futex(
                     return EAGAIN;
                 }
             }
-            EAGAIN
+            let task = current_task().unwrap();
+            {
+                let mut waiters = FUTEX_WAITERS.exclusive_access();
+                waiters
+                    .entry(uaddr)
+                    .or_insert_with(VecDeque::new)
+                    .push_back(task);
+            }
+            block_current_and_run_next();
+            0
         }
-        FUTEX_WAKE | FUTEX_WAKE_BITSET => val as isize,
+        FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            wake_futex_waiters(uaddr, val) as isize
+        }
         _ => EINVAL,
     }
 }

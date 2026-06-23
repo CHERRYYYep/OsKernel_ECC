@@ -1,7 +1,7 @@
 use super::File;
 use crate::mm::UserBuffer;
-use crate::sbi::console_putchar;
 use crate::sbi::console_getchar;
+use crate::sbi::console_putchar;
 use crate::task::suspend_current_and_run_next;
 
 /// stdin file for getting chars from console
@@ -23,7 +23,7 @@ impl File for Stdin {
         let mut c: usize;
         loop {
             c = console_getchar();
-            if c == 0 {
+            if c == 0 || c == usize::MAX {
                 suspend_current_and_run_next();
                 continue;
             } else {

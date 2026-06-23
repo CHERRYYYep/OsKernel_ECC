@@ -9,6 +9,7 @@ use crate::fs::{File, Stdin, Stdout};
 use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -68,6 +69,20 @@ pub struct ProcessControlBlockInner {
     pub exe_path: String,
     /// Scheduling priority hint. Lower values mean higher priority.
     pub priority: isize,
+    /// Process group id for POSIX process-group compatibility.
+    pub pgid: usize,
+    /// Real user id used by Linux credential syscalls.
+    pub uid: u32,
+    /// Effective user id used for permission checks and file ownership.
+    pub euid: u32,
+    /// Saved user id used by Linux credential syscalls.
+    pub suid: u32,
+    /// Real group id used by Linux credential syscalls.
+    pub gid: u32,
+    /// Effective group id used for permission checks and file ownership.
+    pub egid: u32,
+    /// Saved group id used by Linux credential syscalls.
+    pub sgid: u32,
     /// signal flags
     pub signals: SignalFlags,
     /// Linux rt_sigaction compatibility storage.
@@ -76,12 +91,18 @@ pub struct ProcessControlBlockInner {
     pub sigmask: usize,
     /// Linux robust futex list head, stored for ABI compatibility.
     pub robust_list: usize,
+    /// Absolute microsecond deadline for ITIMER_REAL/SIGALRM.
+    pub alarm_deadline_us: Option<usize>,
     /// initial program break
     pub heap_bottom: usize,
     /// current program break
     pub program_brk: usize,
     /// next base address for anonymous/file-backed mmap allocations
     pub next_mmap: usize,
+    /// Next Linux-visible thread id for CLONE_THREAD tasks.
+    pub next_linux_tid: usize,
+    /// File-backed shared mmap regions that need writeback on munmap.
+    pub mmap_files: Vec<MmapFileRegion>,
     /// tasks(also known as threads)
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     /// task resource allocator
@@ -94,6 +115,19 @@ pub struct ProcessControlBlockInner {
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
     /// top-level judge task spawned by the kernel
     pub judge_root: bool,
+}
+
+/// Metadata for a file-backed shared mmap region.
+#[derive(Clone)]
+pub struct MmapFileRegion {
+    /// Start virtual address of the mapping.
+    pub start: usize,
+    /// Requested mapping length.
+    pub len: usize,
+    /// File offset used for the mapping.
+    pub offset: usize,
+    /// File object backing this mapping.
+    pub file: Arc<dyn File + Send + Sync>,
 }
 
 impl ProcessControlBlockInner {
@@ -121,6 +155,12 @@ impl ProcessControlBlockInner {
     /// deallocate a task id
     pub fn dealloc_tid(&mut self, tid: usize) {
         self.task_res_allocator.dealloc(tid)
+    }
+    /// Allocate a Linux-visible thread id that is not tied to recycled slots.
+    pub fn alloc_linux_tid(&mut self) -> usize {
+        let tid = self.next_linux_tid;
+        self.next_linux_tid = self.next_linux_tid.saturating_add(1);
+        tid
     }
     /// the count of tasks(threads) in this process
     pub fn thread_count(&self) -> usize {
@@ -150,7 +190,7 @@ impl ProcessControlBlock {
         let kstack_top = task.kstack.get_top();
         drop(task_inner);
         let (user_sp, _argc, _argv_base, tp) =
-            Self::push_args(process, args, ustack_top, elf_info);
+            Self::push_args(process, args, None, ustack_top, elf_info);
         let mut cx = TrapContext::app_init_context(
             elf_info.entry,
             user_sp,
@@ -170,6 +210,7 @@ impl ProcessControlBlock {
     fn push_args(
         process: &Arc<Self>,
         args: Vec<String>,
+        envs: Option<Vec<String>>,
         ustack_top: usize,
         elf_info: ElfInfo,
     ) -> (usize, usize, usize, usize) {
@@ -203,7 +244,15 @@ impl ProcessControlBlock {
         }
         arg_ptrs.reverse();
 
-        let envs = ["PATH=/bin:/sbin:/usr/bin:/usr/sbin:.", "HOME=/", "TERM=vt100"];
+        let envs = envs.unwrap_or_else(|| {
+            let cwd = process.inner_exclusive_access().cwd.clone();
+            vec![
+                format!("PATH=.:{}:/bin:/sbin:/usr/bin:/usr/sbin", cwd),
+                String::from("HOME=/"),
+                String::from("TERM=vt100"),
+                String::from("LD_LIBRARY_PATH=/glibc/lib:/musl/lib:./lib:../lib"),
+            ]
+        });
         let mut env_ptrs = Vec::new();
         for env in envs.iter().rev() {
             user_sp -= env.len() + 1;
@@ -237,6 +286,10 @@ impl ProcessControlBlock {
         }
         stack.push(0);
 
+        let (uid, euid, gid, egid) = {
+            let inner = process.inner_exclusive_access();
+            (inner.uid, inner.euid, inner.gid, inner.egid)
+        };
         let auxv = [
             (AT_PHDR, elf_info.phdr),
             (AT_PHENT, elf_info.phent),
@@ -244,11 +297,11 @@ impl ProcessControlBlock {
             (AT_PAGESZ, USER_PAGE_SIZE),
             (AT_BASE, elf_info.at_base),
             (AT_FLAGS, 0),
-            (AT_ENTRY, elf_info.entry),
-            (AT_UID, 1000),
-            (AT_EUID, 1000),
-            (AT_GID, 1000),
-            (AT_EGID, 1000),
+            (AT_ENTRY, elf_info.at_entry),
+            (AT_UID, uid as usize),
+            (AT_EUID, euid as usize),
+            (AT_GID, gid as usize),
+            (AT_EGID, egid as usize),
             (AT_CLKTCK, 100),
             (AT_SECURE, 0),
             (AT_RANDOM, random_addr),
@@ -261,10 +314,7 @@ impl ProcessControlBlock {
 
         user_sp = (user_sp - stack.len() * size_of::<usize>()) & !0xf;
         for (i, value) in stack.iter().enumerate() {
-            *translated_refmut(
-                token,
-                (user_sp + i * size_of::<usize>()) as *mut usize,
-            ) = *value;
+            *translated_refmut(token, (user_sp + i * size_of::<usize>()) as *mut usize) = *value;
         }
         let argv_base = if args.is_empty() {
             0
@@ -285,6 +335,7 @@ impl ProcessControlBlock {
         let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
         // allocate a pid
         let pid_handle = pid_alloc();
+        let pid_value = pid_handle.0;
         let process = Arc::new(Self {
             pid: pid_handle,
             inner: unsafe {
@@ -307,13 +358,23 @@ impl ProcessControlBlock {
                     cwd: String::from("/"),
                     exe_path: String::new(),
                     priority: 2,
+                    pgid: 0,
+                    uid: 0,
+                    euid: 0,
+                    suid: 0,
+                    gid: 0,
+                    egid: 0,
+                    sgid: 0,
                     signals: SignalFlags::empty(),
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
+                    alarm_deadline_us: None,
                     heap_bottom: elf_info.heap_bottom,
                     program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
+                    next_linux_tid: pid_value + 1,
+                    mmap_files: Vec::new(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
@@ -323,14 +384,39 @@ impl ProcessControlBlock {
                 })
             },
         });
+        process.inner_exclusive_access().pgid = process.getpid();
         Self::init_main_task(&process, ustack_base, elf_info, Vec::new());
         process
     }
 
     /// spawn a top-level user process with argv and cwd supplied by the kernel.
     pub fn spawn_root(elf_data: &[u8], args: Vec<String>, cwd: String) -> Arc<Self> {
-        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
+        Self::spawn_root_inner(elf_data, None, args, cwd)
+    }
+
+    /// Spawn a top-level user process with an ELF interpreter preloaded.
+    pub fn spawn_root_with_interp(
+        elf_data: &[u8],
+        interp_data: &[u8],
+        args: Vec<String>,
+        cwd: String,
+    ) -> Arc<Self> {
+        Self::spawn_root_inner(elf_data, Some(interp_data), args, cwd)
+    }
+
+    fn spawn_root_inner(
+        elf_data: &[u8],
+        interp_data: Option<&[u8]>,
+        args: Vec<String>,
+        cwd: String,
+    ) -> Arc<Self> {
+        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
+            MemorySet::from_elf_with_interp(elf_data, interp_data)
+        } else {
+            MemorySet::from_elf(elf_data)
+        };
         let pid_handle = pid_alloc();
+        let pid_value = pid_handle.0;
         let process = Arc::new(Self {
             pid: pid_handle,
             inner: unsafe {
@@ -350,13 +436,23 @@ impl ProcessControlBlock {
                     cwd,
                     exe_path: String::new(),
                     priority: 2,
+                    pgid: 0,
+                    uid: 0,
+                    euid: 0,
+                    suid: 0,
+                    gid: 0,
+                    egid: 0,
+                    sgid: 0,
                     signals: SignalFlags::empty(),
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
+                    alarm_deadline_us: None,
                     heap_bottom: elf_info.heap_bottom,
                     program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
+                    next_linux_tid: pid_value + 1,
+                    mmap_files: Vec::new(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),
@@ -366,21 +462,49 @@ impl ProcessControlBlock {
                 })
             },
         });
+        process.inner_exclusive_access().pgid = process.getpid();
         Self::init_main_task(&process, ustack_base, elf_info, args);
         process
     }
 
     /// Only support processes with a single thread.
     pub fn exec(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>) {
-        self.exec_inner(elf_data, None, args);
+        self.exec_inner(elf_data, None, args, None);
     }
 
     /// Replace the process image with an ELF and a separately loaded interpreter.
-    pub fn exec_with_interp(self: &Arc<Self>, elf_data: &[u8], interp_data: &[u8], args: Vec<String>) {
-        self.exec_inner(elf_data, Some(interp_data), args);
+    pub fn exec_with_interp(
+        self: &Arc<Self>,
+        elf_data: &[u8],
+        interp_data: &[u8],
+        args: Vec<String>,
+    ) {
+        self.exec_inner(elf_data, Some(interp_data), args, None);
     }
 
-    fn exec_inner(self: &Arc<Self>, elf_data: &[u8], interp_data: Option<&[u8]>, args: Vec<String>) {
+    /// Replace the process image and provide an explicit environment.
+    pub fn exec_with_env(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>, envs: Vec<String>) {
+        self.exec_inner(elf_data, None, args, Some(envs));
+    }
+
+    /// Replace the process image with an interpreter and an explicit environment.
+    pub fn exec_with_interp_env(
+        self: &Arc<Self>,
+        elf_data: &[u8],
+        interp_data: &[u8],
+        args: Vec<String>,
+        envs: Vec<String>,
+    ) {
+        self.exec_inner(elf_data, Some(interp_data), args, Some(envs));
+    }
+
+    fn exec_inner(
+        self: &Arc<Self>,
+        elf_data: &[u8],
+        interp_data: Option<&[u8]>,
+        args: Vec<String>,
+        envs: Option<Vec<String>>,
+    ) {
         trace!("kernel: exec");
         assert_eq!(self.inner_exclusive_access().thread_count(), 1);
         // memory_set with elf program headers/trampoline/trap context/user stack
@@ -398,6 +522,8 @@ impl ProcessControlBlock {
             inner.heap_bottom = elf_info.heap_bottom;
             inner.program_brk = elf_info.heap_bottom;
             inner.next_mmap = 0x1000_0000;
+            inner.next_linux_tid = self.getpid() + 1;
+            inner.mmap_files.clear();
         }
         // then we alloc user resource for main thread again
         // since memory_set has been changed
@@ -408,8 +534,13 @@ impl ProcessControlBlock {
         task_inner.res.as_mut().unwrap().alloc_user_res();
         task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
         trace!("kernel: exec .. push arguments on user stack");
-        let (user_sp, _argc, _argv_base, tp) =
-            Self::push_args(self, args.clone(), task_inner.res.as_mut().unwrap().ustack_top(), elf_info);
+        let (user_sp, _argc, _argv_base, tp) = Self::push_args(
+            self,
+            args.clone(),
+            envs,
+            task_inner.res.as_mut().unwrap().ustack_top(),
+            elf_info,
+        );
         // initialize trap_cx
         trace!("kernel: exec .. initialize trap_cx");
         let mut trap_cx = TrapContext::app_init_context(
@@ -442,6 +573,7 @@ impl ProcessControlBlock {
             }
         }
         // create child process pcb
+        let pid_value = pid.0;
         let child = Arc::new(Self {
             pid,
             inner: unsafe {
@@ -457,13 +589,23 @@ impl ProcessControlBlock {
                     cwd: parent.cwd.clone(),
                     exe_path: parent.exe_path.clone(),
                     priority: parent.priority,
+                    pgid: parent.pgid,
+                    uid: parent.uid,
+                    euid: parent.euid,
+                    suid: parent.suid,
+                    gid: parent.gid,
+                    egid: parent.egid,
+                    sgid: parent.sgid,
                     signals: SignalFlags::empty(),
                     sigactions: parent.sigactions,
                     sigmask: parent.sigmask,
                     robust_list: 0,
+                    alarm_deadline_us: None,
                     heap_bottom: parent.heap_bottom,
                     program_brk: parent.program_brk,
                     next_mmap: parent.next_mmap,
+                    next_linux_tid: pid_value + 1,
+                    mmap_files: parent.mmap_files.clone(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
                     mutex_list: Vec::new(),

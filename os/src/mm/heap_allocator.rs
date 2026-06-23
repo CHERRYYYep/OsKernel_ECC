@@ -16,9 +16,7 @@ static mut HEAP_SPACE: [u8; KERNEL_HEAP_SIZE] = [0; KERNEL_HEAP_SIZE];
 pub fn init_heap() {
     unsafe {
         let heap_start = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut u8 as usize;
-        HEAP_ALLOCATOR
-            .lock()
-            .init(heap_start, KERNEL_HEAP_SIZE);
+        HEAP_ALLOCATOR.lock().init(heap_start, KERNEL_HEAP_SIZE);
     }
 }
 

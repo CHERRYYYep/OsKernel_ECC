@@ -1,7 +1,7 @@
 use crate::drivers::block::TEST_BLOCK_DEVICE;
 use crate::sync::UPSafeCell;
-use alloc::format;
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter, Result as FmtResult};
@@ -33,11 +33,7 @@ struct Ext4BlockReader {
 }
 
 impl Ext4Read for Ext4BlockReader {
-    fn read(
-        &mut self,
-        start_byte: u64,
-        dst: &mut [u8],
-    ) -> Result<(), Box<dyn IoError>> {
+    fn read(&mut self, start_byte: u64, dst: &mut [u8]) -> Result<(), Box<dyn IoError>> {
         if start_byte > usize::MAX as u64 {
             return Err(Box::new(Ext4IoError));
         }
@@ -172,13 +168,10 @@ pub fn ext4_list_dir(path: &str) -> Option<Vec<String>> {
 
 /// Return true if the given path is a readable directory on judge disk.
 pub fn ext4_is_dir(path: &str) -> bool {
-    ext4_metadata(path).map(|md| md.is_dir).unwrap_or(false)
-        || ext4_list_dir(path).is_some()
+    ext4_metadata(path).map(|md| md.is_dir).unwrap_or(false) || ext4_list_dir(path).is_some()
 }
 
 /// Return true if the given path is a regular file on judge disk.
 pub fn ext4_is_file(path: &str) -> bool {
-    ext4_metadata(path)
-        .map(|md| md.is_regular)
-        .unwrap_or(false)
+    ext4_metadata(path).map(|md| md.is_regular).unwrap_or(false)
 }

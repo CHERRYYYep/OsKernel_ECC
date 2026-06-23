@@ -1,8 +1,11 @@
 use crate::fs::{
-    ext4, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, rename_path, File,
-    OpenFlags, StatMode,
+    chmod_path, chown_path, create_metadata, ext4, file_metadata, link_path, list_root_entries,
+    make_pipe, mkdir_p, open_file, remove_path, rename_path, File, OpenFlags, StatMode,
 };
-use crate::mm::{translated_byte_buffer, translated_ref, translated_refmut, translated_str, UserBuffer};
+use crate::mm::{
+    translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
+    UserBuffer, VirtAddr,
+};
 use crate::sync::UPSafeCell;
 use crate::task::{current_process, current_task, current_user_token, MAX_FD};
 use crate::timer::get_time_us;
@@ -14,8 +17,17 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const AT_FDCWD: isize = -100;
+const AT_EACCESS: usize = 0x200;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_REMOVEDIR: u32 = 0x200;
+const F_OK: usize = 0;
+const X_OK: usize = 1;
+const W_OK: usize = 2;
+const R_OK: usize = 4;
+const S_IFMT: u32 = 0o170000;
+const S_IFIFO: u32 = 0o010000;
+const S_IFREG: u32 = 0o100000;
+const S_IFBLK: u32 = 0o060000;
 const LINUX_O_WRONLY: u32 = 0x001;
 const LINUX_O_RDWR: u32 = 0x002;
 const LINUX_O_CREAT: u32 = 0x040;
@@ -23,6 +35,7 @@ const LINUX_O_TRUNC: u32 = 0x200;
 const LINUX_O_APPEND: u32 = 0x400;
 const LINUX_O_NONBLOCK: u32 = 0x800;
 const LINUX_O_DIRECTORY: u32 = 0x10000;
+const LINUX_O_NOATIME: u32 = 0x40000;
 const LINUX_O_CLOEXEC: u32 = 0x80000;
 const LINUX_O_TMPFILE: u32 = 0x400000;
 const F_DUPFD: usize = 0;
@@ -30,7 +43,23 @@ const F_GETFD: usize = 1;
 const F_SETFD: usize = 2;
 const F_GETFL: usize = 3;
 const F_SETFL: usize = 4;
+const F_GETLK: usize = 5;
+const F_SETLK: usize = 6;
+const F_SETLKW: usize = 7;
 const F_DUPFD_CLOEXEC: usize = 1030;
+const SEEK_SET: i16 = 0;
+const SEEK_CUR: i16 = 1;
+const SEEK_END: i16 = 2;
+const EBADF: isize = -9;
+const EACCES: isize = -13;
+const EEXIST: isize = -17;
+const EFAULT: isize = -14;
+const ENXIO: isize = -6;
+const ENOTDIR: isize = -20;
+const EINVAL: isize = -22;
+const ENOTTY: isize = -25;
+const ENAMETOOLONG: isize = -36;
+const ERANGE: isize = -34;
 const EMFILE: isize = -24;
 const EINPROGRESS: isize = -115;
 const AF_INET: usize = 2;
@@ -38,6 +67,17 @@ const SOCK_STREAM: usize = 1;
 const SOCK_DGRAM: usize = 2;
 const SOCK_NONBLOCK: usize = 0x800;
 const SOCK_CLOEXEC: usize = 0x80000;
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+const TIOCGWINSZ: usize = 0x5413;
+const RTC_RD_TIME: usize = 0x8024_7009;
+const LOOP_SET_FD: usize = 0x4C00;
+const LOOP_CLR_FD: usize = 0x4C01;
+const LOOP_SET_STATUS: usize = 0x4C02;
+const LOOP_GET_STATUS: usize = 0x4C03;
+const LOOP_CTL_GET_FREE: usize = 0x4C82;
+const BLKGETSIZE64: usize = 0x8008_1272;
 
 #[repr(C)]
 struct IoVec {
@@ -50,6 +90,16 @@ struct PollFd {
     fd: i32,
     events: i16,
     revents: i16,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Flock {
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
 }
 
 #[repr(C)]
@@ -114,6 +164,20 @@ struct SocketState {
     pending: Vec<usize>,
 }
 
+#[derive(Clone, Copy)]
+struct LoopDeviceState {
+    attached: bool,
+    size: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FileLockEntry {
+    owner: i32,
+    l_type: i16,
+    start: i64,
+    len: i64,
+}
+
 struct MountEntry {
     _source: String,
     _fstype: String,
@@ -125,6 +189,10 @@ lazy_static! {
         unsafe { UPSafeCell::new(BTreeMap::new()) };
     static ref TMPFILE_COUNTER: UPSafeCell<usize> = unsafe { UPSafeCell::new(0) };
     static ref FILE_TIMES: UPSafeCell<BTreeMap<String, FileTimes>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref FILE_LOCKS: UPSafeCell<BTreeMap<String, Vec<FileLockEntry>>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref LOOP_DEVICES: UPSafeCell<BTreeMap<usize, LoopDeviceState>> =
         unsafe { UPSafeCell::new(BTreeMap::new()) };
     static ref SOCKETS: UPSafeCell<BTreeMap<usize, SocketState>> =
         unsafe { UPSafeCell::new(BTreeMap::new()) };
@@ -202,8 +270,10 @@ fn allocate_socket(kind: usize) -> Arc<dyn File + Send + Sync> {
 }
 
 fn socket_id(file: &Arc<dyn File + Send + Sync>) -> Option<usize> {
-    file.path()
-        .and_then(|path| path.strip_prefix("socket:").and_then(|id| id.parse::<usize>().ok()))
+    file.path().and_then(|path| {
+        path.strip_prefix("socket:")
+            .and_then(|id| id.parse::<usize>().ok())
+    })
 }
 
 fn next_socket_port() -> u16 {
@@ -316,6 +386,163 @@ fn resolve_path(dirfd: usize, path: &str) -> Option<String> {
     Some(join_path(base.as_str(), path))
 }
 
+fn validate_path_string(path: &str) -> isize {
+    const PATH_MAX: usize = 4096;
+    const NAME_MAX: usize = 255;
+    if path.len() >= PATH_MAX
+        || path
+            .split('/')
+            .any(|component| component.as_bytes().len() > NAME_MAX)
+    {
+        return ENAMETOOLONG;
+    }
+    0
+}
+
+fn check_user_cstr_readable(token: usize, ptr: *const u8) -> isize {
+    if ptr.is_null() {
+        return EFAULT;
+    }
+    const USER_LOW_HALF_TOP: usize = 1usize << 38;
+    let page_table = PageTable::from_token(token);
+    let mut va = ptr as usize;
+    for _ in 0..4096 {
+        if va >= USER_LOW_HALF_TOP {
+            return EFAULT;
+        }
+        let virt = VirtAddr::from(va);
+        let Some(pte) = page_table.translate(virt.floor()) else {
+            return EFAULT;
+        };
+        if !pte.readable() {
+            return EFAULT;
+        }
+        let Some(pa) = page_table.translate_va(virt) else {
+            return EFAULT;
+        };
+        let byte: u8 = *(pa.get_mut());
+        if byte == 0 {
+            return 0;
+        }
+        va += 1;
+    }
+    ENAMETOOLONG
+}
+
+fn check_user_range(token: usize, ptr: usize, len: usize, write: bool) -> isize {
+    if ptr == 0 {
+        return EFAULT;
+    }
+    let Some(end) = ptr.checked_add(len) else {
+        return EFAULT;
+    };
+    const USER_LOW_HALF_TOP: usize = 1usize << 38;
+    if end > USER_LOW_HALF_TOP {
+        return EFAULT;
+    }
+    let page_table = PageTable::from_token(token);
+    let mut va = ptr;
+    while va < end {
+        let virt = VirtAddr::from(va);
+        let Some(pte) = page_table.translate(virt.floor()) else {
+            return EFAULT;
+        };
+        if !pte.readable() || (write && !pte.writable()) {
+            return EFAULT;
+        }
+        let next = (va + 4096) & !4095;
+        va = next.max(va + 1);
+    }
+    0
+}
+
+fn permission_bits(path: &str, default_mode: u32) -> u32 {
+    file_metadata(path)
+        .map(|meta| meta.mode & 0o777)
+        .unwrap_or(default_mode & 0o777)
+}
+
+fn effective_permission_bits(path: &str, uid: u32, gid: u32, default_mode: u32) -> u32 {
+    if let Some(meta) = file_metadata(path) {
+        let mode = meta.mode & 0o777;
+        if uid == meta.uid {
+            (mode >> 6) & 0o7
+        } else if gid == meta.gid {
+            (mode >> 3) & 0o7
+        } else {
+            mode & 0o7
+        }
+    } else {
+        default_mode & 0o7
+    }
+}
+
+fn path_exists(path: &str) -> bool {
+    open_file(path, OpenFlags::RDONLY).is_some()
+}
+
+fn path_is_dir(path: &str) -> bool {
+    open_file(path, OpenFlags::DIRECTORY).is_some()
+}
+
+fn check_search_permission(path: &str, uid: u32, gid: u32) -> isize {
+    if uid == 0 || path == "/" {
+        return 0;
+    }
+    let mut prefix = String::new();
+    for component in path.split('/').filter(|component| !component.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(component);
+        if prefix == path {
+            break;
+        }
+        if !path_is_dir(prefix.as_str()) {
+            return -2;
+        }
+        let bits = effective_permission_bits(prefix.as_str(), uid, gid, 0o755);
+        if (bits & X_OK as u32) == 0 {
+            return EACCES;
+        }
+    }
+    0
+}
+
+fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize {
+    if (mode & !(R_OK | W_OK | X_OK)) != 0 {
+        return EINVAL;
+    }
+    if !path_exists(path) {
+        return -2;
+    }
+    let search = check_search_permission(path, uid, gid);
+    if search != 0 {
+        return search;
+    }
+    if mode == F_OK {
+        return 0;
+    }
+    let is_dir = path_is_dir(path);
+    let default_mode = if is_dir { 0o755 } else { 0o644 };
+    let mode_bits = permission_bits(path, default_mode);
+    if uid == 0 {
+        if (mode & X_OK) != 0 && (mode_bits & 0o111) == 0 {
+            return EACCES;
+        }
+        return 0;
+    }
+    let bits = effective_permission_bits(path, uid, gid, default_mode);
+    if (mode & R_OK) != 0 && (bits & R_OK as u32) == 0 {
+        return EACCES;
+    }
+    if (mode & W_OK) != 0 && (bits & W_OK as u32) == 0 {
+        return EACCES;
+    }
+    if (mode & X_OK) != 0 && (bits & X_OK as u32) == 0 {
+        return EACCES;
+    }
+    0
+}
+
 fn decode_open_flags(flags: u32) -> OpenFlags {
     let mut out = OpenFlags::empty();
     if (flags & LINUX_O_RDWR) != 0 {
@@ -337,10 +564,9 @@ fn decode_open_flags(flags: u32) -> OpenFlags {
 
 fn inode_number(path: Option<&String>, fallback: u64) -> u64 {
     path.map(|path| {
-        let hash = path
-            .as_bytes()
-            .iter()
-            .fold(1u64, |acc, byte| acc.wrapping_mul(131).wrapping_add(*byte as u64));
+        let hash = path.as_bytes().iter().fold(1u64, |acc, byte| {
+            acc.wrapping_mul(131).wrapping_add(*byte as u64)
+        });
         (hash & 0x7fff_ffff).max(1)
     })
     .unwrap_or(fallback)
@@ -352,7 +578,9 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         .as_ref()
         .and_then(|path| ext4::ext4_metadata(path.as_str()));
     let ino = inode_number(path.as_ref(), fallback_ino);
-    let is_dir = ext4_meta.map(|meta| meta.is_dir).unwrap_or_else(|| file.is_dir());
+    let is_dir = ext4_meta
+        .map(|meta| meta.is_dir)
+        .unwrap_or_else(|| file.is_dir());
     let size = ext4_meta
         .map(|meta| meta.len as i64)
         .unwrap_or_else(|| file.size() as i64);
@@ -360,19 +588,41 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         .as_ref()
         .and_then(|path| FILE_TIMES.exclusive_access().get(path.as_str()).copied())
         .unwrap_or_default();
+    let meta = path.as_ref().and_then(|path| file_metadata(path.as_str()));
+    let default_perms = if matches!(
+        path.as_deref(),
+        Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/loop0")
+    ) {
+        0o666
+    } else if is_dir {
+        0o755
+    } else {
+        0o644
+    };
+    let meta_mode = meta.map(|meta| meta.mode);
+    let mode_type = meta_mode.map(|mode| mode & S_IFMT).unwrap_or(0);
+    let mode_perm = meta_mode.map(|mode| mode & 0o7777).unwrap_or(default_perms);
+    let file_type = if mode_type != 0 {
+        mode_type
+    } else if matches!(path.as_deref(), Some("/dev/loop0")) {
+        S_IFBLK
+    } else if matches!(
+        path.as_deref(),
+        Some("/dev/null" | "/dev/zero" | "/dev/loop-control")
+    ) {
+        StatMode::CHR.bits()
+    } else if is_dir {
+        StatMode::DIR.bits()
+    } else {
+        StatMode::FILE.bits()
+    };
     Kstat {
         st_dev: 1,
         st_ino: ino,
-        st_mode: if matches!(path.as_deref(), Some("/dev/null" | "/dev/zero")) {
-            StatMode::CHR.bits() | 0o666
-        } else if is_dir {
-            StatMode::DIR.bits() | 0o755
-        } else {
-            StatMode::FILE.bits() | 0o644
-        },
-        st_nlink: 1,
-        st_uid: 1000,
-        st_gid: 1000,
+        st_mode: file_type | mode_perm,
+        st_nlink: meta.map(|meta| meta.nlink).unwrap_or(1),
+        st_uid: meta.map(|meta| meta.uid).unwrap_or(0),
+        st_gid: meta.map(|meta| meta.gid).unwrap_or(0),
         st_rdev: 0,
         __pad: 0,
         st_size: size,
@@ -430,7 +680,7 @@ pub fn sys_write(fd: usize, buf: *const u8, len: usize) -> isize {
         drop(inner);
         file.write(UserBuffer::new(translated_byte_buffer(token, buf, len))) as isize
     } else {
-        -1
+        EBADF
     }
 }
 
@@ -519,16 +769,12 @@ pub fn sys_sendfile(out_fd: usize, in_fd: usize, offset: usize, count: usize) ->
     let mut kbuf = [0u8; 512];
     while total < count {
         let want = (count - total).min(kbuf.len());
-        let read_slice = unsafe {
-            core::slice::from_raw_parts_mut(kbuf.as_mut_ptr(), want)
-        };
+        let read_slice = unsafe { core::slice::from_raw_parts_mut(kbuf.as_mut_ptr(), want) };
         let nread = in_file.read(UserBuffer::new(alloc::vec![read_slice]));
         if nread == 0 {
             break;
         }
-        let write_slice = unsafe {
-            core::slice::from_raw_parts_mut(kbuf.as_mut_ptr(), nread)
-        };
+        let write_slice = unsafe { core::slice::from_raw_parts_mut(kbuf.as_mut_ptr(), nread) };
         let nwritten = out_file.write(UserBuffer::new(alloc::vec![write_slice]));
         if nwritten == usize::MAX {
             break;
@@ -576,7 +822,7 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
         trace!("kernel: sys_read .. file.read");
         file.read(UserBuffer::new(translated_byte_buffer(token, buf, len))) as isize
     } else {
-        -1
+        EBADF
     }
 }
 
@@ -659,7 +905,9 @@ pub fn sys_lseek(fd: usize, offset: isize, whence: usize) -> isize {
     };
     let file = Arc::clone(file);
     drop(inner);
-    file.seek(offset, whence).map(|pos| pos as isize).unwrap_or(-1)
+    file.seek(offset, whence)
+        .map(|pos| pos as isize)
+        .unwrap_or(-1)
 }
 /// open sys
 pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isize {
@@ -670,9 +918,21 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     let process = current_process();
     let token = current_user_token();
     let path = translated_str(token, path);
+    if !path.starts_with('/') && _dirfd as isize != AT_FDCWD {
+        let inner = process.inner_exclusive_access();
+        if _dirfd >= inner.fd_table.len() || inner.fd_table[_dirfd].is_none() {
+            return EBADF;
+        }
+        if !inner.fd_table[_dirfd].as_ref().unwrap().is_dir() {
+            return ENOTDIR;
+        }
+    }
     let Some(path) = resolve_path(_dirfd, path.as_str()) else {
         return -1;
     };
+    if (flags & LINUX_O_NOATIME) != 0 && process.inner_exclusive_access().euid != 0 {
+        return -1;
+    }
     let is_tmpfile = (flags & LINUX_O_TMPFILE) != 0;
     let path = if is_tmpfile {
         if open_file(path.as_str(), OpenFlags::DIRECTORY).is_none() {
@@ -694,7 +954,21 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     } else {
         decode_open_flags(flags)
     };
+    let existed_before = if !is_tmpfile && (flags & LINUX_O_CREAT) != 0 {
+        open_file(path.as_str(), OpenFlags::RDONLY).is_some()
+    } else {
+        true
+    };
     if let Some(inode) = open_file(path.as_str(), open_flags) {
+        if !existed_before {
+            let (uid, gid) = {
+                let inner = process.inner_exclusive_access();
+                (inner.euid, inner.egid)
+            };
+            create_metadata(path.as_str(), _mode & 0o7777);
+            let _ = chmod_path(path.as_str(), _mode & 0o7777);
+            let _ = chown_path(path.as_str(), uid, gid);
+        }
         if (flags & LINUX_O_APPEND) != 0 {
             let _ = inode.seek(0, 2);
         }
@@ -713,7 +987,7 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
         inner.fd_table[fd] = Some(inode);
         fd as isize
     } else {
-        -1
+        -2
     }
 }
 
@@ -756,7 +1030,13 @@ pub fn sys_readlinkat(_dirfd: usize, path: *const u8, buf: *mut u8, bufsiz: usiz
 }
 
 /// ppoll syscall.
-pub fn sys_ppoll(fds: *mut u8, nfds: usize, _timeout: usize, _sigmask: usize, _sigsetsize: usize) -> isize {
+pub fn sys_ppoll(
+    fds: *mut u8,
+    nfds: usize,
+    _timeout: usize,
+    _sigmask: usize,
+    _sigsetsize: usize,
+) -> isize {
     if nfds == 0 {
         return 0;
     }
@@ -766,10 +1046,11 @@ pub fn sys_ppoll(fds: *mut u8, nfds: usize, _timeout: usize, _sigmask: usize, _s
     let token = current_user_token();
     let mut ready = 0isize;
     for idx in 0..nfds {
-        let pollfd = translated_refmut(
-            token,
-            unsafe { fds.add(idx * core::mem::size_of::<PollFd>()) } as *mut PollFd,
-        );
+        let pollfd =
+            translated_refmut(
+                token,
+                unsafe { fds.add(idx * core::mem::size_of::<PollFd>()) } as *mut PollFd,
+            );
         if pollfd.fd < 0 {
             pollfd.revents = 0;
             continue;
@@ -788,15 +1069,19 @@ pub fn sys_close(fd: usize) -> isize {
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     if fd >= inner.fd_table.len() {
-        return -1;
+        return EBADF;
     }
     if inner.fd_table[fd].is_none() {
-        return -1;
+        return EBADF;
     }
-    inner.fd_table[fd].take();
+    let file = inner.fd_table[fd].take().unwrap();
     if fd < inner.fd_flags.len() {
         inner.fd_flags[fd] = 0;
     }
+    let owner = process.getpid() as i32;
+    let path = fcntl_lock_path(&file, fd);
+    drop(inner);
+    remove_owned_file_locks(path.as_str(), owner);
     0
 }
 /// pipe syscall
@@ -843,10 +1128,10 @@ pub fn sys_dup(fd: usize) -> isize {
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     if fd >= inner.fd_table.len() {
-        return -1;
+        return EBADF;
     }
     if inner.fd_table[fd].is_none() {
-        return -1;
+        return EBADF;
     }
     let Some(new_fd) = inner.alloc_fd() else {
         return EMFILE;
@@ -859,14 +1144,17 @@ pub fn sys_dup(fd: usize) -> isize {
     new_fd as isize
 }
 
-pub fn sys_dup3(old: usize, new: usize) -> isize {
+pub fn sys_dup3_with_flags(old: usize, new: usize, flags: usize) -> isize {
+    if flags & !(LINUX_O_CLOEXEC as usize) != 0 {
+        return EINVAL;
+    }
+    if old == new {
+        return EINVAL;
+    }
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     if old >= inner.fd_table.len() || inner.fd_table[old].is_none() {
-        return -1;
-    }
-    if old == new {
-        return new as isize;
+        return EBADF;
     }
     if new >= inner.fd_limit.min(MAX_FD) {
         return EMFILE;
@@ -878,8 +1166,174 @@ pub fn sys_dup3(old: usize, new: usize) -> isize {
         inner.fd_flags.push(0);
     }
     inner.fd_table[new] = Some(Arc::clone(inner.fd_table[old].as_ref().unwrap()));
-    inner.fd_flags[new] = inner.fd_flags.get(old).copied().unwrap_or(0);
+    let mut new_flags = inner.fd_flags.get(old).copied().unwrap_or(0) & !LINUX_O_CLOEXEC;
+    if flags & (LINUX_O_CLOEXEC as usize) != 0 {
+        new_flags |= LINUX_O_CLOEXEC;
+    }
+    inner.fd_flags[new] = new_flags;
     new as isize
+}
+
+fn lock_end(start: i64, len: i64) -> Option<i64> {
+    if len == 0 {
+        None
+    } else if len > 0 {
+        Some(start.saturating_add(len))
+    } else {
+        Some(start)
+    }
+}
+
+fn locks_overlap(a_start: i64, a_len: i64, b_start: i64, b_len: i64) -> bool {
+    let a_low = if a_len < 0 {
+        a_start.saturating_add(a_len)
+    } else {
+        a_start
+    };
+    let b_low = if b_len < 0 {
+        b_start.saturating_add(b_len)
+    } else {
+        b_start
+    };
+    let a_high = lock_end(a_start, a_len);
+    let b_high = lock_end(b_start, b_len);
+    match (a_high, b_high) {
+        (Some(a_high), Some(b_high)) => a_low < b_high && b_low < a_high,
+        (Some(a_high), None) => b_low < a_high,
+        (None, Some(b_high)) => a_low < b_high,
+        (None, None) => true,
+    }
+}
+
+fn locks_conflict(existing: FileLockEntry, requested: Flock, owner: i32) -> bool {
+    if existing.owner == owner {
+        return false;
+    }
+    if existing.l_type == F_RDLCK && requested.l_type == F_RDLCK {
+        return false;
+    }
+    locks_overlap(
+        existing.start,
+        existing.len,
+        requested.l_start,
+        requested.l_len,
+    )
+}
+
+fn normalize_lock_range(file: &Arc<dyn File + Send + Sync>, requested: Flock) -> Option<Flock> {
+    let base = match requested.l_whence {
+        SEEK_SET => 0,
+        SEEK_CUR => file.seek(0, 1)? as i64,
+        SEEK_END => file.size() as i64,
+        _ => return None,
+    };
+    let start = base.checked_add(requested.l_start)?;
+    if start < 0 {
+        return None;
+    }
+    if requested.l_len < 0 {
+        let low = start.checked_add(requested.l_len)?;
+        if low < 0 {
+            return None;
+        }
+        Some(Flock {
+            l_type: requested.l_type,
+            l_whence: SEEK_SET,
+            l_start: low,
+            l_len: -requested.l_len,
+            l_pid: requested.l_pid,
+        })
+    } else {
+        Some(Flock {
+            l_type: requested.l_type,
+            l_whence: SEEK_SET,
+            l_start: start,
+            l_len: requested.l_len,
+            l_pid: requested.l_pid,
+        })
+    }
+}
+
+fn range_low(start: i64, len: i64) -> i64 {
+    if len < 0 {
+        start.saturating_add(len)
+    } else {
+        start
+    }
+}
+
+fn range_high(start: i64, len: i64) -> Option<i64> {
+    if len == 0 {
+        None
+    } else if len > 0 {
+        Some(start.saturating_add(len))
+    } else {
+        Some(start)
+    }
+}
+
+fn push_lock_range(out: &mut Vec<FileLockEntry>, source: FileLockEntry, low: i64, high: i64) {
+    if high <= low {
+        return;
+    }
+    out.push(FileLockEntry {
+        owner: source.owner,
+        l_type: source.l_type,
+        start: low,
+        len: high - low,
+    });
+}
+
+fn replace_owned_lock_ranges(entries: &mut Vec<FileLockEntry>, owner: i32, requested: Flock) {
+    let req_low = range_low(requested.l_start, requested.l_len);
+    let req_high = range_high(requested.l_start, requested.l_len);
+    let mut replaced = Vec::new();
+    for entry in entries.iter().copied() {
+        if entry.owner != owner
+            || !locks_overlap(entry.start, entry.len, requested.l_start, requested.l_len)
+        {
+            replaced.push(entry);
+            continue;
+        }
+        let old_low = range_low(entry.start, entry.len);
+        let old_high = range_high(entry.start, entry.len);
+        if old_low < req_low {
+            push_lock_range(&mut replaced, entry, old_low, req_low);
+        }
+        if let (Some(req_high), Some(old_high)) = (req_high, old_high) {
+            push_lock_range(&mut replaced, entry, req_high, old_high);
+        }
+    }
+    *entries = replaced;
+}
+
+fn fcntl_lock_path(file: &Arc<dyn File + Send + Sync>, fd: usize) -> String {
+    file.path().unwrap_or_else(|| format!("fd:{}", fd))
+}
+
+fn remove_owned_file_locks(path: &str, owner: i32) {
+    let mut locks = FILE_LOCKS.exclusive_access();
+    if let Some(entries) = locks.get_mut(path) {
+        entries.retain(|entry| entry.owner != owner);
+        if entries.is_empty() {
+            locks.remove(path);
+        }
+    }
+}
+
+/// Release every POSIX record lock owned by a process.
+pub fn release_process_file_locks(owner: i32) {
+    let mut locks = FILE_LOCKS.exclusive_access();
+    let mut empty_paths = Vec::new();
+    for (path, entries) in locks.iter_mut() {
+        entries.retain(|entry| entry.owner != owner);
+        if entries.is_empty() {
+            empty_paths.push(path.clone());
+        }
+    }
+    for path in empty_paths {
+        locks.remove(path.as_str());
+    }
 }
 
 /// fcntl syscall
@@ -887,7 +1341,7 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let process = current_process();
     let mut inner = process.inner_exclusive_access();
     if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
-        return -1;
+        return EBADF;
     }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -940,30 +1394,237 @@ pub fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
             inner.fd_flags[fd] = access_mode | ((arg as u32) & !0x3);
             0
         }
-        _ => -1,
+        F_GETLK => {
+            let file = Arc::clone(inner.fd_table[fd].as_ref().unwrap());
+            let owner = process.getpid() as i32;
+            let path = fcntl_lock_path(&file, fd);
+            drop(inner);
+            let token = current_user_token();
+            let valid = check_user_range(token, arg, core::mem::size_of::<Flock>(), true);
+            if valid != 0 {
+                return valid;
+            }
+            let requested = *translated_ref(token, arg as *const Flock);
+            let flock = translated_refmut(token, arg as *mut Flock);
+            if requested.l_type != F_RDLCK && requested.l_type != F_WRLCK {
+                return EINVAL;
+            }
+            if requested.l_whence != SEEK_SET
+                && requested.l_whence != SEEK_CUR
+                && requested.l_whence != SEEK_END
+            {
+                return EINVAL;
+            }
+            let Some(requested) = normalize_lock_range(&file, requested) else {
+                return EINVAL;
+            };
+            let locks = FILE_LOCKS.exclusive_access();
+            if let Some(conflict) = locks
+                .get(path.as_str())
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .filter(|entry| locks_conflict(**entry, requested, owner))
+                        .min_by_key(|entry| range_low(entry.start, entry.len))
+                })
+                .copied()
+            {
+                flock.l_type = conflict.l_type;
+                flock.l_start = conflict.start;
+                flock.l_len = conflict.len;
+                flock.l_pid = conflict.owner;
+            } else {
+                flock.l_type = F_UNLCK;
+            }
+            0
+        }
+        F_SETLK | F_SETLKW => {
+            let file = Arc::clone(inner.fd_table[fd].as_ref().unwrap());
+            let owner = process.getpid() as i32;
+            let path = fcntl_lock_path(&file, fd);
+            drop(inner);
+            let token = current_user_token();
+            let valid = check_user_range(token, arg, core::mem::size_of::<Flock>(), false);
+            if valid != 0 {
+                return valid;
+            }
+            let requested = *translated_ref(token, arg as *const Flock);
+            if requested.l_type != F_RDLCK
+                && requested.l_type != F_WRLCK
+                && requested.l_type != F_UNLCK
+            {
+                return EINVAL;
+            }
+            if requested.l_whence != SEEK_SET
+                && requested.l_whence != SEEK_CUR
+                && requested.l_whence != SEEK_END
+            {
+                return EINVAL;
+            }
+            let Some(requested) = normalize_lock_range(&file, requested) else {
+                return EINVAL;
+            };
+            loop {
+                let mut locks = FILE_LOCKS.exclusive_access();
+                let entries = locks.entry(path.clone()).or_insert_with(Vec::new);
+                if requested.l_type == F_UNLCK {
+                    replace_owned_lock_ranges(entries, owner, requested);
+                    return 0;
+                }
+                if entries
+                    .iter()
+                    .any(|entry| locks_conflict(*entry, requested, owner))
+                {
+                    if cmd != F_SETLKW {
+                        return EACCES;
+                    }
+                    drop(locks);
+                    crate::task::suspend_current_and_run_next();
+                    continue;
+                }
+                replace_owned_lock_ranges(entries, owner, requested);
+                entries.push(FileLockEntry {
+                    owner,
+                    l_type: requested.l_type,
+                    start: requested.l_start,
+                    len: requested.l_len,
+                });
+                entries.sort_by_key(|entry| range_low(entry.start, entry.len));
+                return 0;
+            }
+        }
+        _ => EINVAL,
     }
+}
+
+fn zero_user_bytes(token: usize, arg: usize, len: usize) -> isize {
+    if arg == 0 {
+        return EFAULT;
+    }
+    let user_buf = translated_byte_buffer(token, arg as *mut u8, len);
+    for slice in user_buf {
+        unsafe { core::ptr::write_bytes(slice.as_ptr() as *mut u8, 0, slice.len()) };
+    }
+    0
+}
+
+fn loop_index_from_path(path: Option<&String>) -> Option<usize> {
+    let path = path?;
+    let rest = path.strip_prefix("/dev/loop")?;
+    if rest.is_empty() || rest.as_bytes().iter().any(|byte| !byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok()
 }
 
 pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     let process = current_process();
     let inner = process.inner_exclusive_access();
     if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
-        return -1;
+        return EBADF;
     }
+    let file = inner.fd_table[fd].as_ref().unwrap().clone();
+    let path = file.path();
     drop(inner);
-    let write_len = match request {
-        0x5413 => 8,        // TIOCGWINSZ
-        0x8024_7009 => 36,  // RTC_RD_TIME
-        _ => 0,
-    };
-    if arg != 0 && write_len != 0 {
-        let token = current_user_token();
-        let user_buf = translated_byte_buffer(token, arg as *mut u8, write_len);
-        for slice in user_buf {
-            unsafe { core::ptr::write_bytes(slice.as_ptr() as *mut u8, 0, slice.len()) };
+    let token = current_user_token();
+    let request = request & 0xffff_ffff;
+    match request {
+        TIOCGWINSZ => zero_user_bytes(token, arg, 8),
+        RTC_RD_TIME => zero_user_bytes(token, arg, 36),
+        LOOP_CTL_GET_FREE => {
+            if path.as_deref() == Some("/dev/loop-control") {
+                0
+            } else {
+                ENOTTY
+            }
         }
+        LOOP_SET_FD => {
+            let Some(index) = loop_index_from_path(path.as_ref()) else {
+                return ENOTTY;
+            };
+            let backing_size = {
+                let inner = process.inner_exclusive_access();
+                if arg >= inner.fd_table.len() {
+                    return EBADF;
+                }
+                let Some(backing) = inner.fd_table[arg].as_ref() else {
+                    return EBADF;
+                };
+                backing.size()
+            };
+            LOOP_DEVICES.exclusive_access().insert(
+                index,
+                LoopDeviceState {
+                    attached: true,
+                    size: backing_size,
+                },
+            );
+            0
+        }
+        LOOP_CLR_FD => {
+            let Some(index) = loop_index_from_path(path.as_ref()) else {
+                return ENOTTY;
+            };
+            let mut devices = LOOP_DEVICES.exclusive_access();
+            match devices.get_mut(&index) {
+                Some(state) if state.attached => {
+                    state.attached = false;
+                    0
+                }
+                _ => ENXIO,
+            }
+        }
+        LOOP_SET_STATUS => {
+            let Some(index) = loop_index_from_path(path.as_ref()) else {
+                return ENOTTY;
+            };
+            if LOOP_DEVICES
+                .exclusive_access()
+                .get(&index)
+                .map(|state| state.attached)
+                .unwrap_or(false)
+            {
+                0
+            } else {
+                ENXIO
+            }
+        }
+        LOOP_GET_STATUS => {
+            let Some(index) = loop_index_from_path(path.as_ref()) else {
+                return ENOTTY;
+            };
+            if LOOP_DEVICES
+                .exclusive_access()
+                .get(&index)
+                .map(|state| state.attached)
+                .unwrap_or(false)
+            {
+                zero_user_bytes(token, arg, 164)
+            } else {
+                ENXIO
+            }
+        }
+        BLKGETSIZE64 => {
+            let Some(index) = loop_index_from_path(path.as_ref()) else {
+                return ENOTTY;
+            };
+            if arg == 0 {
+                return EFAULT;
+            }
+            let size = LOOP_DEVICES
+                .exclusive_access()
+                .get(&index)
+                .filter(|state| state.attached)
+                .map(|state| state.size)
+                .unwrap_or(0);
+            if size == 0 {
+                return ENXIO;
+            }
+            *translated_refmut(token, arg as *mut u64) = size as u64;
+            0
+        }
+        _ => ENOTTY,
     }
-    0
 }
 
 pub fn sys_socket(domain: usize, socket_type: usize, _protocol: usize) -> isize {
@@ -1052,11 +1713,24 @@ pub fn sys_getsockname(fd: usize, addr: usize, addrlen: usize) -> isize {
     0
 }
 
-pub fn sys_setsockopt(_fd: usize, _level: usize, _optname: usize, _optval: usize, _optlen: usize) -> isize {
+pub fn sys_setsockopt(
+    _fd: usize,
+    _level: usize,
+    _optname: usize,
+    _optval: usize,
+    _optlen: usize,
+) -> isize {
     0
 }
 
-pub fn sys_sendto(fd: usize, buf: *const u8, len: usize, _flags: usize, addr: usize, _addrlen: usize) -> isize {
+pub fn sys_sendto(
+    fd: usize,
+    buf: *const u8,
+    len: usize,
+    _flags: usize,
+    addr: usize,
+    _addrlen: usize,
+) -> isize {
     if buf.is_null() {
         return -1;
     }
@@ -1082,7 +1756,14 @@ pub fn sys_sendto(fd: usize, buf: *const u8, len: usize, _flags: usize, addr: us
     len as isize
 }
 
-pub fn sys_recvfrom(fd: usize, buf: *mut u8, len: usize, _flags: usize, addr: usize, addrlen: usize) -> isize {
+pub fn sys_recvfrom(
+    fd: usize,
+    buf: *mut u8,
+    len: usize,
+    _flags: usize,
+    addr: usize,
+    addrlen: usize,
+) -> isize {
     if buf.is_null() {
         return -1;
     }
@@ -1218,20 +1899,25 @@ pub fn sys_accept(fd: usize, addr: usize, addrlen: usize) -> isize {
 }
 
 pub fn sys_getcwd(buf: *mut u8, len: usize) -> isize {
-    if len == 0 {
-        return -1;
-    }
     let cwd = {
         let process = current_process();
         let cwd = process.inner_exclusive_access().cwd.clone();
         cwd
     };
     let bytes = cwd.as_bytes();
-    if bytes.len() + 1 > len {
-        return -1;
+    let write_len = bytes.len() + 1;
+    if len < write_len {
+        return ERANGE;
+    }
+    if buf.is_null() {
+        return EFAULT;
     }
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf, len);
+    let user_buf = translated_byte_buffer(token, buf, write_len);
+    let mapped_len: usize = user_buf.iter().map(|slice| slice.len()).sum();
+    if mapped_len < write_len {
+        return EFAULT;
+    }
     let mut written = 0usize;
     for b in bytes.iter().copied().chain(core::iter::once(0)) {
         let mut off = written;
@@ -1249,34 +1935,107 @@ pub fn sys_getcwd(buf: *mut u8, len: usize) -> isize {
 
 pub fn sys_chdir(path: *const u8) -> isize {
     let token = current_user_token();
+    let readable = check_user_cstr_readable(token, path);
+    if readable != 0 {
+        return readable;
+    }
     let path = translated_str(token, path);
+    let path_check = validate_path_string(path.as_str());
+    if path_check != 0 {
+        return path_check;
+    }
     let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
-        return -1;
+        return -2;
     };
-    let Some(inode) = open_file(path.as_str(), OpenFlags::DIRECTORY) else {
-        return -1;
+    if !path_exists(path.as_str()) {
+        return -2;
+    }
+    let Some(_inode) = open_file(path.as_str(), OpenFlags::DIRECTORY) else {
+        return ENOTDIR;
     };
-    if !inode.is_dir() {
-        return -1;
+    let (uid, gid) = {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        (inner.euid, inner.egid)
+    };
+    let search = check_search_permission(path.as_str(), uid, gid);
+    if search != 0 {
+        return search;
+    }
+    if uid != 0 {
+        let bits = effective_permission_bits(path.as_str(), uid, gid, 0o755);
+        if (bits & X_OK as u32) == 0 {
+            return EACCES;
+        }
     }
     current_process().inner_exclusive_access().cwd = path;
     0
 }
 
-pub fn sys_faccessat(dirfd: usize, path: *const u8, _mode: usize, _flags: usize) -> isize {
+pub fn sys_fchdir(fd: usize) -> isize {
+    let process = current_process();
+    let file = {
+        let inner = process.inner_exclusive_access();
+        if fd >= inner.fd_table.len() {
+            return EBADF;
+        }
+        let Some(file) = &inner.fd_table[fd] else {
+            return EBADF;
+        };
+        Arc::clone(file)
+    };
+    if !file.is_dir() {
+        return ENOTDIR;
+    }
+    let Some(path) = file.path() else {
+        return ENOTDIR;
+    };
+    let (uid, gid) = {
+        let inner = process.inner_exclusive_access();
+        (inner.euid, inner.egid)
+    };
+    let search = check_search_permission(path.as_str(), uid, gid);
+    if search != 0 {
+        return search;
+    }
+    if uid != 0 {
+        let bits = effective_permission_bits(path.as_str(), uid, gid, 0o755);
+        if (bits & X_OK as u32) == 0 {
+            return EACCES;
+        }
+    }
+    process.inner_exclusive_access().cwd = path;
+    0
+}
+
+pub fn sys_faccessat(dirfd: usize, path: *const u8, mode: usize, flags: usize) -> isize {
     if path.is_null() {
         return -1;
     }
+    const USER_LOW_HALF_TOP: usize = 1usize << 38;
+    if path as usize >= USER_LOW_HALF_TOP {
+        return EFAULT;
+    }
     let token = current_user_token();
+    if PageTable::from_token(token)
+        .translate_va(VirtAddr::from(path as usize))
+        .is_none()
+    {
+        return EFAULT;
+    }
     let path = translated_str(token, path);
     let Some(path) = resolve_path(dirfd, path.as_str()) else {
         return -2;
     };
-    if open_file(path.as_str(), OpenFlags::RDONLY).is_some() {
-        0
+    let process = current_process();
+    let (uid, gid) = if (flags & AT_EACCESS) != 0 {
+        let inner = process.inner_exclusive_access();
+        (inner.euid, inner.egid)
     } else {
-        -2
-    }
+        let inner = process.inner_exclusive_access();
+        (inner.uid, inner.gid)
+    };
+    check_access_permission(path.as_str(), mode, uid, gid)
 }
 
 pub fn sys_mkdirat(_dirfd: usize, _path: *const u8, _mode: u32) -> isize {
@@ -1285,7 +2044,55 @@ pub fn sys_mkdirat(_dirfd: usize, _path: *const u8, _mode: u32) -> isize {
     let Some(path) = resolve_path(_dirfd, path.as_str()) else {
         return -1;
     };
-    if mkdir_p(path.as_str()) { 0 } else { -1 }
+    if mkdir_p(path.as_str()) {
+        let process = current_process();
+        let (uid, gid) = {
+            let inner = process.inner_exclusive_access();
+            (inner.euid, inner.egid)
+        };
+        create_metadata(path.as_str(), _mode & 0o7777);
+        let _ = chmod_path(path.as_str(), _mode & 0o7777);
+        let _ = chown_path(path.as_str(), uid, gid);
+        0
+    } else {
+        -1
+    }
+}
+
+/// Create a filesystem node relative to `dirfd`.
+pub fn sys_mknodat(dirfd: usize, path: *const u8, mode: u32, _dev: u32) -> isize {
+    if path.is_null() {
+        return EFAULT;
+    }
+    let token = current_user_token();
+    let raw_path = translated_str(token, path);
+    let Some(path) = resolve_path(dirfd, raw_path.as_str()) else {
+        return -1;
+    };
+    if path_exists(path.as_str()) {
+        return EEXIST;
+    }
+    let kind = mode & S_IFMT;
+    if kind != 0 && kind != S_IFIFO && kind != S_IFREG {
+        return EINVAL;
+    }
+    let Some(_inode) = open_file(path.as_str(), OpenFlags::CREATE | OpenFlags::RDWR) else {
+        return -1;
+    };
+    let process = current_process();
+    let (uid, gid) = {
+        let inner = process.inner_exclusive_access();
+        (inner.euid, inner.egid)
+    };
+    let stored_mode = if kind == 0 {
+        (mode & 0o7777) | S_IFREG
+    } else {
+        (mode & 0o7777) | kind
+    };
+    create_metadata(path.as_str(), stored_mode);
+    let _ = chmod_path(path.as_str(), mode & 0o7777);
+    let _ = chown_path(path.as_str(), uid, gid);
+    0
 }
 
 /// list root directory entries into user buffer as '\n' separated text
@@ -1382,7 +2189,11 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
             name.clone()
         };
         let d_type = if let Some(entry) = open_file(full.as_str(), OpenFlags::DIRECTORY) {
-            if entry.is_dir() { 4 } else { 8 }
+            if entry.is_dir() {
+                4
+            } else {
+                8
+            }
         } else {
             8
         };
@@ -1499,7 +2310,132 @@ pub fn sys_fstatfs(fd: usize, buf: *mut u8) -> isize {
     0
 }
 
-pub fn sys_statx(dirfd: usize, path: *const u8, flags: u32, _mask: u32, statx_ptr: *mut u8) -> isize {
+pub fn sys_truncate(path: *const u8, len: usize) -> isize {
+    if path.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let raw_path = translated_str(token, path);
+    let Some(path) = resolve_path(AT_FDCWD as usize, raw_path.as_str()) else {
+        return -2;
+    };
+    let Some(file) = open_file(path.as_str(), OpenFlags::RDWR | OpenFlags::CREATE) else {
+        return -2;
+    };
+    if file.truncate(len).is_some() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_ftruncate(fd: usize, len: usize) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return -1;
+    }
+    let Some(file) = inner.fd_table[fd].as_ref().cloned() else {
+        return -1;
+    };
+    if !file.writable() {
+        return -1;
+    }
+    drop(inner);
+    if file.truncate(len).is_some() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_fchmod(fd: usize, mode: u32) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
+        return -1;
+    }
+    let Some(path) = inner.fd_table[fd].as_ref().and_then(|file| file.path()) else {
+        return -1;
+    };
+    drop(inner);
+    if chmod_path(path.as_str(), mode) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_fchmodat(dirfd: usize, path: *const u8, mode: u32) -> isize {
+    let token = current_user_token();
+    let raw_path = if path.is_null() {
+        String::new()
+    } else {
+        translated_str(token, path)
+    };
+    if raw_path.is_empty() {
+        return sys_fchmod(dirfd, mode);
+    }
+    let Some(path) = resolve_path(dirfd, raw_path.as_str()) else {
+        return -2;
+    };
+    if open_file(path.as_str(), OpenFlags::RDONLY).is_none() {
+        return -2;
+    }
+    if chmod_path(path.as_str(), mode) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_fchown(fd: usize, uid: u32, gid: u32) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() || inner.fd_table[fd].is_none() {
+        return -1;
+    }
+    let Some(path) = inner.fd_table[fd].as_ref().and_then(|file| file.path()) else {
+        return -1;
+    };
+    drop(inner);
+    if chown_path(path.as_str(), uid, gid) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_fchownat(dirfd: usize, path: *const u8, uid: u32, gid: u32, flags: u32) -> isize {
+    let token = current_user_token();
+    let raw_path = if path.is_null() {
+        String::new()
+    } else {
+        translated_str(token, path)
+    };
+    if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+        return sys_fchown(dirfd, uid, gid);
+    }
+    let Some(path) = resolve_path(dirfd, raw_path.as_str()) else {
+        return -2;
+    };
+    if open_file(path.as_str(), OpenFlags::RDONLY).is_none() {
+        return -2;
+    }
+    if chown_path(path.as_str(), uid, gid) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_statx(
+    dirfd: usize,
+    path: *const u8,
+    flags: u32,
+    _mask: u32,
+    statx_ptr: *mut u8,
+) -> isize {
     if statx_ptr.is_null() {
         return -1;
     }
@@ -1542,10 +2478,26 @@ pub fn sys_statx(dirfd: usize, path: *const u8, flags: u32, _mask: u32, statx_pt
         stx_size: kstat.st_size.max(0) as u64,
         stx_blocks: kstat.st_blocks.max(0) as u64,
         stx_attributes_mask: 0,
-        stx_atime: StatxTimestamp { sec: 0, nsec: 0, __reserved: 0 },
-        stx_btime: StatxTimestamp { sec: 0, nsec: 0, __reserved: 0 },
-        stx_ctime: StatxTimestamp { sec: 0, nsec: 0, __reserved: 0 },
-        stx_mtime: StatxTimestamp { sec: 0, nsec: 0, __reserved: 0 },
+        stx_atime: StatxTimestamp {
+            sec: 0,
+            nsec: 0,
+            __reserved: 0,
+        },
+        stx_btime: StatxTimestamp {
+            sec: 0,
+            nsec: 0,
+            __reserved: 0,
+        },
+        stx_ctime: StatxTimestamp {
+            sec: 0,
+            nsec: 0,
+            __reserved: 0,
+        },
+        stx_mtime: StatxTimestamp {
+            sec: 0,
+            nsec: 0,
+            __reserved: 0,
+        },
         stx_rdev_major: 0,
         stx_rdev_minor: 0,
         stx_dev_major: 0,
@@ -1606,7 +2558,10 @@ pub fn sys_utimensat(_dirfd: usize, path: *const u8, times: usize, _flags: u32) 
         new_times.mtime_nsec = new_times.atime_nsec;
     } else {
         let atime = translated_ref(token, times as *const FsTimeSpec);
-        let mtime = translated_ref(token, (times + core::mem::size_of::<FsTimeSpec>()) as *const FsTimeSpec);
+        let mtime = translated_ref(
+            token,
+            (times + core::mem::size_of::<FsTimeSpec>()) as *const FsTimeSpec,
+        );
         if atime.nsec != UTIME_OMIT {
             if atime.nsec == UTIME_NOW {
                 let now_us = get_time_us() as i64;
@@ -1633,12 +2588,49 @@ pub fn sys_utimensat(_dirfd: usize, path: *const u8, times: usize, _flags: u32) 
 }
 
 /// YOUR JOB: Implement linkat.
-pub fn sys_linkat(_old_name: *const u8, _new_name: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_linkat NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+pub fn sys_linkat(
+    old_dirfd: usize,
+    old_name: *const u8,
+    new_dirfd: usize,
+    new_name: *const u8,
+) -> isize {
+    if old_name.is_null() || new_name.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let old_raw = translated_str(token, old_name);
+    let new_raw = translated_str(token, new_name);
+    let Some(old_path) = resolve_path(old_dirfd, old_raw.as_str()) else {
+        return -2;
+    };
+    let Some(new_path) = resolve_path(new_dirfd, new_raw.as_str()) else {
+        return -2;
+    };
+    if link_path(old_path.as_str(), new_path.as_str()) {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn sys_symlinkat(target: *const u8, new_dirfd: usize, linkpath: *const u8) -> isize {
+    if target.is_null() || linkpath.is_null() {
+        return -1;
+    }
+    let token = current_user_token();
+    let target_raw = translated_str(token, target);
+    let link_raw = translated_str(token, linkpath);
+    let Some(target_path) = resolve_path(AT_FDCWD as usize, target_raw.as_str()) else {
+        return -2;
+    };
+    let Some(link_path_name) = resolve_path(new_dirfd, link_raw.as_str()) else {
+        return -2;
+    };
+    if link_path(target_path.as_str(), link_path_name.as_str()) {
+        0
+    } else {
+        -1
+    }
 }
 
 /// YOUR JOB: Implement unlinkat.
@@ -1656,10 +2648,19 @@ pub fn sys_unlinkat(dirfd: usize, name: *const u8, flags: u32) -> isize {
             return -1;
         }
     }
-    if remove_path(path.as_str()) { 0 } else { -1 }
+    if remove_path(path.as_str()) {
+        0
+    } else {
+        -1
+    }
 }
 
-pub fn sys_renameat(olddirfd: usize, oldpath: *const u8, newdirfd: usize, newpath: *const u8) -> isize {
+pub fn sys_renameat(
+    olddirfd: usize,
+    oldpath: *const u8,
+    newdirfd: usize,
+    newpath: *const u8,
+) -> isize {
     let token = current_user_token();
     let old = translated_str(token, oldpath);
     let new = translated_str(token, newpath);
@@ -1669,7 +2670,11 @@ pub fn sys_renameat(olddirfd: usize, oldpath: *const u8, newdirfd: usize, newpat
     let Some(new) = resolve_path(newdirfd, new.as_str()) else {
         return -1;
     };
-    if rename_path(old.as_str(), new.as_str()) { 0 } else { -1 }
+    if rename_path(old.as_str(), new.as_str()) {
+        0
+    } else {
+        -1
+    }
 }
 
 pub fn sys_mount(

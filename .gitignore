@@ -11,3 +11,4 @@ os/disk.img
 .DS_Store
 *.swp
 *~
+AGENTS.md

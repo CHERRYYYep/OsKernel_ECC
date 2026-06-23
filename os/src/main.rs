@@ -78,7 +78,11 @@ pub fn rust_main() -> ! {
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
     task::init_idle_pid();
-    task::add_initproc();
+    if option_env!("OSKERNEL_RUN_SHELL").is_some() {
+        task::add_shell_initproc();
+    } else {
+        task::add_initproc();
+    }
     task::run_tasks();
     panic!("Unreachable in rust_main!");
 }

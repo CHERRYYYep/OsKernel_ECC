@@ -17,10 +17,11 @@ mod context;
 use crate::config::TRAMPOLINE;
 use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
-    check_signals_of_current, current_add_signal, current_trap_cx, current_trap_cx_user_va,
-    current_user_token, exit_current_and_run_next, suspend_current_and_run_next, SignalFlags,
+    check_process_alarms, check_signals_of_current, current_add_signal, current_process,
+    current_trap_cx, current_trap_cx_user_va, current_user_token, exit_current_and_run_next,
+    suspend_current_and_run_next, SignalFlags,
 };
-use crate::timer::{check_timer, set_next_trigger};
+use crate::timer::{check_timer, get_time_us, set_next_trigger};
 use core::arch::{asm, global_asm};
 use riscv::register::{
     mtvec::TrapMode,
@@ -87,6 +88,24 @@ pub fn trap_handler() -> ! {
         | Trap::Exception(Exception::InstructionPageFault)
         | Trap::Exception(Exception::LoadFault)
         | Trap::Exception(Exception::LoadPageFault) => {
+            let handled = match scause.cause() {
+                Trap::Exception(Exception::StorePageFault) => current_process()
+                    .inner_exclusive_access()
+                    .memory_set
+                    .handle_lazy_page_fault(stval.into(), true, false),
+                Trap::Exception(Exception::LoadPageFault) => current_process()
+                    .inner_exclusive_access()
+                    .memory_set
+                    .handle_lazy_page_fault(stval.into(), false, false),
+                Trap::Exception(Exception::InstructionPageFault) => current_process()
+                    .inner_exclusive_access()
+                    .memory_set
+                    .handle_lazy_page_fault(stval.into(), false, true),
+                _ => false,
+            };
+            if handled {
+                trap_return();
+            }
             error!(
                 "[kernel] trap_handler: {:?} in application, bad addr = {:#x}, bad instruction = {:#x}, kernel killed it.",
                 scause.cause(),
@@ -103,6 +122,7 @@ pub fn trap_handler() -> ! {
         }
         Trap::Interrupt(Interrupt::SupervisorTimer) => {
             set_next_trigger();
+            check_process_alarms(get_time_us());
             check_timer();
             suspend_current_and_run_next();
         }

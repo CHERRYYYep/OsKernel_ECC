@@ -4,6 +4,7 @@ use crate::{
     trap::{trap_handler, TrapContext},
 };
 use alloc::sync::Arc;
+
 /// thread create syscall
 pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
     trace!(
@@ -50,7 +51,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
         trap_handler as *const () as usize,
     );
     (*new_task_trap_cx).x[10] = arg;
-    new_task_tid as isize
+    new_task_res.linux_tid as isize
 }
 /// get current thread id syscall
 pub fn sys_gettid() -> isize {
@@ -71,14 +72,14 @@ pub fn sys_gettid() -> isize {
         .res
         .as_ref()
         .unwrap()
-        .tid as isize
+        .linux_tid as isize
 }
 
 pub fn sys_set_tid_address(tidptr: usize) -> isize {
     let task = current_task().unwrap();
     let mut task_inner = task.inner_exclusive_access();
     task_inner.clear_child_tid = tidptr;
-    task_inner.res.as_ref().unwrap().tid as isize
+    task_inner.res.as_ref().unwrap().linux_tid as isize
 }
 
 /// wait for a thread to exit syscall

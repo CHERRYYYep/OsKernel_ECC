@@ -21,9 +21,10 @@ mod switch;
 mod task;
 
 use self::id::TaskUserRes;
-use crate::task::manager::add_stopping_task;
-use crate::timer::remove_timer;
 use crate::mm::{PageTable, VirtAddr};
+use crate::syscall::wake_futex_waiters;
+use crate::task::manager::{add_stopping_task, PID2PCB};
+use crate::timer::remove_timer;
 use alloc::{sync::Arc, vec::Vec};
 use manager::fetch_task;
 use switch::__switch;
@@ -31,13 +32,61 @@ use switch::__switch;
 pub use context::TaskContext;
 pub use id::{init_idle_pid, kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
-pub use process::{ProcessControlBlock, MAX_FD};
+pub use process::{MmapFileRegion, ProcessControlBlock, MAX_FD};
 pub use processor::{
     current_kstack_top, current_process, current_task, current_trap_cx, current_trap_cx_user_va,
     current_user_token, run_tasks, schedule, take_current_task,
 };
 pub use signal::SignalFlags;
 pub use task::{TaskControlBlock, TaskStatus};
+
+/// Return a stable snapshot of all live processes known to the pid table.
+pub fn all_processes() -> Vec<Arc<ProcessControlBlock>> {
+    let map = PID2PCB.exclusive_access();
+    map.values().cloned().collect()
+}
+
+/// Deliver expired process alarms scheduled by ITIMER_REAL.
+pub fn check_process_alarms(now_us: usize) {
+    let processes: Vec<_> = {
+        let map = PID2PCB.exclusive_access();
+        map.values().cloned().collect()
+    };
+    for process in processes {
+        let mut inner = process.inner_exclusive_access();
+        let Some(deadline) = inner.alarm_deadline_us else {
+            continue;
+        };
+        if deadline > now_us {
+            continue;
+        }
+        inner.alarm_deadline_us = None;
+        if let Some(flag) = SignalFlags::from_signal(14) {
+            inner.signals |= flag;
+        }
+        for task in inner.tasks.iter().flatten() {
+            let mut task_inner = task.inner_exclusive_access();
+            if task_inner.task_status == TaskStatus::Blocked {
+                task_inner.task_status = TaskStatus::Ready;
+                drop(task_inner);
+                add_task(Arc::clone(task));
+            }
+        }
+    }
+}
+
+fn wake_blocked_tasks(process: &Arc<ProcessControlBlock>) {
+    let tasks: Vec<_> = process
+        .inner_exclusive_access()
+        .tasks
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for task in tasks {
+        wakeup_task(task);
+    }
+}
 
 /// Make current task suspended and switch to the next task
 pub fn suspend_current_and_run_next() {
@@ -56,6 +105,7 @@ pub fn suspend_current_and_run_next() {
     add_task(task);
     // jump to scheduling cycle
     schedule(task_cx_ptr);
+    exit_current_if_sigkill_pending();
 }
 
 /// Make current task blocked and switch to the next task.
@@ -66,6 +116,7 @@ pub fn block_current_and_run_next() {
     task_inner.task_status = TaskStatus::Blocked;
     drop(task_inner);
     schedule(task_cx_ptr);
+    exit_current_if_sigkill_pending();
 }
 
 use crate::board::QEMUExit;
@@ -84,8 +135,10 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     let clear_child_tid = task_inner.clear_child_tid;
     if clear_child_tid != 0 {
         let token = process.inner_exclusive_access().memory_set.token();
-        if let Some(pa) = PageTable::from_token(token).translate_va(VirtAddr::from(clear_child_tid)) {
+        if let Some(pa) = PageTable::from_token(token).translate_va(VirtAddr::from(clear_child_tid))
+        {
             *pa.get_mut::<i32>() = 0;
+            wake_futex_waiters(clear_child_tid, 1);
         }
     }
     // record exit code
@@ -111,6 +164,10 @@ pub fn exit_current_and_run_next(exit_code: i32) {
             // Make the exit visible to the parent before any further teardown.
             process_inner.is_zombie = true;
             process_inner.exit_code = exit_code;
+            if let Some(parent) = process_inner.parent.as_ref().and_then(|parent| parent.upgrade())
+            {
+                wake_blocked_tasks(&parent);
+            }
         }
         if pid == IDLE_PID {
             println!(
@@ -193,11 +250,79 @@ pub fn add_initproc() {
     judge::add_initproc();
 }
 
+/// Add an interactive BusyBox shell as the first user process.
+pub fn add_shell_initproc() {
+    judge::add_shell_initproc();
+}
+
 /// Check if the current task has any signal to handle
 pub fn check_signals_of_current() -> Option<(i32, &'static str)> {
+    const SIGKILL: usize = 9;
+    const SIGKILL_MASK: u32 = 1u32 << SIGKILL;
     let process = current_process();
-    let process_inner = process.inner_exclusive_access();
-    process_inner.signals.check_error()
+    let mut process_inner = process.inner_exclusive_access();
+    if process_inner
+        .signals
+        .contains(SignalFlags::from_bits_truncate(SIGKILL_MASK))
+    {
+        process_inner
+            .signals
+            .remove(SignalFlags::from_bits_truncate(SIGKILL_MASK));
+        return Some((-(SIGKILL as i32), "Killed by SIGKILL"));
+    }
+    let mut bits = process_inner.signals.bits();
+    while bits != 0 {
+        let signal = bits.trailing_zeros() as usize;
+        let signal_mask = 1u32 << signal;
+        let sigset_mask = 1usize << (signal - 1);
+        bits &= !signal_mask;
+        if (process_inner.sigmask & sigset_mask) != 0 {
+            continue;
+        }
+        let handler = process_inner.sigactions[signal][0];
+        if handler == 1 {
+            process_inner
+                .signals
+                .remove(SignalFlags::from_bits_truncate(signal_mask));
+            continue;
+        }
+        if handler > 1 {
+            let restorer = process_inner.sigactions[signal][2];
+            process_inner
+                .signals
+                .remove(SignalFlags::from_bits_truncate(signal_mask));
+            drop(process_inner);
+            let task = current_task().unwrap();
+            let trap_cx = current_trap_cx();
+            let old_pc = trap_cx.sepc;
+            task.inner_exclusive_access().signal_trap_cx = Some(*trap_cx);
+            trap_cx.x[1] = if restorer != 0 { restorer } else { old_pc };
+            trap_cx.x[10] = signal;
+            trap_cx.sepc = handler;
+            return None;
+        }
+        return process_inner.signals.check_error();
+    }
+    None
+}
+
+/// Terminate the current process if a pending SIGKILL woke it from a kernel wait path.
+pub fn exit_current_if_sigkill_pending() {
+    const SIGKILL: usize = 9;
+    const SIGKILL_MASK: u32 = 1u32 << SIGKILL;
+    let process = current_process();
+    let mut process_inner = process.inner_exclusive_access();
+    if !process_inner
+        .signals
+        .contains(SignalFlags::from_bits_truncate(SIGKILL_MASK))
+    {
+        return;
+    }
+    process_inner
+        .signals
+        .remove(SignalFlags::from_bits_truncate(SIGKILL_MASK));
+    drop(process_inner);
+    exit_current_and_run_next(-(SIGKILL as i32));
 }
 
 /// Add signal to the current task

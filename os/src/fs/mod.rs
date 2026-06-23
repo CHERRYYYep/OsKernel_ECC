@@ -48,6 +48,10 @@ pub trait File: Send + Sync {
     fn seek(&self, _offset: isize, _whence: usize) -> Option<usize> {
         None
     }
+    /// resize a regular file if the backing store supports it
+    fn truncate(&self, _len: usize) -> Option<()> {
+        None
+    }
 }
 
 /// The stat of a inode
@@ -76,14 +80,19 @@ bitflags! {
         const DIR   = 0o040000;
         /// ordinary regular file
         const FILE  = 0o100000;
+        /// fifo special file
+        const FIFO  = 0o010000;
         /// character device
         const CHR   = 0o020000;
+        /// block device
+        const BLK   = 0o060000;
     }
 }
 
 pub use inode::{
-    list_apps, list_root_entries, mkdir_p, open_file, remove_path, rename_path, reset_overlay,
-    OSInode, OpenFlags,
+    chmod_path, chown_path, create_metadata, file_metadata, link_path, list_apps,
+    list_root_entries, mkdir_p, open_file, remove_path, rename_path, reset_overlay, OSInode,
+    OpenFlags,
 };
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

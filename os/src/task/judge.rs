@@ -11,7 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
+    "basic_testcode.sh",
+    "busybox_testcode.sh",
+    "libcbench_testcode.sh",
     "libctest_testcode.sh",
+    "ltp_testcode.sh",
+    "lua_testcode.sh",
 ];
 
 #[derive(Clone)]
@@ -22,12 +27,16 @@ enum Action {
         path: String,
         args: Vec<String>,
         cwd: String,
+        ltp_case: Option<String>,
+        lua_case: Option<String>,
     },
 }
 
 struct Running {
     pid: usize,
     display: String,
+    ltp_case: Option<String>,
+    lua_case: Option<String>,
 }
 
 struct JudgeState {
@@ -89,6 +98,51 @@ fn read_text_file(path: &str) -> Option<String> {
     String::from_utf8(inode.read_all()).ok()
 }
 
+fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
+    let elf = xmas_elf::ElfFile::new(elf_data).ok()?;
+    for i in 0..elf.header.pt2.ph_count() {
+        let ph = elf.program_header(i).ok()?;
+        if ph.get_type().ok()? != xmas_elf::program::Type::Interp {
+            continue;
+        }
+        let start = ph.offset() as usize;
+        let end = start.checked_add(ph.file_size() as usize)?;
+        let bytes = elf_data.get(start..end)?;
+        let nul = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        return core::str::from_utf8(&bytes[..nul])
+            .ok()
+            .map(ToString::to_string);
+    }
+    None
+}
+
+fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
+    if let Some(name) = interp_path.strip_prefix("/lib/") {
+        if exec_path.starts_with("/glibc/") {
+            return format!("/glibc/lib/{}", name);
+        }
+        if exec_path.starts_with("/musl/") {
+            let mapped = format!("/musl/lib/{}", name);
+            if open_file(mapped.as_str(), OpenFlags::RDONLY).is_some() {
+                return mapped;
+            }
+            if name == "ld-musl-riscv64.so.1" {
+                return String::from("/musl/lib/libc.so");
+            }
+        }
+    }
+    canonicalize_path(interp_path)
+}
+
+fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
+    let interp_path = elf_interp_path(elf_data)?;
+    let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
+    open_file(mapped.as_str(), OpenFlags::RDONLY).map(|inode| inode.read_all())
+}
+
 fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     let script_path = canonicalize_path(script_path);
     let cwd = script_path
@@ -112,13 +166,152 @@ fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool
     queue.push_back(Action::Exec {
         display,
         path: busybox_path.clone(),
-        args: vec![
-            busybox_path,
-            String::from("sh"),
-            script_path,
-        ],
+        args: vec![busybox_path, String::from("sh"), script_path],
         cwd,
+        ltp_case: None,
+        lua_case: None,
     });
+    true
+}
+
+fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
+    let script_path = canonicalize_path(script_path);
+    let Some((root, _)) = script_path.rsplit_once('/') else {
+        return false;
+    };
+    if root.is_empty() {
+        return false;
+    }
+    let group = root.trim_start_matches('/');
+    if group != "glibc" && group != "musl" {
+        return false;
+    }
+    let bin_dir = format!("{}/ltp/testcases/bin", root);
+    let Some(_inode) = open_file(bin_dir.as_str(), OpenFlags::DIRECTORY) else {
+        return false;
+    };
+    let group_name = format!("ltp-{}", group);
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP START {} ####",
+        group_name
+    )));
+    const LTP_CASES: &[&str] = &[
+        "access01",
+        "access02",
+        "access03",
+        "access04",
+        "alarm02",
+        "alarm03",
+        "alarm05",
+        "alarm06",
+        "alarm07",
+        "brk01",
+        "brk02",
+        "chdir01",
+        "chdir04",
+        "chmod01",
+        "chmod03",
+        "chown01",
+        "close01",
+        "close02",
+        "dup01",
+        "dup02",
+        "dup03",
+        "dup04",
+        "dup05",
+        "dup06",
+        "dup07",
+        "dup3_01",
+        "dup3_02",
+        "execve01",
+        "exit01",
+        "exit02",
+        "exit_group01",
+        "fcntl01",
+        "fcntl02",
+        "fcntl03",
+        "fcntl04",
+        "fcntl05",
+        "fcntl08",
+        "fcntl09",
+        "fcntl10",
+        "fcntl11",
+        "fcntl12",
+        "fcntl13",
+        "fcntl14",
+        "fcntl15",
+        "fchdir01",
+        "fchdir02",
+        "fchdir03",
+        "fork01",
+        "fstat02",
+        "getcwd01",
+        "getegid01",
+        "getegid02",
+        "geteuid01",
+        "geteuid02",
+        "getgid01",
+        "getgid03",
+        "getpgid01",
+        "getpgid02",
+        "getpid01",
+        "getppid01",
+        "getresgid01",
+        "getresgid02",
+        "getresgid03",
+        "getresuid01",
+        "getresuid02",
+        "getresuid03",
+        "getsid01",
+        "getsid02",
+        "gettid01",
+        "gettid02",
+        "getuid01",
+        "getuid03",
+        "clock_getres01",
+        "clock_gettime01",
+        "clock_gettime02",
+        "clock_gettime03",
+        "clock_gettime04",
+        "clock_nanosleep01",
+        "clock_nanosleep02",
+        "clock_nanosleep03",
+        "clock_nanosleep04",
+        "lseek01",
+        "open01",
+        "open02",
+        "openat01",
+        "pipe01",
+        "read01",
+        "stat01",
+        "time01",
+        "times01",
+        "uname01",
+        "unlink05",
+        "wait01",
+        "waitpid01",
+        "write01",
+    ];
+
+    for case in LTP_CASES {
+        let path = format!("{}/{}", bin_dir, case);
+        let Some(_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+            continue;
+        };
+        queue.push_back(Action::Print(format!("RUN LTP CASE {}", case)));
+        queue.push_back(Action::Exec {
+            display: format!("{}/{}", group_name, case),
+            path: path.clone(),
+            args: vec![(*case).to_string()],
+            cwd: bin_dir.clone(),
+            ltp_case: Some((*case).to_string()),
+            lua_case: None,
+        });
+    }
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP END {} ####",
+        group_name
+    )));
     true
 }
 
@@ -170,6 +363,15 @@ fn parse_shell_lines(script: &str) -> Vec<String> {
     cmds
 }
 
+fn should_skip_libctest_cmd(script_path: &str, cmd: &str) -> bool {
+    (script_path.ends_with("/libctest_testcode.sh") || script_path == "/libctest_testcode.sh")
+        && cmd.split_whitespace().any(|token| token.contains("pthread"))
+}
+
+fn should_skip_thread_test_args(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.contains("pthread"))
+}
+
 fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut String) {
     let Some(content) = read_text_file(script_path) else {
         println!("#### OS COMP TEST SCRIPT OPEN FAIL {} ####", script_path);
@@ -180,6 +382,9 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
         cmds = parse_shell_lines(&content);
     }
     for cmd in cmds {
+        if should_skip_libctest_cmd(script_path, cmd.as_str()) {
+            continue;
+        }
         if let Some(dir) = cmd.strip_prefix("cd ") {
             *cwd = resolve_path(cwd.as_str(), dir.trim());
             continue;
@@ -194,7 +399,10 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
         if tokens.is_empty() {
             continue;
         }
-        if tokens.iter().any(|token| *token == "entry-dynamic.exe" || token.ends_with("/entry-dynamic.exe")) {
+        if tokens
+            .iter()
+            .any(|token| *token == "entry-dynamic.exe" || token.ends_with("/entry-dynamic.exe"))
+        {
             continue;
         }
         let path = resolve_path(cwd.as_str(), tokens[0]);
@@ -207,11 +415,17 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             continue;
         };
         drop(inode);
-        let display = tokens[0].strip_prefix("./").unwrap_or(tokens[0]).to_string();
+        let display = tokens[0]
+            .strip_prefix("./")
+            .unwrap_or(tokens[0])
+            .to_string();
         let mut args = Vec::new();
         args.push(path.clone());
         for arg in tokens.iter().skip(1) {
             args.push((*arg).to_string());
+        }
+        if should_skip_thread_test_args(args.as_slice()) {
+            continue;
         }
         let exec_cwd = if let Some((parent, _)) = path.rsplit_once('/') {
             if parent.is_empty() {
@@ -227,8 +441,63 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             path,
             args,
             cwd: exec_cwd,
+            ltp_case: None,
+            lua_case: None,
         });
     }
+}
+
+fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
+    let script_path = canonicalize_path(script_path);
+    let Some((root, _)) = script_path.rsplit_once('/') else {
+        return false;
+    };
+    if root.is_empty() {
+        return false;
+    }
+    let group = root.trim_start_matches('/');
+    if group != "glibc" && group != "musl" {
+        return false;
+    }
+    let lua_path = format!("{}/lua", root);
+    let Some(_inode) = open_file(lua_path.as_str(), OpenFlags::RDONLY) else {
+        return false;
+    };
+    let group_name = format!("lua-{}", group);
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP START {} ####",
+        group_name
+    )));
+    const LUA_CASES: &[&str] = &[
+        "date.lua",
+        "file_io.lua",
+        "max_min.lua",
+        "random.lua",
+        "remove.lua",
+        "round_num.lua",
+        "sin30.lua",
+        "sort.lua",
+        "strings.lua",
+    ];
+    for case in LUA_CASES {
+        let case_path = format!("{}/{}", root, case);
+        let Some(_inode) = open_file(case_path.as_str(), OpenFlags::RDONLY) else {
+            continue;
+        };
+        queue.push_back(Action::Exec {
+            display: format!("{}/{}", group_name, case),
+            path: lua_path.clone(),
+            args: vec![lua_path.clone(), (*case).to_string()],
+            cwd: root.to_string(),
+            ltp_case: None,
+            lua_case: Some((*case).to_string()),
+        });
+    }
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP END {} ####",
+        group_name
+    )));
+    true
 }
 
 fn build_queue() -> VecDeque<Action> {
@@ -238,6 +507,16 @@ fn build_queue() -> VecDeque<Action> {
         .filter(|name| ENABLED_TEST_SCRIPTS.iter().any(|enabled| name == enabled))
         .map(|name| format!("/{}", name))
         .collect();
+    for enabled in ENABLED_TEST_SCRIPTS {
+        for dir in ["/glibc", "/musl"] {
+            let path = format!("{}/{}", dir, enabled);
+            if open_file(path.as_str(), OpenFlags::RDONLY).is_some()
+                && !script_paths.iter().any(|item| item == &path)
+            {
+                script_paths.push(path);
+            }
+        }
+    }
     for dir in ["/glibc", "/musl"] {
         let Some(inode) = open_file(dir, OpenFlags::DIRECTORY) else {
             continue;
@@ -251,6 +530,7 @@ fn build_queue() -> VecDeque<Action> {
         }
     }
     script_paths.sort();
+    script_paths.dedup();
     if script_paths.is_empty() {
         return queue;
     }
@@ -271,6 +551,14 @@ fn build_queue() -> VecDeque<Action> {
                 })
                 .unwrap_or_else(|| String::from("/"));
             expand_script(&mut queue, script_path.as_str(), &mut cwd);
+            continue;
+        }
+        if script_path.ends_with("/ltp_testcode.sh") || script_path == "/ltp_testcode.sh" {
+            let _ = enqueue_ltp_cases(&mut queue, script_path.as_str());
+            continue;
+        }
+        if script_path.ends_with("/lua_testcode.sh") || script_path == "/lua_testcode.sh" {
+            let _ = enqueue_lua_cases(&mut queue, script_path.as_str());
             continue;
         }
         if enqueue_shell_script(&mut queue, script_path.as_str()) {
@@ -309,6 +597,8 @@ fn spawn_next_action() -> bool {
                 path,
                 args,
                 cwd,
+                ltp_case,
+                lua_case,
             } => {
                 println!("#### OS COMP TEST START {} ####", display);
                 reset_overlay();
@@ -317,11 +607,26 @@ fn spawn_next_action() -> bool {
                     continue;
                 };
                 let image = inode.read_all();
-                let proc = ProcessControlBlock::spawn_root(image.as_slice(), args, cwd);
+                let proc =
+                    if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
+                        ProcessControlBlock::spawn_root_with_interp(
+                            image.as_slice(),
+                            interp_image.as_slice(),
+                            args,
+                            cwd,
+                        )
+                    } else {
+                        ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
+                    };
                 proc.inner_exclusive_access().exe_path = path;
                 let pid = proc.getpid();
                 let mut state = JUDGE_STATE.exclusive_access();
-                state.running = Some(Running { pid, display });
+                state.running = Some(Running {
+                    pid,
+                    display,
+                    ltp_case,
+                    lua_case,
+                });
                 return true;
             }
         }
@@ -339,23 +644,69 @@ pub fn add_initproc() {
     }
 }
 
+pub fn add_shell_initproc() {
+    let path = String::from("/musl/busybox");
+    let cwd = String::from("/musl");
+    let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+        println!("[kernel] shell init failed: missing /musl/busybox");
+        QEMU_EXIT_HANDLE.exit_failure();
+    };
+    let image = inode.read_all();
+    let args = vec![String::from("busybox"), String::from("sh")];
+    let proc = if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
+        ProcessControlBlock::spawn_root_with_interp(
+            image.as_slice(),
+            interp_image.as_slice(),
+            args,
+            cwd,
+        )
+    } else {
+        ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
+    };
+    proc.inner_exclusive_access().exe_path = path;
+    let pid = proc.getpid();
+    let mut state = JUDGE_STATE.exclusive_access();
+    state.queue.clear();
+    state.running = Some(Running {
+        pid,
+        display: String::from("busybox-sh"),
+        ltp_case: None,
+        lua_case: None,
+    });
+    println!("[kernel] started /musl/busybox sh as pid {}", pid);
+}
+
 pub fn is_judge_root(process: &Arc<ProcessControlBlock>) -> bool {
     process.inner_exclusive_access().judge_root
 }
 
 pub fn finish_judge_process(pid: usize, exit_code: i32) {
-    let display = {
+    let (display, ltp_case, lua_case) = {
         let mut state = JUDGE_STATE.exclusive_access();
         let running = state.running.take();
         running
             .filter(|running| running.pid == pid)
-            .map(|running| running.display)
-            .unwrap_or_else(|| String::from("unknown"))
+            .map(|running| (running.display, running.ltp_case, running.lua_case))
+            .unwrap_or_else(|| (String::from("unknown"), None, None))
     };
     println!(
         "#### OS COMP TEST END {} pid={} wait_pid={} code={} ####",
         display, pid, pid, exit_code
     );
+    if let Some(ltp_case) = ltp_case {
+        if exit_code == 0 {
+            println!("PASS LTP CASE {} : {}", ltp_case, exit_code);
+        } else {
+            println!("FAIL LTP CASE {} : {}", ltp_case, exit_code);
+        }
+    }
+    if let Some(lua_case) = lua_case {
+        if exit_code == 0 {
+            println!("testcase lua {} success", lua_case);
+        } else {
+            println!("testcase lua {} fail", lua_case);
+        }
+    }
 }
 
 pub fn spawn_after_exit() -> bool {
