@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    "basic_testcode.sh",
-    "busybox_testcode.sh",
+    //"basic_testcode.sh",
+    //"busybox_testcode.sh",
     //"libcbench_testcode.sh",
     "ltp_testcode.sh",
-    "libctest_testcode.sh",
-    "lua_testcode.sh",
+    //"libctest_testcode.sh",
+    //"lua_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 
@@ -194,6 +194,11 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     let Some(_inode) = open_file(bin_dir.as_str(), OpenFlags::DIRECTORY) else {
         return false;
     };
+    let group_name = String::from("ltp");
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP START {} ####",
+        group_name
+    )));
     const LTP_CASES: &[&str] = &[
         "access01",
         "access02",
@@ -299,7 +304,7 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         };
         queue.push_back(Action::Print(format!("RUN LTP CASE {}", case)));
         queue.push_back(Action::Exec {
-            display: format!("ltp-{}/{}", group, case),
+            display: format!("{}/{}", group_name, case),
             path: path.clone(),
             args: vec![path.clone()],
             cwd: bin_dir.clone(),
@@ -307,6 +312,10 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
             lua_case: None,
         });
     }
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST GROUP END {} ####",
+        group_name
+    )));
     true
 }
 
