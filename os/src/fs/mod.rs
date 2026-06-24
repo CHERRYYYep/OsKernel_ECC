@@ -91,8 +91,8 @@ bitflags! {
 
 pub use inode::{
     chmod_path, chown_path, create_metadata, file_metadata, is_busybox_applet_path, link_path,
-    list_apps, list_root_entries, mkdir_p, open_file, remove_path, rename_path, reset_overlay,
-    OSInode, OpenFlags,
+    list_apps, list_root_entries, mkdir_p, open_file, readlink_path, remove_path, rename_path,
+    reset_overlay, resolve_symlink_path, symlink_path, OSInode, OpenFlags,
 };
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

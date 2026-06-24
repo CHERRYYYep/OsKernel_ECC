@@ -12,9 +12,11 @@ const SBI_CONSOLE_GETCHAR: usize = 2;
 /// shutdown sbi call id
 const SBI_SHUTDOWN: usize = 8;
 const UART0: usize = 0x1000_0000;
+const UART_REG_THR: usize = 0;
 const UART_REG_RBR: usize = 0;
 const UART_REG_LSR: usize = 5;
 const UART_LSR_DR: u8 = 1;
+const UART_LSR_THRE: u8 = 1 << 5;
 
 /// general sbi call
 #[inline(always)]
@@ -40,7 +42,13 @@ pub fn set_timer(timer: usize) {
 
 /// use sbi call to putchar in console (qemu uart handler)
 pub fn console_putchar(c: usize) {
-    sbi_call(SBI_CONSOLE_PUTCHAR, c, 0, 0);
+    // SAFETY: UART0 is mapped as MMIO in the kernel address space on QEMU virt.
+    // The transmit holding register is written only after the line status
+    // register reports it is empty.
+    unsafe {
+        while ((UART0 + UART_REG_LSR) as *const u8).read_volatile() & UART_LSR_THRE == 0 {}
+        ((UART0 + UART_REG_THR) as *mut u8).write_volatile(c as u8);
+    }
 }
 
 /// use sbi call to getchar from console (qemu uart handler)

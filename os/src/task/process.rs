@@ -45,6 +45,15 @@ pub struct ProcessControlBlock {
     inner: UPSafeCell<ProcessControlBlockInner>,
 }
 
+/// Minimal per-process time namespace offsets used by Linux time namespace tests.
+#[derive(Clone, Copy, Default)]
+pub struct TimeNamespace {
+    /// Offset in seconds for CLOCK_MONOTONIC-derived clocks.
+    pub monotonic_offset_sec: isize,
+    /// Offset in seconds for CLOCK_BOOTTIME.
+    pub boottime_offset_sec: isize,
+}
+
 /// Inner of Process Control Block
 pub struct ProcessControlBlockInner {
     /// is zombie?
@@ -83,6 +92,8 @@ pub struct ProcessControlBlockInner {
     pub egid: u32,
     /// Saved group id used by Linux credential syscalls.
     pub sgid: u32,
+    /// Process file mode creation mask.
+    pub umask: u32,
     /// signal flags
     pub signals: SignalFlags,
     /// Linux rt_sigaction compatibility storage.
@@ -93,6 +104,10 @@ pub struct ProcessControlBlockInner {
     pub robust_list: usize,
     /// Absolute microsecond deadline for ITIMER_REAL/SIGALRM.
     pub alarm_deadline_us: Option<usize>,
+    /// Active time namespace offsets applied to this process.
+    pub time_namespace: TimeNamespace,
+    /// Time namespace offsets that children enter after CLONE_NEWTIME.
+    pub time_namespace_for_children: TimeNamespace,
     /// initial program break
     pub heap_bottom: usize,
     /// current program break
@@ -370,11 +385,14 @@ impl ProcessControlBlock {
                     gid: 0,
                     egid: 0,
                     sgid: 0,
+                    umask: 0,
                     signals: SignalFlags::empty(),
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
                     alarm_deadline_us: None,
+                    time_namespace: TimeNamespace::default(),
+                    time_namespace_for_children: TimeNamespace::default(),
                     heap_bottom: elf_info.heap_bottom,
                     program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
@@ -448,11 +466,14 @@ impl ProcessControlBlock {
                     gid: 0,
                     egid: 0,
                     sgid: 0,
+                    umask: 0,
                     signals: SignalFlags::empty(),
                     sigactions: [[0; 4]; 65],
                     sigmask: 0,
                     robust_list: 0,
                     alarm_deadline_us: None,
+                    time_namespace: TimeNamespace::default(),
+                    time_namespace_for_children: TimeNamespace::default(),
                     heap_bottom: elf_info.heap_bottom,
                     program_brk: elf_info.heap_bottom,
                     next_mmap: 0x1000_0000,
@@ -601,11 +622,14 @@ impl ProcessControlBlock {
                     gid: parent.gid,
                     egid: parent.egid,
                     sgid: parent.sgid,
+                    umask: parent.umask,
                     signals: SignalFlags::empty(),
                     sigactions: parent.sigactions,
                     sigmask: parent.sigmask,
                     robust_list: 0,
                     alarm_deadline_us: None,
+                    time_namespace: parent.time_namespace_for_children,
+                    time_namespace_for_children: parent.time_namespace_for_children,
                     heap_bottom: parent.heap_bottom,
                     program_brk: parent.program_brk,
                     next_mmap: parent.next_mmap,

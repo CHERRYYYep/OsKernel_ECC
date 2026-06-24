@@ -92,6 +92,8 @@ pub const SYSCALL_FSTAT: usize = 80;
 pub const SYSCALL_EXIT_GROUP: usize = 94;
 /// set_tid_address syscall
 pub const SYSCALL_SET_TID_ADDRESS: usize = 96;
+/// unshare syscall
+pub const SYSCALL_UNSHARE: usize = 97;
 /// set_robust_list syscall
 pub const SYSCALL_SET_ROBUST_LIST: usize = 99;
 /// futex syscall
@@ -102,6 +104,8 @@ pub const SYSCALL_CLOCK_GETTIME: usize = 113;
 pub const SYSCALL_CLOCK_GETRES: usize = 114;
 /// clock_nanosleep syscall
 pub const SYSCALL_CLOCK_NANOSLEEP: usize = 115;
+/// setns syscall
+pub const SYSCALL_SETNS: usize = 268;
 /// setitimer syscall
 pub const SYSCALL_SETITIMER: usize = 103;
 /// syslog syscall
@@ -140,6 +144,8 @@ pub const SYSCALL_RT_SIGTIMEDWAIT: usize = 137;
 pub const SYSCALL_RT_SIGRETURN: usize = 139;
 /// gettimeofday syscall
 pub const SYSCALL_GETTIMEOFDAY: usize = 169;
+/// umask syscall
+pub const SYSCALL_UMASK: usize = 166;
 /// getpid syscall
 pub const SYSCALL_GETPID: usize = 172;
 /// getppid syscall
@@ -365,6 +371,8 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_SETPGID => sys_setpgid(args[0], args[1]),
         SYSCALL_GETPGID => sys_getpgid(args[0]),
         SYSCALL_GETSID => sys_getsid(args[0]),
+        SYSCALL_UNSHARE => sys_unshare(args[0]),
+        SYSCALL_SETNS => sys_setns(args[0], args[1]),
         SYSCALL_SOCKET => sys_socket(args[0], args[1], args[2]),
         SYSCALL_BIND => sys_bind(args[0], args[1], args[2]),
         SYSCALL_LISTEN => sys_listen(args[0], args[1]),
@@ -419,6 +427,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         ),
         SYSCALL_WAITPID => sys_waitpid(args[0] as isize, args[1] as *mut i32, args[2]),
         SYSCALL_GETTIMEOFDAY => sys_get_time(args[0] as *mut TimeVal, args[1]),
+        SYSCALL_UMASK => sys_umask(args[0] as u32),
         SYSCALL_CLOCK_GETTIME => sys_clock_gettime(args[0], args[1] as *mut TimeSpec),
         SYSCALL_CLOCK_GETRES => sys_clock_getres(args[0], args[1] as *mut TimeSpec),
         SYSCALL_CLOCK_NANOSLEEP => sys_clock_nanosleep(

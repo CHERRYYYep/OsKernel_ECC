@@ -1,7 +1,7 @@
 use crate::fs::{
     chmod_path, chown_path, create_metadata, ext4, file_metadata, is_busybox_applet_path,
-    link_path, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, rename_path, File,
-    OpenFlags, StatMode,
+    link_path, list_root_entries, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
+    rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
 };
 use crate::mm::{
     translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
@@ -21,6 +21,8 @@ const AT_FDCWD: isize = -100;
 const AT_EACCESS: usize = 0x200;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_REMOVEDIR: u32 = 0x200;
+const MS_RDONLY: usize = 1;
+const MS_REMOUNT: usize = 32;
 const F_OK: usize = 0;
 const X_OK: usize = 1;
 const W_OK: usize = 2;
@@ -59,6 +61,9 @@ const ENXIO: isize = -6;
 const ENOTDIR: isize = -20;
 const EINVAL: isize = -22;
 const ENOTTY: isize = -25;
+const ENOENT: isize = -2;
+const EROFS: isize = -30;
+const ELOOP: isize = -40;
 const ENAMETOOLONG: isize = -36;
 const ERANGE: isize = -34;
 const EMFILE: isize = -24;
@@ -190,9 +195,9 @@ struct FileLockEntry {
 }
 
 struct MountEntry {
-    _source: String,
-    _fstype: String,
-    _flags: usize,
+    source: String,
+    fstype: String,
+    flags: usize,
 }
 
 lazy_static! {
@@ -496,6 +501,30 @@ fn path_is_dir(path: &str) -> bool {
     open_file(path, OpenFlags::DIRECTORY).is_some()
 }
 
+fn path_has_nondir_prefix(path: &str) -> bool {
+    let mut prefix = String::new();
+    let components: Vec<&str> = path.split('/').filter(|component| !component.is_empty()).collect();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        prefix.push('/');
+        prefix.push_str(component);
+        if path_exists(prefix.as_str()) && !path_is_dir(prefix.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mounted_readonly(path: &str) -> bool {
+    let path = normalize_path(path);
+    MOUNT_TABLE
+        .exclusive_access()
+        .iter()
+        .any(|(mount_point, entry)| {
+            (entry.flags & MS_RDONLY) != 0
+                && (path == *mount_point || path.starts_with(format!("{}/", mount_point).as_str()))
+        })
+}
+
 fn check_search_permission(path: &str, uid: u32, gid: u32) -> isize {
     if uid == 0 || path == "/" {
         return 0;
@@ -522,6 +551,13 @@ fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize
     if (mode & !(R_OK | W_OK | X_OK)) != 0 {
         return EINVAL;
     }
+    let Some(resolved_path) = resolve_symlink_path(path) else {
+        return ELOOP;
+    };
+    let path = resolved_path.as_str();
+    if path_has_nondir_prefix(path) {
+        return ENOTDIR;
+    }
     if !path_exists(path) {
         return -2;
     }
@@ -531,6 +567,9 @@ fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize
     }
     if mode == F_OK {
         return 0;
+    }
+    if (mode & W_OK) != 0 && mounted_readonly(path) {
+        return EROFS;
     }
     let is_dir = path_is_dir(path);
     let default_mode = if is_dir || is_busybox_applet_path(path) {
@@ -556,6 +595,10 @@ fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize
         return EACCES;
     }
     0
+}
+
+fn apply_umask(mode: u32, umask: u32) -> u32 {
+    mode & 0o7777 & !(umask & 0o777)
 }
 
 fn decode_open_flags(flags: u32) -> OpenFlags {
@@ -986,12 +1029,13 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     };
     if let Some(inode) = open_file(path.as_str(), open_flags) {
         if !existed_before {
-            let (uid, gid) = {
+            let (uid, gid, umask) = {
                 let inner = process.inner_exclusive_access();
-                (inner.euid, inner.egid)
+                (inner.euid, inner.egid, inner.umask)
             };
-            create_metadata(path.as_str(), _mode & 0o7777);
-            let _ = chmod_path(path.as_str(), _mode & 0o7777);
+            let mode = apply_umask(_mode, umask);
+            create_metadata(path.as_str(), mode);
+            let _ = chmod_path(path.as_str(), mode);
             let _ = chown_path(path.as_str(), uid, gid);
         }
         if (flags & LINUX_O_APPEND) != 0 {
@@ -1019,19 +1063,33 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
 /// readlinkat syscall.
 pub fn sys_readlinkat(_dirfd: usize, path: *const u8, buf: *mut u8, bufsiz: usize) -> isize {
     if path.is_null() || buf.is_null() || bufsiz == 0 {
-        return -1;
+        return EFAULT;
     }
     let token = current_user_token();
-    let path = translated_str(token, path);
-    let target = if path == "/proc/self/exe" {
+    let raw_path = translated_str(token, path);
+    let target = if raw_path == "/proc/self/exe" {
         let process = current_process();
         let inner = process.inner_exclusive_access();
         if inner.exe_path.is_empty() {
-            return -1;
+            return ENOENT;
         }
         inner.exe_path.clone()
+    } else if raw_path == "/proc/self/cwd" {
+        let process = current_process();
+        let cwd = process.inner_exclusive_access().cwd.clone();
+        cwd
     } else {
-        return -1;
+        let Some(path) = resolve_path(_dirfd, raw_path.as_str()) else {
+            return ENOENT;
+        };
+        if let Some(target) = readlink_path(path.as_str()) {
+            target
+        } else {
+            if open_file(path.as_str(), OpenFlags::RDONLY).is_some() {
+                return EINVAL;
+            }
+            return ENOENT;
+        }
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(bufsiz);
@@ -2021,6 +2079,9 @@ pub fn sys_chdir(path: *const u8) -> isize {
     let Some(path) = resolve_path(AT_FDCWD as usize, path.as_str()) else {
         return -2;
     };
+    if resolve_symlink_path(path.as_str()).is_none() {
+        return ELOOP;
+    }
     if !path_exists(path.as_str()) {
         return -2;
     }
@@ -2098,6 +2159,10 @@ pub fn sys_faccessat(dirfd: usize, path: *const u8, mode: usize, flags: usize) -
         return EFAULT;
     }
     let path = translated_str(token, path);
+    let path_check = validate_path_string(path.as_str());
+    if path_check != 0 {
+        return path_check;
+    }
     let Some(path) = resolve_path(dirfd, path.as_str()) else {
         return -2;
     };
@@ -2112,6 +2177,14 @@ pub fn sys_faccessat(dirfd: usize, path: *const u8, mode: usize, flags: usize) -
     check_access_permission(path.as_str(), mode, uid, gid)
 }
 
+pub fn sys_umask(mask: u32) -> isize {
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    let old = inner.umask & 0o777;
+    inner.umask = mask & 0o777;
+    old as isize
+}
+
 pub fn sys_mkdirat(_dirfd: usize, _path: *const u8, _mode: u32) -> isize {
     let token = current_user_token();
     let path = translated_str(token, _path);
@@ -2120,12 +2193,13 @@ pub fn sys_mkdirat(_dirfd: usize, _path: *const u8, _mode: u32) -> isize {
     };
     if mkdir_p(path.as_str()) {
         let process = current_process();
-        let (uid, gid) = {
+        let (uid, gid, umask) = {
             let inner = process.inner_exclusive_access();
-            (inner.euid, inner.egid)
+            (inner.euid, inner.egid, inner.umask)
         };
-        create_metadata(path.as_str(), _mode & 0o7777);
-        let _ = chmod_path(path.as_str(), _mode & 0o7777);
+        let mode = apply_umask(_mode, umask);
+        create_metadata(path.as_str(), mode);
+        let _ = chmod_path(path.as_str(), mode);
         let _ = chown_path(path.as_str(), uid, gid);
         0
     } else {
@@ -2154,17 +2228,18 @@ pub fn sys_mknodat(dirfd: usize, path: *const u8, mode: u32, _dev: u32) -> isize
         return -1;
     };
     let process = current_process();
-    let (uid, gid) = {
+    let (uid, gid, umask) = {
         let inner = process.inner_exclusive_access();
-        (inner.euid, inner.egid)
+        (inner.euid, inner.egid, inner.umask)
     };
+    let mode_perm = apply_umask(mode, umask);
     let stored_mode = if kind == 0 {
-        (mode & 0o7777) | S_IFREG
+        mode_perm | S_IFREG
     } else {
-        (mode & 0o7777) | kind
+        mode_perm | kind
     };
     create_metadata(path.as_str(), stored_mode);
-    let _ = chmod_path(path.as_str(), mode & 0o7777);
+    let _ = chmod_path(path.as_str(), mode_perm);
     let _ = chown_path(path.as_str(), uid, gid);
     0
 }
@@ -2694,13 +2769,10 @@ pub fn sys_symlinkat(target: *const u8, new_dirfd: usize, linkpath: *const u8) -
     let token = current_user_token();
     let target_raw = translated_str(token, target);
     let link_raw = translated_str(token, linkpath);
-    let Some(target_path) = resolve_path(AT_FDCWD as usize, target_raw.as_str()) else {
-        return -2;
-    };
     let Some(link_path_name) = resolve_path(new_dirfd, link_raw.as_str()) else {
         return -2;
     };
-    if link_path(target_path.as_str(), link_path_name.as_str()) {
+    if symlink_path(target_raw.as_str(), link_path_name.as_str()) {
         0
     } else {
         -1
@@ -2783,15 +2855,25 @@ pub fn sys_mount(
         translated_str(token, fstype)
     };
     let mut table = MOUNT_TABLE.exclusive_access();
-    if table.contains_key(target.as_str()) {
-        return -1;
+    if let Some(entry) = table.get_mut(target.as_str()) {
+        if (flags & MS_REMOUNT) == 0 {
+            return -1;
+        }
+        entry.flags = flags;
+        if !source.is_empty() {
+            entry.source = source;
+        }
+        if !fstype.is_empty() {
+            entry.fstype = fstype;
+        }
+        return 0;
     }
     table.insert(
         target,
         MountEntry {
-            _source: source,
-            _fstype: fstype,
-            _flags: flags,
+            source,
+            fstype,
+            flags,
         },
     );
     0

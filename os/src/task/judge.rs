@@ -14,8 +14,8 @@ const ENABLED_TEST_SCRIPTS: &[&str] = &[
     "basic_testcode.sh",
     "busybox_testcode.sh",
     //"libcbench_testcode.sh",
+    "ltp_testcode.sh",
     "libctest_testcode.sh",
-    //"ltp_testcode.sh",
     "lua_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
@@ -194,11 +194,6 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     let Some(_inode) = open_file(bin_dir.as_str(), OpenFlags::DIRECTORY) else {
         return false;
     };
-    let group_name = format!("ltp-{}", group);
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP START {} ####",
-        group_name
-    )));
     const LTP_CASES: &[&str] = &[
         "access01",
         "access02",
@@ -304,7 +299,7 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         };
         queue.push_back(Action::Print(format!("RUN LTP CASE {}", case)));
         queue.push_back(Action::Exec {
-            display: format!("{}/{}", group_name, case),
+            display: format!("ltp-{}/{}", group, case),
             path: path.clone(),
             args: vec![path.clone()],
             cwd: bin_dir.clone(),
@@ -312,10 +307,6 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
             lua_case: None,
         });
     }
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP END {} ####",
-        group_name
-    )));
     true
 }
 
@@ -401,12 +392,6 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
         }
         let tokens: Vec<&str> = cmd.split_whitespace().collect();
         if tokens.is_empty() {
-            continue;
-        }
-        if tokens
-            .iter()
-            .any(|token| *token == "entry-dynamic.exe" || token.ends_with("/entry-dynamic.exe"))
-        {
             continue;
         }
         let path = resolve_path(cwd.as_str(), tokens[0]);
@@ -504,6 +489,14 @@ fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     true
 }
 
+fn test_script_priority(path: &str) -> usize {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ENABLED_TEST_SCRIPTS
+        .iter()
+        .position(|enabled| *enabled == name)
+        .unwrap_or(ENABLED_TEST_SCRIPTS.len())
+}
+
 fn build_queue() -> VecDeque<Action> {
     let mut queue = VecDeque::new();
     let mut script_paths: Vec<String> = list_root_entries()
@@ -533,7 +526,11 @@ fn build_queue() -> VecDeque<Action> {
             }
         }
     }
-    script_paths.sort();
+    script_paths.sort_by(|left, right| {
+        test_script_priority(left.as_str())
+            .cmp(&test_script_priority(right.as_str()))
+            .then_with(|| left.cmp(right))
+    });
     script_paths.dedup();
     if script_paths.is_empty() {
         return queue;

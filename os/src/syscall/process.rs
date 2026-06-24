@@ -185,7 +185,7 @@ pub struct Tms {
 }
 
 fn read_user_bytes(ptr: usize, len: usize) -> Option<Vec<u8>> {
-    if !user_range_mapped(ptr, len) {
+    if !user_range_readable(ptr, len) {
         return None;
     }
     let token = current_user_token();
@@ -205,7 +205,7 @@ fn read_user_bytes(ptr: usize, len: usize) -> Option<Vec<u8>> {
 }
 
 fn write_user_bytes(ptr: usize, raw: &[u8]) -> isize {
-    if !user_range_mapped(ptr, raw.len()) {
+    if !user_range_writable(ptr, raw.len()) {
         return -14;
     }
     let token = current_user_token();
@@ -231,7 +231,7 @@ fn write_user_bytes(ptr: usize, raw: &[u8]) -> isize {
     }
 }
 
-fn user_range_mapped(ptr: usize, len: usize) -> bool {
+fn user_range_accessible(ptr: usize, len: usize, write: bool) -> bool {
     if ptr == 0 {
         return false;
     }
@@ -244,7 +244,14 @@ fn user_range_mapped(ptr: usize, len: usize) -> bool {
     let page_table = PageTable::from_token(current_user_token());
     let mut addr = ptr;
     loop {
-        if page_table.translate_va(VirtAddr::from(addr)).is_none() {
+        let virt = VirtAddr::from(addr);
+        let Some(pte) = page_table.translate(virt.floor()) else {
+            return false;
+        };
+        if !pte.readable() || (write && !pte.writable()) {
+            return false;
+        }
+        if page_table.translate_va(virt).is_none() {
             return false;
         }
         if addr / PAGE_SIZE == end / PAGE_SIZE {
@@ -253,6 +260,14 @@ fn user_range_mapped(ptr: usize, len: usize) -> bool {
         addr = (addr / PAGE_SIZE + 1) * PAGE_SIZE;
     }
     true
+}
+
+fn user_range_readable(ptr: usize, len: usize) -> bool {
+    user_range_accessible(ptr, len, false)
+}
+
+fn user_range_writable(ptr: usize, len: usize) -> bool {
+    user_range_accessible(ptr, len, true)
 }
 
 fn write_timespec(ts: *mut TimeSpec, value: TimeSpec) -> isize {
@@ -319,6 +334,31 @@ fn sleep_supported_clock_id(clock_id: usize) -> bool {
     matches!(clock_id, 0 | 1 | 5 | 6 | 7)
 }
 
+fn time_namespace_offset_us(clock_id: usize) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    let offset_sec = match clock_id {
+        1 | 4 | 6 => inner.time_namespace.monotonic_offset_sec,
+        7 | 9 => inner.time_namespace.boottime_offset_sec,
+        _ => 0,
+    };
+    offset_sec.saturating_mul(1_000_000)
+}
+
+fn namespaced_time_us(clock_id: usize) -> usize {
+    let raw = get_time_us() as isize;
+    raw.saturating_add(time_namespace_offset_us(clock_id)).max(0) as usize
+}
+
+fn raw_deadline_from_namespaced(clock_id: usize, deadline_us: usize) -> usize {
+    let raw = (deadline_us as isize).saturating_sub(time_namespace_offset_us(clock_id));
+    raw.max(0) as usize
+}
+
+fn timespec_user_writable(ts: *mut TimeSpec) -> bool {
+    user_range_writable(ts as usize, size_of::<TimeSpec>())
+}
+
 fn has_unblocked_pending_signal() -> bool {
     let process = current_process();
     let inner = process.inner_exclusive_access();
@@ -361,7 +401,7 @@ pub fn sys_exit(exit_code: i32) -> ! {
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
     crate::syscall::fs::release_process_file_locks(current_process().getpid() as i32);
-    exit_current_and_run_next(exit_code);
+    exit_current_and_run_next(exit_code & 0xff);
     panic!("Unreachable in sys_exit!");
 }
 /// yield syscall
@@ -783,16 +823,16 @@ fn wait_status_from_exit_code(exit_code: i32) -> i32 {
                 0
             }
     } else {
-        exit_code << 8
+        (exit_code & 0xff) << 8
     }
 }
 
 fn send_signal_to_process(pid: usize, signal: u32) -> isize {
     if signal == 0 {
-        return if pid2process(pid).is_some() { 0 } else { -1 };
+        return if pid2process(pid).is_some() { 0 } else { -3 };
     }
     if matches!(signal, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28) {
-        return if pid2process(pid).is_some() { 0 } else { -1 };
+        return if pid2process(pid).is_some() { 0 } else { -3 };
     }
     let Some(flag) = SignalFlags::from_signal(signal) else {
         return -22;
@@ -810,7 +850,7 @@ fn send_signal_to_process(pid: usize, signal: u32) -> isize {
         }
         0
     } else {
-        -1
+        -3
     }
 }
 
@@ -828,7 +868,7 @@ fn send_signal_to_process_group(pgid: usize, signal: u32) -> isize {
     if found {
         0
     } else {
-        -1
+        -3
     }
 }
 
@@ -858,7 +898,7 @@ pub fn sys_kill(pid: isize, signal: u32) -> isize {
         if found {
             0
         } else {
-            -1
+            -3
         }
     } else {
         send_signal_to_process_group((-pid) as usize, signal)
@@ -880,7 +920,7 @@ pub fn sys_tgkill(tgid: usize, tid: usize, signal: u32) -> isize {
     let current_pid = current_process().getpid();
     let target = if tid == 0 { current_pid } else { tid };
     if tgid != 0 && tgid != current_pid && tgid != target {
-        return -1;
+        return -3;
     }
     send_signal_to_process(target, signal)
 }
@@ -931,7 +971,10 @@ pub fn sys_clock_gettime(clock_id: usize, ts: *mut TimeSpec) -> isize {
     if !supported_clock_id(clock_id) {
         return -22;
     }
-    let us = get_time_us();
+    if !timespec_user_writable(ts) {
+        return -14;
+    }
+    let us = namespaced_time_us(clock_id);
     let tv = TimeSpec {
         sec: us / 1_000_000,
         nsec: (us % 1_000_000) * 1_000,
@@ -1131,6 +1174,11 @@ pub fn sys_mmap(
         {
             return -17;
         }
+        if fixed && (_flags & MAP_FIXED_NOREPLACE) == 0 {
+            inner
+                .memory_set
+                .remove_overlapping_area(VirtAddr::from(start), VirtAddr::from(end));
+        }
         (start, end)
     };
     let shared = (_flags & MAP_SHARED) != 0;
@@ -1179,13 +1227,13 @@ pub fn sys_mmap(
     if shared_frames.is_none() {
         if let Some(data) = file_data {
             let token = current_user_token();
-            let user_buf = translated_byte_buffer(token, start as *mut u8, _len);
+            let user_buf = translated_byte_buffer(token, start as *mut u8, map_len);
             let mut pos = 0usize;
             for slice in user_buf.iter() {
-                if pos >= _len {
+                if pos >= map_len {
                     break;
                 }
-                let remaining = _len - pos;
+                let remaining = map_len - pos;
                 let n = remaining.min(slice.len());
                 let data_pos = _off + pos;
                 let filled = (data.len().saturating_sub(data_pos)).min(n);
@@ -1787,6 +1835,9 @@ pub fn sys_clock_nanosleep(
     const TIMER_ABSTIME: usize = 1;
     const CLOCK_THREAD_CPUTIME_ID: usize = 3;
     const ENOTSUP: isize = -95;
+    if !req.is_null() && !user_range_readable(req as usize, size_of::<TimeSpec>()) {
+        return -14;
+    }
     let req = match read_timespec(req) {
         Ok(req) => req,
         Err(errno) => return errno,
@@ -1800,13 +1851,12 @@ pub fn sys_clock_nanosleep(
     if !sleep_supported_clock_id(clock_id) || (flags & !TIMER_ABSTIME) != 0 {
         return -22;
     }
-    if !rem.is_null() && !user_range_mapped(rem as usize, size_of::<TimeSpec>()) {
-        return -14;
-    }
     let deadline_us = if (flags & TIMER_ABSTIME) != 0 {
-        req.sec
+        let namespaced_deadline = req
+            .sec
             .saturating_mul(1_000_000)
-            .saturating_add(req.nsec / 1000)
+            .saturating_add(req.nsec / 1000);
+        raw_deadline_from_namespaced(clock_id, namespaced_deadline)
     } else {
         let sleep_us = req
             .sec
@@ -1815,6 +1865,47 @@ pub fn sys_clock_nanosleep(
         get_time_us().saturating_add(sleep_us)
     };
     do_nanosleep_until(deadline_us, rem)
+}
+
+/// unshare syscall.
+pub fn sys_unshare(flags: usize) -> isize {
+    const CLONE_NEWTIME: usize = 0x0000_0080;
+    if flags == 0 {
+        return 0;
+    }
+    if (flags & !CLONE_NEWTIME) != 0 {
+        return -22;
+    }
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    inner.time_namespace_for_children = inner.time_namespace;
+    0
+}
+
+/// setns syscall.
+pub fn sys_setns(fd: usize, nstype: usize) -> isize {
+    const CLONE_NEWTIME: usize = 0x0000_0080;
+    if nstype != 0 && nstype != CLONE_NEWTIME {
+        return -22;
+    }
+    let process = current_process();
+    let file = {
+        let inner = process.inner_exclusive_access();
+        if fd >= inner.fd_table.len() {
+            return -9;
+        }
+        let Some(file) = inner.fd_table[fd].as_ref() else {
+            return -9;
+        };
+        file.clone()
+    };
+    if file.path().as_deref() != Some("/proc/self/ns/time_for_children") {
+        return -22;
+    }
+    let mut inner = process.inner_exclusive_access();
+    inner.time_namespace = Default::default();
+    inner.time_namespace_for_children = Default::default();
+    0
 }
 
 pub fn sys_times(buf: *mut usize) -> isize {

@@ -421,7 +421,10 @@ impl MemorySet {
                     map_perm |= MapPermission::X;
                 }
                 let map_area = MapArea::new(start_va, end_va, MapType::Framed, map_perm);
-                max_end_vpn = map_area.vpn_range.get_end();
+                let end_vpn = map_area.vpn_range.get_end();
+                if end_vpn > max_end_vpn {
+                    max_end_vpn = end_vpn;
+                }
                 memory_set.push(map_area, None);
                 let area = memory_set.areas.last_mut().unwrap();
                 area.copy_data_with_offset(
@@ -439,7 +442,7 @@ impl MemorySet {
             tls_filesz,
             tls_memsz,
             tls_align,
-            VirtAddr::from(max_end_vpn).into(),
+            usize::from(VirtAddr::from(max_end_vpn)),
         )
     }
 
@@ -545,6 +548,7 @@ impl MemorySet {
         if tls_memsz != 0 {
             tls_base = user_stack_base;
             let tls_len = (0x1000usize).max(0x800 + tls_memsz + 256);
+            let tls_len = (tls_len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
             memory_set.insert_framed_area(
                 tls_base.into(),
                 (tls_base + tls_len).into(),
@@ -634,6 +638,64 @@ impl MemorySet {
             let area_end = area.vpn_range.get_end();
             start_vpn < area_end && end_vpn > area_start
         })
+    }
+
+    /// Remove user mappings that overlap the virtual range.
+    pub fn remove_overlapping_area(&mut self, start_va: VirtAddr, end_va: VirtAddr) {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        let mut idx = 0usize;
+        while idx < self.areas.len() {
+            let area_start = self.areas[idx].vpn_range.get_start();
+            let area_end = self.areas[idx].vpn_range.get_end();
+            if start_vpn >= area_end || end_vpn <= area_start {
+                idx += 1;
+                continue;
+            }
+            let old_area = self.areas.remove(idx);
+            for vpn in VPNRange::new(start_vpn.max(area_start), end_vpn.min(area_end)) {
+                if self.page_table.translate(vpn).is_some() {
+                    self.page_table.unmap(vpn);
+                }
+            }
+            if area_start < start_vpn {
+                let mut left = MapArea::from_another(&old_area);
+                left.vpn_range = VPNRange::new(area_start, start_vpn);
+                left.data_frames = old_area
+                    .data_frames
+                    .iter()
+                    .filter_map(|(vpn, frame)| {
+                        if *vpn < start_vpn {
+                            Some((*vpn, Arc::clone(frame)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                self.areas.insert(idx, left);
+                idx += 1;
+            }
+            if end_vpn < area_end {
+                let mut right = MapArea::from_another(&old_area);
+                right.vpn_range = VPNRange::new(end_vpn, area_end);
+                right.data_frames = old_area
+                    .data_frames
+                    .iter()
+                    .filter_map(|(vpn, frame)| {
+                        if *vpn >= end_vpn {
+                            Some((*vpn, Arc::clone(frame)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                self.areas.insert(idx, right);
+                idx += 1;
+            }
+        }
+        unsafe {
+            asm!("sfence.vma");
+        }
     }
 
     ///Remove all `MapArea`

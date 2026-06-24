@@ -50,6 +50,7 @@ impl MemFileData {
 enum InodeBackend {
     EasyFs(Arc<Inode>),
     Ext4File { path: String, data: Vec<u8> },
+    TimensOffsets,
     MemFile(String),
     DevNull,
     DevZero,
@@ -90,6 +91,8 @@ lazy_static! {
     static ref FILE_META: UPSafeCell<BTreeMap<String, FileMetadata>> =
         unsafe { UPSafeCell::new(BTreeMap::new()) };
     static ref LINK_GROUPS: UPSafeCell<BTreeMap<String, String>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+    static ref SYMLINKS: UPSafeCell<BTreeMap<String, String>> =
         unsafe { UPSafeCell::new(BTreeMap::new()) };
 }
 
@@ -264,6 +267,38 @@ fn canonicalize_path(path: &str) -> String {
     }
 }
 
+fn join_symlink_target(link_path: &str, target: &str) -> String {
+    if target.starts_with('/') {
+        return canonicalize_path(target);
+    }
+    let parent = link_path.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
+    let parent = if parent.is_empty() { "/" } else { parent };
+    canonicalize_path(format!("{}/{}", parent, target).as_str())
+}
+
+fn path_is_symlink(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    SYMLINKS.exclusive_access().contains_key(path.as_str())
+}
+
+/// Return the raw symbolic link target stored for an overlay path.
+pub fn readlink_path(path: &str) -> Option<String> {
+    let path = canonicalize_path(path);
+    SYMLINKS.exclusive_access().get(path.as_str()).cloned()
+}
+
+/// Resolve an overlay symbolic link chain.
+pub fn resolve_symlink_path(path: &str) -> Option<String> {
+    let mut current = canonicalize_path(path);
+    for _ in 0..40 {
+        let Some(target) = SYMLINKS.exclusive_access().get(current.as_str()).cloned() else {
+            return Some(current);
+        };
+        current = join_symlink_target(current.as_str(), target.as_str());
+    }
+    None
+}
+
 fn mem_parent_exists(path: &str) -> bool {
     let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("/");
     let parent = if parent.is_empty() { "/" } else { parent };
@@ -275,11 +310,14 @@ fn is_deleted(path: &str) -> bool {
 }
 
 fn mem_file_exists(path: &str) -> bool {
-    MEM_FILES.exclusive_access().contains_key(path)
+    let Some(path) = resolve_symlink_path(path) else {
+        return false;
+    };
+    MEM_FILES.exclusive_access().contains_key(path.as_str())
 }
 
 fn dir_exists(path: &str) -> bool {
-    let path = canonicalize_path(path);
+    let path = resolve_symlink_path(path).unwrap_or_else(|| canonicalize_path(path));
     if matches!(
         path.as_str(),
         "/proc"
@@ -287,6 +325,7 @@ fn dir_exists(path: &str) -> bool {
             | "/proc/1"
             | "/proc/sys"
             | "/proc/sys/kernel"
+            | "/boot"
             | "/dev"
             | "/dev/misc"
             | "/etc"
@@ -335,6 +374,7 @@ fn mem_dir_entries(path: &str) -> Vec<String> {
     match path.as_str() {
         "/" => {
             out.insert(String::from("proc"));
+            out.insert(String::from("boot"));
             out.insert(String::from("dev"));
             out.insert(String::from("etc"));
         }
@@ -357,6 +397,9 @@ fn mem_dir_entries(path: &str) -> Vec<String> {
         }
         "/proc/sys/kernel" => {
             out.insert(String::from("pid_max"));
+        }
+        "/boot" => {
+            out.insert(String::from("config-5.10.0"));
         }
         "/dev" => {
             out.insert(String::from("null"));
@@ -539,15 +582,103 @@ fn virtual_file_data(path: &str) -> Option<Vec<u8>> {
             .and_then(|process| proc_stat_data(process.getpid())),
         "/proc/1/stat" => proc_stat_data(1),
         "/proc/mounts" => Some(b"rootfs / ext4 rw 0 0\n".to_vec()),
+        "/proc/cpuinfo" => Some(
+            b"processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdcsuh\nuarch\t\t: QEMU Virtual CPU\n"
+                .to_vec(),
+        ),
         "/proc/sys/kernel/pid_max" => Some(b"32768\n".to_vec()),
+        "/proc/self/ns/time_for_children" => Some(b"time:[4026531834]\n".to_vec()),
+        "/proc/self/timens_offsets" => current_task()
+            .and_then(|task| task.process.upgrade())
+            .map(|process| {
+                let inner = process.inner_exclusive_access();
+                format!(
+                    "monotonic {} 0\nboottime {} 0\n",
+                    inner.time_namespace_for_children.monotonic_offset_sec,
+                    inner.time_namespace_for_children.boottime_offset_sec,
+                )
+                .into_bytes()
+            }),
         "/proc/meminfo" => Some(
             b"MemTotal:        1048576 kB\nMemFree:          524288 kB\nMemAvailable:     524288 kB\nBuffers:               0 kB\nCached:                0 kB\n"
                 .to_vec(),
         ),
+        "/boot/config-5.10.0" => Some(b"CONFIG_TIME_NS=y\n".to_vec()),
         "/etc/passwd" => Some(b"root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n".to_vec()),
         "/etc/group" => Some(b"root:x:0:\nnogroup:x:65534:\n".to_vec()),
         _ => None,
     }
+}
+
+fn parse_timens_clock(token: &str) -> Option<usize> {
+    match token {
+        "1" | "monotonic" => Some(1),
+        "7" | "boottime" => Some(7),
+        _ => None,
+    }
+}
+
+fn parse_signed_decimal(token: &str) -> Option<isize> {
+    if token.is_empty() {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let mut idx = 0usize;
+    let mut sign = 1isize;
+    if bytes[0] == b'-' {
+        sign = -1;
+        idx = 1;
+    } else if bytes[0] == b'+' {
+        idx = 1;
+    }
+    if idx >= bytes.len() {
+        return None;
+    }
+    let mut value = 0isize;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add((byte - b'0') as isize)?;
+        idx += 1;
+    }
+    value.checked_mul(sign)
+}
+
+fn apply_timens_offsets(data: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(data) else {
+        return false;
+    };
+    let mut changed = false;
+    let Some(task) = current_task() else {
+        return false;
+    };
+    let Some(process) = task.process.upgrade() else {
+        return false;
+    };
+    let mut inner = process.inner_exclusive_access();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(clock) = parts.next().and_then(parse_timens_clock) else {
+            return false;
+        };
+        let Some(sec) = parts.next().and_then(parse_signed_decimal) else {
+            return false;
+        };
+        if parts.next().and_then(parse_signed_decimal).is_none() {
+            return false;
+        }
+        match clock {
+            1 => inner.time_namespace_for_children.monotonic_offset_sec = sec,
+            7 => inner.time_namespace_for_children.boottime_offset_sec = sec,
+            _ => return false,
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn busybox_applet_name(path: &str) -> bool {
@@ -724,6 +855,11 @@ impl OSInode {
         Self::new_with_backend(readable, writable, InodeBackend::MemFile(path))
     }
 
+    /// Create a /proc/self/timens_offsets-like inode.
+    pub fn new_timens_offsets(readable: bool, writable: bool) -> Self {
+        Self::new_with_backend(readable, writable, InodeBackend::TimensOffsets)
+    }
+
     /// Create a /dev/null-like inode.
     pub fn new_dev_null() -> Self {
         Self::new_with_backend(true, true, InodeBackend::DevNull)
@@ -756,6 +892,8 @@ impl OSInode {
         let mut offset = inner.offset;
         let out = match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.clone(),
+            InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
+                .unwrap_or_default(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::DevNull
             | InodeBackend::DevZero
@@ -876,6 +1014,7 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     if let Some(target) = busybox_applet_target(name.as_str()) {
         return open_file(target.as_str(), flags);
     }
+    let name = resolve_symlink_path(name.as_str())?;
     let (readable, writable) = flags.read_write();
     let directory_only = flags.contains(OpenFlags::DIRECTORY);
 
@@ -917,6 +1056,9 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     }
 
     if let Some(data) = virtual_file_data(name.as_str()) {
+        if name == "/proc/self/timens_offsets" {
+            return Some(Arc::new(OSInode::new_timens_offsets(readable, writable)));
+        }
         return Some(Arc::new(OSInode::new_ext4(name, data, readable, false)));
     }
 
@@ -988,6 +1130,21 @@ pub fn mkdir_p(path: &str) -> bool {
     true
 }
 
+/// Create a symbolic link in the in-memory overlay if its parent exists.
+pub fn symlink_path(target: &str, link: &str) -> bool {
+    let link = canonicalize_path(link);
+    if !mem_parent_exists(link.as_str())
+        || dir_exists(link.as_str())
+        || mem_file_exists(link.as_str())
+        || path_is_symlink(link.as_str())
+    {
+        return false;
+    }
+    DELETED_PATHS.exclusive_access().remove(link.as_str());
+    SYMLINKS.exclusive_access().insert(link, target.to_string());
+    true
+}
+
 /// Remove a file or directory from the in-memory overlay.
 pub fn remove_path(path: &str) -> bool {
     let path = canonicalize_path(path);
@@ -998,6 +1155,10 @@ pub fn remove_path(path: &str) -> bool {
         if let Some(group) = group {
             refresh_link_counts(group.as_str());
         }
+        return true;
+    }
+    if SYMLINKS.exclusive_access().remove(path.as_str()).is_some() {
+        FILE_META.exclusive_access().remove(path.as_str());
         return true;
     }
     if MEM_DIRS.exclusive_access().remove(path.as_str()) {
@@ -1024,6 +1185,7 @@ pub fn reset_overlay() {
     DELETED_PATHS.exclusive_access().clear();
     FILE_META.exclusive_access().clear();
     LINK_GROUPS.exclusive_access().clear();
+    SYMLINKS.exclusive_access().clear();
 }
 
 impl File for OSInode {
@@ -1042,6 +1204,20 @@ impl File for OSInode {
         let mut offset = inner.offset;
         let total = match backend {
             InodeBackend::Ext4File { data, .. } => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter_mut() {
+                    if offset >= data.len() {
+                        break;
+                    }
+                    let n = (data.len() - offset).min(slice.len());
+                    slice[..n].copy_from_slice(&data[offset..offset + n]);
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
+            InodeBackend::TimensOffsets => {
+                let data = virtual_file_data("/proc/self/timens_offsets").unwrap_or_default();
                 let mut total = 0usize;
                 for slice in buf.buffers.iter_mut() {
                     if offset >= data.len() {
@@ -1128,6 +1304,18 @@ impl File for OSInode {
                     total += n;
                 }
                 total
+            }
+            InodeBackend::TimensOffsets => {
+                let total = buf.buffers.iter().map(|slice| slice.len()).sum();
+                let mut data = Vec::with_capacity(total);
+                for slice in buf.buffers.iter() {
+                    data.extend_from_slice(slice);
+                }
+                if apply_timens_offsets(data.as_slice()) {
+                    total
+                } else {
+                    0
+                }
             }
             InodeBackend::EasyFs(inode) => {
                 let mut total = 0usize;
@@ -1228,6 +1416,7 @@ impl File for OSInode {
             InodeBackend::Ext4File { path, .. }
             | InodeBackend::Dir(path)
             | InodeBackend::MemFile(path) => Some(path.clone()),
+            InodeBackend::TimensOffsets => Some(String::from("/proc/self/timens_offsets")),
             InodeBackend::DevNull => Some(String::from("/dev/null")),
             InodeBackend::DevZero => Some(String::from("/dev/zero")),
             InodeBackend::Console(path) => Some(path.clone()),
@@ -1246,6 +1435,9 @@ impl File for OSInode {
         let inner = self.inner.exclusive_access();
         match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.len(),
+            InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
+                .map(|data| data.len())
+                .unwrap_or(0),
             InodeBackend::MemFile(path) => mem_file_len(path.as_str()).unwrap_or(0),
             InodeBackend::DevNull
             | InodeBackend::DevZero
@@ -1274,6 +1466,8 @@ impl File for OSInode {
         let inner = self.inner.exclusive_access();
         match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data,
+            InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
+                .unwrap_or_default(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::DevNull
             | InodeBackend::DevZero
@@ -1302,6 +1496,9 @@ impl File for OSInode {
         let mut inner = self.inner.exclusive_access();
         let size = match inner.backend.clone() {
             InodeBackend::Ext4File { data, .. } => data.len(),
+            InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
+                .map(|data| data.len())
+                .unwrap_or(0),
             InodeBackend::MemFile(path) => {
                 read_mem_file(path.as_str()).map(|v| v.len()).unwrap_or(0)
             }
@@ -1374,7 +1571,9 @@ impl File for OSInode {
             | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => {}
-            InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => return None,
+            InodeBackend::TimensOffsets | InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => {
+                return None;
+            }
         }
         if inner.offset > len {
             inner.offset = len;
