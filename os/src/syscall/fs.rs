@@ -70,6 +70,13 @@ const SOCK_CLOEXEC: usize = 0x80000;
 const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
+const TCGETS: usize = 0x5401;
+const TCSETS: usize = 0x5402;
+const TCSETSW: usize = 0x5403;
+const TCSETSF: usize = 0x5404;
+const TIOCSCTTY: usize = 0x540E;
+const TIOCGPGRP: usize = 0x540F;
+const TIOCSPGRP: usize = 0x5410;
 const TIOCGWINSZ: usize = 0x5413;
 const RTC_RD_TIME: usize = 0x8024_7009;
 const LOOP_SET_FD: usize = 0x4C00;
@@ -572,6 +579,13 @@ fn inode_number(path: Option<&String>, fallback: u64) -> u64 {
     .unwrap_or(fallback)
 }
 
+fn is_tty_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/dev/tty" | "/dev/console" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+    )
+}
+
 fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
     let path = file.path();
     let ext4_meta = path
@@ -589,10 +603,12 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         .and_then(|path| FILE_TIMES.exclusive_access().get(path.as_str()).copied())
         .unwrap_or_default();
     let meta = path.as_ref().and_then(|path| file_metadata(path.as_str()));
-    let default_perms = if matches!(
-        path.as_deref(),
-        Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/loop0")
-    ) {
+    let default_perms = if path.as_deref().map(is_tty_path).unwrap_or(false)
+        || matches!(
+            path.as_deref(),
+            Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/loop0")
+        )
+    {
         0o666
     } else if is_dir {
         0o755
@@ -606,9 +622,10 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         mode_type
     } else if matches!(path.as_deref(), Some("/dev/loop0")) {
         S_IFBLK
-    } else if matches!(
+    } else if path.as_deref().map(is_tty_path).unwrap_or(false)
+        || matches!(
         path.as_deref(),
-        Some("/dev/null" | "/dev/zero" | "/dev/loop-control")
+        Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/tty" | "/dev/console")
     ) {
         StatMode::CHR.bits()
     } else if is_dir {
@@ -1508,6 +1525,28 @@ fn zero_user_bytes(token: usize, arg: usize, len: usize) -> isize {
     0
 }
 
+fn write_user_u32(token: usize, arg: usize, value: u32) -> isize {
+    if arg == 0 {
+        return EFAULT;
+    }
+    let raw = value.to_ne_bytes();
+    let user_buf = translated_byte_buffer(token, arg as *mut u8, raw.len());
+    let mut pos = 0usize;
+    for slice in user_buf {
+        let n = (raw.len() - pos).min(slice.len());
+        slice[..n].copy_from_slice(&raw[pos..pos + n]);
+        pos += n;
+        if pos == raw.len() {
+            break;
+        }
+    }
+    if pos == raw.len() {
+        0
+    } else {
+        EFAULT
+    }
+}
+
 fn loop_index_from_path(path: Option<&String>) -> Option<usize> {
     let path = path?;
     let rest = path.strip_prefix("/dev/loop")?;
@@ -1529,7 +1568,34 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     let token = current_user_token();
     let request = request & 0xffff_ffff;
     match request {
-        TIOCGWINSZ => zero_user_bytes(token, arg, 8),
+        TCGETS => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                zero_user_bytes(token, arg, 60)
+            } else {
+                ENOTTY
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF | TIOCSCTTY | TIOCSPGRP => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                0
+            } else {
+                ENOTTY
+            }
+        }
+        TIOCGPGRP => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                write_user_u32(token, arg, process.inner_exclusive_access().pgid as u32)
+            } else {
+                ENOTTY
+            }
+        }
+        TIOCGWINSZ => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                zero_user_bytes(token, arg, 8)
+            } else {
+                ENOTTY
+            }
+        }
         RTC_RD_TIME => zero_user_bytes(token, arg, 36),
         LOOP_CTL_GET_FREE => {
             if path.as_deref() == Some("/dev/loop-control") {

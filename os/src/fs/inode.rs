@@ -3,7 +3,9 @@ use crate::config::PAGE_SIZE;
 use crate::drivers::BLOCK_DEVICE;
 use crate::fs::ext4;
 use crate::mm::UserBuffer;
+use crate::sbi::{console_getchar, console_putchar};
 use crate::sync::UPSafeCell;
+use crate::task::suspend_current_and_run_next;
 use crate::task::{current_task, pid2process};
 use crate::timer::get_time_us;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -51,6 +53,7 @@ enum InodeBackend {
     MemFile(String),
     DevNull,
     DevZero,
+    Console(String),
     LoopControl,
     LoopDevice(usize),
     Dir(String),
@@ -711,6 +714,11 @@ impl OSInode {
         Self::new_with_backend(true, true, InodeBackend::DevZero)
     }
 
+    /// Create a console-backed character device inode.
+    pub fn new_console(path: String) -> Self {
+        Self::new_with_backend(true, true, InodeBackend::Console(path))
+    }
+
     /// Create a /dev/loop-control-like inode.
     pub fn new_loop_control() -> Self {
         Self::new_with_backend(true, true, InodeBackend::LoopControl)
@@ -731,6 +739,7 @@ impl OSInode {
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::DevNull
             | InodeBackend::DevZero
+            | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
@@ -871,7 +880,10 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
         };
     }
 
-    if name == "/dev/null" || name == "/dev/misc/rtc" {
+    if name == "/dev/tty" || name == "/dev/console" {
+        return Some(Arc::new(OSInode::new_console(name)));
+    }
+    if matches!(name.as_str(), "/dev/null" | "/dev/misc/rtc") {
         return Some(Arc::new(OSInode::new_dev_null()));
     }
     if name == "/dev/zero" {
@@ -1042,6 +1054,27 @@ impl File for OSInode {
                 }
                 total
             }
+            InodeBackend::Console(_) => {
+                let mut total = 0usize;
+                for byte in buf.into_iter() {
+                    let ch = loop {
+                        let ch = console_getchar();
+                        if ch == 0 || ch == usize::MAX {
+                            suspend_current_and_run_next();
+                        } else {
+                            break ch as u8;
+                        }
+                    };
+                    unsafe {
+                        *byte = ch;
+                    }
+                    total += 1;
+                    if ch == b'\n' || ch == b'\r' {
+                        break;
+                    }
+                }
+                total
+            }
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut total = 0usize;
@@ -1090,6 +1123,15 @@ impl File for OSInode {
             | InodeBackend::DevZero
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => buf.buffers.iter().map(|slice| slice.len()).sum(),
+            InodeBackend::Console(_) => {
+                let total = buf.buffers.iter().map(|slice| slice.len()).sum();
+                for slice in buf.buffers.iter() {
+                    for byte in slice.iter() {
+                        console_putchar(*byte as usize);
+                    }
+                }
+                total
+            }
             InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => 0,
         };
         inner.offset = offset;
@@ -1168,6 +1210,7 @@ impl File for OSInode {
             | InodeBackend::MemFile(path) => Some(path.clone()),
             InodeBackend::DevNull => Some(String::from("/dev/null")),
             InodeBackend::DevZero => Some(String::from("/dev/zero")),
+            InodeBackend::Console(path) => Some(path.clone()),
             InodeBackend::LoopControl => Some(String::from("/dev/loop-control")),
             InodeBackend::LoopDevice(index) => Some(format!("/dev/loop{}", index)),
             _ => None,
@@ -1186,6 +1229,7 @@ impl File for OSInode {
             InodeBackend::MemFile(path) => mem_file_len(path.as_str()).unwrap_or(0),
             InodeBackend::DevNull
             | InodeBackend::DevZero
+            | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => 0,
             InodeBackend::Dir(_) => 0,
@@ -1213,6 +1257,7 @@ impl File for OSInode {
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
             InodeBackend::DevNull
             | InodeBackend::DevZero
+            | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
@@ -1242,6 +1287,7 @@ impl File for OSInode {
             }
             InodeBackend::DevNull
             | InodeBackend::DevZero
+            | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => 0,
             InodeBackend::Dir(_) => 0,
@@ -1305,6 +1351,7 @@ impl File for OSInode {
             }
             InodeBackend::DevNull
             | InodeBackend::DevZero
+            | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => {}
             InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => return None,

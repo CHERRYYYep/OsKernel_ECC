@@ -11,6 +11,10 @@ const SBI_CONSOLE_PUTCHAR: usize = 1;
 const SBI_CONSOLE_GETCHAR: usize = 2;
 /// shutdown sbi call id
 const SBI_SHUTDOWN: usize = 8;
+const UART0: usize = 0x1000_0000;
+const UART_REG_RBR: usize = 0;
+const UART_REG_LSR: usize = 5;
+const UART_LSR_DR: u8 = 1;
 
 /// general sbi call
 #[inline(always)]
@@ -41,7 +45,16 @@ pub fn console_putchar(c: usize) {
 
 /// use sbi call to getchar from console (qemu uart handler)
 pub fn console_getchar() -> usize {
-    sbi_call(SBI_CONSOLE_GETCHAR, 0, 0, 0)
+    // SAFETY: UART0 is mapped as MMIO in the kernel address space on QEMU virt.
+    // The line status register is read-only and the receiver buffer register is
+    // read only when UART_LSR_DR indicates that one byte is available.
+    unsafe {
+        let lsr = ((UART0 + UART_REG_LSR) as *const u8).read_volatile();
+        if lsr & UART_LSR_DR == 0 {
+            return usize::MAX;
+        }
+        ((UART0 + UART_REG_RBR) as *const u8).read_volatile() as usize
+    }
 }
 
 /// use sbi call to shutdown the kernel

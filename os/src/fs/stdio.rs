@@ -3,12 +3,24 @@ use crate::mm::UserBuffer;
 use crate::sbi::console_getchar;
 use crate::sbi::console_putchar;
 use crate::task::suspend_current_and_run_next;
+use alloc::string::{String, ToString};
 
 /// stdin file for getting chars from console
 pub struct Stdin;
 
 /// stdout file for putting chars to console
 pub struct Stdout;
+
+fn read_console_char() -> u8 {
+    loop {
+        let c = console_getchar();
+        if c == 0 || c == usize::MAX {
+            suspend_current_and_run_next();
+            continue;
+        }
+        return c as u8;
+    }
+}
 
 impl File for Stdin {
     fn readable(&self) -> bool {
@@ -17,27 +29,30 @@ impl File for Stdin {
     fn writable(&self) -> bool {
         false
     }
-    fn read(&self, mut user_buf: UserBuffer) -> usize {
-        assert_eq!(user_buf.len(), 1);
-        // busy loop
-        let mut c: usize;
-        loop {
-            c = console_getchar();
-            if c == 0 || c == usize::MAX {
-                suspend_current_and_run_next();
-                continue;
-            } else {
+    fn read(&self, user_buf: UserBuffer) -> usize {
+        if user_buf.len() == 0 {
+            return 0;
+        }
+        let mut user_buf = user_buf.into_iter();
+        let mut read = 0usize;
+        while let Some(byte_ref) = user_buf.next() {
+            let ch = read_console_char();
+            let ch = if ch == b'\r' { b'\n' } else { ch };
+            unsafe {
+                *byte_ref = ch;
+            }
+            read += 1;
+            if ch == b'\n' {
                 break;
             }
         }
-        let ch = c as u8;
-        unsafe {
-            user_buf.buffers[0].as_mut_ptr().write_volatile(ch);
-        }
-        1
+        read
     }
     fn write(&self, _user_buf: UserBuffer) -> usize {
         panic!("Cannot write to stdin!");
+    }
+    fn path(&self) -> Option<String> {
+        Some("/dev/stdin".to_string())
     }
 }
 
@@ -58,5 +73,8 @@ impl File for Stdout {
             }
         }
         user_buf.len()
+    }
+    fn path(&self) -> Option<String> {
+        Some("/dev/stdout".to_string())
     }
 }

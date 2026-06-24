@@ -76,6 +76,7 @@ run: run-kernel-rv
 		-kernel $(RUN_KERNEL_RV) \
 		-m $(MEM) \
 		-nographic \
+		-monitor none \
 		-smp $(SMP) \
 		-bios default \
 		-drive file=$(FS_IMG),if=none,format=raw,readonly=on,id=x0 \

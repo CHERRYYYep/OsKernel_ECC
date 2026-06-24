@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    //"basic_testcode.sh",
-    //"busybox_testcode.sh",
+    "basic_testcode.sh",
+    "busybox_testcode.sh",
     //"libcbench_testcode.sh",
     //"libctest_testcode.sh",
-    "ltp_testcode.sh",
-    //"lua_testcode.sh",
+    //"ltp_testcode.sh",
+    "lua_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 
@@ -658,7 +658,7 @@ pub fn add_shell_initproc() {
         QEMU_EXIT_HANDLE.exit_failure();
     };
     let image = inode.read_all();
-    let args = vec![String::from("busybox"), String::from("sh")];
+    let args = vec![String::from("busybox"), String::from("sh"), String::from("-i")];
     let proc = if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
         ProcessControlBlock::spawn_root_with_interp(
             image.as_slice(),
