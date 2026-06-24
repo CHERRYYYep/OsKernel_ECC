@@ -14,6 +14,12 @@ const BLOCK_SIZE: usize = 512;
 lazy_static! {
     static ref EXT4_BOUNCE_BUFFER: UPSafeCell<[u8; BLOCK_SIZE]> =
         unsafe { UPSafeCell::new([0; BLOCK_SIZE]) };
+    static ref EXT4_METADATA_CACHE: UPSafeCell<
+        alloc::collections::BTreeMap<String, Option<Ext4Meta>>,
+    > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
+    static ref EXT4_DIR_CACHE: UPSafeCell<
+        alloc::collections::BTreeMap<String, Option<Vec<String>>>,
+    > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
 }
 
 #[derive(Debug)]
@@ -114,6 +120,14 @@ pub struct Ext4Meta {
 
 /// Query metadata for a path on the judge ext4 disk.
 pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
+    let cache_key = norm(path);
+    if let Some(cached) = EXT4_METADATA_CACHE
+        .exclusive_access()
+        .get(cache_key.as_str())
+        .cloned()
+    {
+        return cached;
+    }
     for p in path_variants(path) {
         if let Some(meta) = with_ext4(|fs| {
             let md = fs.metadata(p.as_str()).ok()?;
@@ -123,9 +137,15 @@ pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
                 len: md.len() as usize,
             })
         }) {
+            EXT4_METADATA_CACHE
+                .exclusive_access()
+                .insert(cache_key, Some(meta));
             return Some(meta);
         }
     }
+    EXT4_METADATA_CACHE
+        .exclusive_access()
+        .insert(cache_key, None);
     None
 }
 
@@ -146,6 +166,14 @@ pub fn ext4_list_root() -> Option<Vec<String>> {
 
 /// List directory entries from a directory on judge ext4 disk.
 pub fn ext4_list_dir(path: &str) -> Option<Vec<String>> {
+    let cache_key = norm(path);
+    if let Some(cached) = EXT4_DIR_CACHE
+        .exclusive_access()
+        .get(cache_key.as_str())
+        .cloned()
+    {
+        return cached;
+    }
     for p in path_variants(path) {
         if let Some(entries) = with_ext4(|fs| {
             let mut out = Vec::new();
@@ -160,9 +188,13 @@ pub fn ext4_list_dir(path: &str) -> Option<Vec<String>> {
             }
             Some(out)
         }) {
+            EXT4_DIR_CACHE
+                .exclusive_access()
+                .insert(cache_key, Some(entries.clone()));
             return Some(entries);
         }
     }
+    EXT4_DIR_CACHE.exclusive_access().insert(cache_key, None);
     None
 }
 

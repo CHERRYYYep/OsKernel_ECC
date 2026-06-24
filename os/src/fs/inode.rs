@@ -316,6 +316,13 @@ fn mem_file_exists(path: &str) -> bool {
     MEM_FILES.exclusive_access().contains_key(path.as_str())
 }
 
+fn mem_dir_exists(path: &str) -> bool {
+    let Some(path) = resolve_symlink_path(path) else {
+        return false;
+    };
+    MEM_DIRS.exclusive_access().contains(&path)
+}
+
 fn dir_exists(path: &str) -> bool {
     let path = resolve_symlink_path(path).unwrap_or_else(|| canonicalize_path(path));
     if matches!(
@@ -341,6 +348,23 @@ fn dir_exists(path: &str) -> bool {
     }
     ext4::ext4_is_dir(path.as_str())
         || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
+}
+
+/// Return a Linux `getdents64` directory entry type for a canonical path.
+pub fn dirent_type(path: &str) -> u8 {
+    let path = canonicalize_path(path);
+    if is_deleted(path.as_str()) {
+        return 8;
+    }
+    if mem_dir_exists(path.as_str()) {
+        4
+    } else if mem_file_exists(path.as_str()) {
+        8
+    } else if dir_exists(path.as_str()) {
+        4
+    } else {
+        8
+    }
 }
 
 fn ext4_dir_entries(path: &str) -> Option<Vec<String>> {
@@ -1062,6 +1086,18 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
         return Some(Arc::new(OSInode::new_ext4(name, data, readable, false)));
     }
 
+    if mem_file_exists(name.as_str()) {
+        if flags.contains(OpenFlags::TRUNC) {
+            resize_mem_file(name.as_str(), 0);
+        }
+        ensure_file_metadata(name.as_str(), 0o644);
+        return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
+    }
+
+    if mem_dir_exists(name.as_str()) {
+        return Some(Arc::new(OSInode::new_dir(name)));
+    }
+
     if let Some(data) = ext4::ext4_read_file(name.as_str()) {
         if writable || flags.contains(OpenFlags::TRUNC) {
             let init = if flags.contains(OpenFlags::TRUNC) {
@@ -1084,14 +1120,6 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
 
     if dir_exists(name.as_str()) {
         return Some(Arc::new(OSInode::new_dir(name)));
-    }
-
-    if mem_file_exists(name.as_str()) {
-        if flags.contains(OpenFlags::TRUNC) {
-            resize_mem_file(name.as_str(), 0);
-        }
-        ensure_file_metadata(name.as_str(), 0o644);
-        return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
     }
 
     if flags.contains(OpenFlags::CREATE) && mem_parent_exists(name.as_str()) {

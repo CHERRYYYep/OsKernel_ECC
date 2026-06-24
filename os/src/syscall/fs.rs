@@ -1,5 +1,5 @@
 use crate::fs::{
-    chmod_path, chown_path, create_metadata, ext4, file_metadata, is_busybox_applet_path,
+    chmod_path, chown_path, create_metadata, dirent_type, ext4, file_metadata, is_busybox_applet_path,
     link_path, list_root_entries, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
     rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
 };
@@ -2337,15 +2337,7 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
         } else {
             name.clone()
         };
-        let d_type = if let Some(entry) = open_file(full.as_str(), OpenFlags::DIRECTORY) {
-            if entry.is_dir() {
-                4
-            } else {
-                8
-            }
-        } else {
-            8
-        };
+        let d_type = dirent_type(full.as_str());
         kbuf.extend_from_slice(&((idx + 1) as u64).to_le_bytes());
         kbuf.extend_from_slice(&((entry_start + padded_reclen) as i64).to_le_bytes());
         kbuf.extend_from_slice(&(padded_reclen as u16).to_le_bytes());

@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    //"basic_testcode.sh",
-    //"busybox_testcode.sh",
+    "basic_testcode.sh",
+    "busybox_testcode.sh",
     //"libcbench_testcode.sh",
     "ltp_testcode.sh",
-    //"libctest_testcode.sh",
-    //"lua_testcode.sh",
+    "lua_testcode.sh",
+    "libctest_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 
@@ -194,7 +194,7 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     let Some(_inode) = open_file(bin_dir.as_str(), OpenFlags::DIRECTORY) else {
         return false;
     };
-    let group_name = String::from("ltp");
+    let group_name = format!("ltp-{}", group);
     queue.push_back(Action::Print(format!(
         "#### OS COMP TEST GROUP START {} ####",
         group_name
@@ -506,6 +506,19 @@ fn test_script_priority(path: &str) -> usize {
         .unwrap_or(ENABLED_TEST_SCRIPTS.len())
 }
 
+fn test_script_abi_priority(path: &str) -> usize {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name == "libctest_testcode.sh" {
+        if path.starts_with("/musl/") {
+            return 0;
+        }
+        if path.starts_with("/glibc/") {
+            return 1;
+        }
+    }
+    0
+}
+
 fn build_queue() -> VecDeque<Action> {
     let mut queue = VecDeque::new();
     let mut script_paths: Vec<String> = list_root_entries()
@@ -538,6 +551,10 @@ fn build_queue() -> VecDeque<Action> {
     script_paths.sort_by(|left, right| {
         test_script_priority(left.as_str())
             .cmp(&test_script_priority(right.as_str()))
+            .then_with(|| {
+                test_script_abi_priority(left.as_str())
+                    .cmp(&test_script_abi_priority(right.as_str()))
+            })
             .then_with(|| left.cmp(right))
     });
     script_paths.dedup();
