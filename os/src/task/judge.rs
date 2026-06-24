@@ -14,7 +14,7 @@ const ENABLED_TEST_SCRIPTS: &[&str] = &[
     "basic_testcode.sh",
     "busybox_testcode.sh",
     //"libcbench_testcode.sh",
-    //"libctest_testcode.sh",
+    "libctest_testcode.sh",
     //"ltp_testcode.sh",
     "lua_testcode.sh",
 ];

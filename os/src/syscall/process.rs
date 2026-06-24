@@ -1045,7 +1045,9 @@ pub fn sys_mmap(
     _off: usize,
 ) -> isize {
     const MAP_SHARED: usize = 0x01;
+    const MAP_FIXED: usize = 0x10;
     const MAP_ANONYMOUS: usize = 0x20;
+    const MAP_FIXED_NOREPLACE: usize = 0x100000;
     const MAX_MMAP_ALLOC: usize = 32 * 1024 * 1024;
     if _len == 0 {
         return -1;
@@ -1053,6 +1055,12 @@ pub fn sys_mmap(
     if _len > MAX_MMAP_ALLOC {
         return -12;
     }
+    let Some(map_len) = _len
+        .checked_add(PAGE_SIZE - 1)
+        .map(|len| len & !(PAGE_SIZE - 1))
+    else {
+        return -12;
+    };
     let mut perm = MapPermission::U;
     if (_port & 0x1) != 0 {
         perm |= MapPermission::R;
@@ -1088,14 +1096,41 @@ pub fn sys_mmap(
     };
     let (start, end) = {
         let mut inner = process.inner_exclusive_access();
-        let start = if _start == 0 {
-            let base = inner.next_mmap;
-            inner.next_mmap = (base + _len + 0xfff) & !0xfff;
-            base
+        let fixed = (_flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0;
+        let start = if fixed {
+            _start & !(PAGE_SIZE - 1)
         } else {
-            _start & !0xfff
+            loop {
+                let Some(base) = inner
+                    .next_mmap
+                    .checked_add(PAGE_SIZE - 1)
+                    .map(|addr| addr & !(PAGE_SIZE - 1))
+                else {
+                    return -12;
+                };
+                let Some(candidate_end) = base.checked_add(map_len) else {
+                    return -12;
+                };
+                inner.next_mmap = candidate_end;
+                if !inner
+                    .memory_set
+                    .range_overlaps(VirtAddr::from(base), VirtAddr::from(candidate_end))
+                {
+                    break base;
+                }
+            }
         };
-        let end = (start + _len + 0xfff) & !0xfff;
+        let Some(end) = start.checked_add(map_len) else {
+            return -12;
+        };
+        if fixed
+            && (_flags & MAP_FIXED_NOREPLACE) != 0
+            && inner
+                .memory_set
+                .range_overlaps(VirtAddr::from(start), VirtAddr::from(end))
+        {
+            return -17;
+        }
         (start, end)
     };
     let shared = (_flags & MAP_SHARED) != 0;

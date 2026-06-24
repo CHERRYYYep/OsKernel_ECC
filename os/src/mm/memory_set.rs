@@ -625,6 +625,17 @@ impl MemorySet {
         self.page_table.translate(vpn)
     }
 
+    /// Return whether any existing user area overlaps the virtual range.
+    pub fn range_overlaps(&self, start_va: VirtAddr, end_va: VirtAddr) -> bool {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        self.areas.iter().any(|area| {
+            let area_start = area.vpn_range.get_start();
+            let area_end = area.vpn_range.get_end();
+            start_vpn < area_end && end_vpn > area_start
+        })
+    }
+
     ///Remove all `MapArea`
     pub fn recycle_data_pages(&mut self) {
         self.areas.clear();

@@ -550,10 +550,9 @@ fn virtual_file_data(path: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn busybox_applet_target(path: &str) -> Option<&'static str> {
+fn busybox_applet_name(path: &str) -> bool {
     let applet = path.rsplit('/').next().unwrap_or("");
-    let in_path_dir = path.starts_with("/bin/") || path.starts_with("/usr/bin/");
-    let applet_name = matches!(
+    matches!(
         applet,
         "ash"
             | "basename"
@@ -601,11 +600,32 @@ fn busybox_applet_target(path: &str) -> Option<&'static str> {
             | "uptime"
             | "wc"
             | "which"
-    );
-    if in_path_dir && applet_name {
-        Some("/musl/busybox")
+    )
+}
+
+/// Return whether a path is a synthetic BusyBox applet entry.
+pub fn is_busybox_applet_path(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    let in_path_dir = path.starts_with("/bin/")
+        || path.starts_with("/usr/bin/")
+        || path.starts_with("/glibc/")
+        || path.starts_with("/musl/");
+    in_path_dir && busybox_applet_name(path.as_str())
+}
+
+fn busybox_applet_target(path: &str) -> Option<String> {
+    if !is_busybox_applet_path(path) {
+        return None;
+    }
+    let path = canonicalize_path(path);
+    if path.starts_with("/glibc/") {
+        Some(String::from("/glibc/busybox"))
+    } else if path.starts_with("/musl/") {
+        Some(String::from("/musl/busybox"))
+    } else if current_abi_lib_root() == "/glibc/lib" {
+        Some(String::from("/glibc/busybox"))
     } else {
-        None
+        Some(String::from("/musl/busybox"))
     }
 }
 
@@ -854,7 +874,7 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let name = resolve_abi_lib_path(name.as_str());
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     if let Some(target) = busybox_applet_target(name.as_str()) {
-        return open_file(target, flags);
+        return open_file(target.as_str(), flags);
     }
     let (readable, writable) = flags.read_write();
     let directory_only = flags.contains(OpenFlags::DIRECTORY);

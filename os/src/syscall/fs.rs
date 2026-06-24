@@ -1,6 +1,7 @@
 use crate::fs::{
-    chmod_path, chown_path, create_metadata, ext4, file_metadata, link_path, list_root_entries,
-    make_pipe, mkdir_p, open_file, remove_path, rename_path, File, OpenFlags, StatMode,
+    chmod_path, chown_path, create_metadata, ext4, file_metadata, is_busybox_applet_path,
+    link_path, list_root_entries, make_pipe, mkdir_p, open_file, remove_path, rename_path, File,
+    OpenFlags, StatMode,
 };
 use crate::mm::{
     translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
@@ -71,6 +72,9 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 const TCGETS: usize = 0x5401;
+// Linux/RISC-V TCGETS uses the kernel asm-generic termios layout, not glibc's
+// public struct termios. The kernel ABI has NCCS=19 and is 36 bytes.
+const KERNEL_TERMIOS_SIZE: usize = 36;
 const TCSETS: usize = 0x5402;
 const TCSETSW: usize = 0x5403;
 const TCSETSF: usize = 0x5404;
@@ -529,7 +533,11 @@ fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize
         return 0;
     }
     let is_dir = path_is_dir(path);
-    let default_mode = if is_dir { 0o755 } else { 0o644 };
+    let default_mode = if is_dir || is_busybox_applet_path(path) {
+        0o755
+    } else {
+        0o644
+    };
     let mode_bits = permission_bits(path, default_mode);
     if uid == 0 {
         if (mode & X_OK) != 0 && (mode_bits & 0o111) == 0 {
@@ -1570,7 +1578,7 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     match request {
         TCGETS => {
             if path.as_deref().map(is_tty_path).unwrap_or(false) {
-                zero_user_bytes(token, arg, 60)
+                zero_user_bytes(token, arg, KERNEL_TERMIOS_SIZE)
             } else {
                 ENOTTY
             }
