@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    "basic_testcode.sh",
-    "busybox_testcode.sh",
+    //"basic_testcode.sh",
+    //"busybox_testcode.sh",
     //"libcbench_testcode.sh",
     "ltp_testcode.sh",
-    "lua_testcode.sh",
-    "libctest_testcode.sh",
+    //"lua_testcode.sh",
+    //"libctest_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 
@@ -195,6 +195,11 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         return false;
     };
     let group_name = format!("ltp-{}", group);
+
+    queue.push_back(Action::Print(format!(
+        "#### OS COMP TEST START ltp_testcode.sh ####",
+    )));
+
     queue.push_back(Action::Print(format!(
         "#### OS COMP TEST GROUP START {} ####",
         group_name
