@@ -730,11 +730,7 @@ pub fn finish_judge_process(pid: usize, exit_code: i32) {
         );
     }
     if let Some(ltp_case) = ltp_case {
-        if exit_code == 0 {
-            println!("PASS LTP CASE {} : {}", ltp_case, exit_code);
-        } else {
-            println!("FAIL LTP CASE {} : {}", ltp_case, exit_code);
-        }
+        println!("FAIL LTP CASE {} : {}", ltp_case, exit_code);
     }
     if let Some(lua_case) = lua_case {
         if exit_code == 0 {
