@@ -129,7 +129,7 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 直接命中 DMW 段、未来可使用的 DMW alias，以及 early table entry 的 raw flags。日志还会集中报告
 `translation-ready` 条件，包括计划的 `CRMD` 目标值、root CSR 是否指向 early root、page-walk CSR
 是否读回匹配、DMW 是否已配置、`EENTRY` 是否仍指向当前 trap entry，以及 trap/report/check 路径是否
-都能被 early root table 软件 walk 覆盖。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译。
+都能被 early root table 软件 walk 覆盖。
 QEMU LoongArch64 CPU 的 `CPUCFG2.PTW=false`、`CPUCFG2.LSPW=true`，因此后续不能依赖硬件 page table
 walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refill 路径。`CSR.TLBRENTRY` 已能指向
 `loongarch_trap_entry` 的 cached DMW alias，启动日志会报告 `alias_match` 和 `tlbr_walk`，用于确认 refill
@@ -138,8 +138,11 @@ walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refil
 当前还会在分页关闭状态下执行一次受控 TLB fill/readback 探针：为 early kernel 入口所在的 8 KiB
 TLB pair 写入 `CSR.TLBIDX`、`CSR.TLBEHI`、`CSR.TLBELO0` 和 `CSR.TLBELO1`，执行 `tlbfill`，再通过
 `tlbsrch`/`tlbrd` 读回并报告 `search_hit`、`read_ps`、`low_match` 和 `high_match`。该探针用于验证
-手工 TLB entry 编码和 QEMU TLB 指令路径，结束前会再次执行本地 `invtlb`；它仍不打开 `CSR.CRMD.PG`，
-也不表示内核已经完成分页切换。
+手工 TLB entry 编码和 QEMU TLB 指令路径。若 translation-ready 和 TLB fill/readback 探针都满足，
+启动路径会预填 early kernel 覆盖范围内的 TLB pair，短暂写入目标 `CSR.CRMD` 打开 `PG` 并关闭 `DA`，
+在地址翻译开启状态下通过 DMW UART 打印 `pg-probe-live`，随后恢复原 `CSR.CRMD` 并执行本地 `invtlb`。
+该受控探针只证明当前 early kernel 代码、数据和 UART 诊断路径能在预填 TLB 下短暂执行；它还没有把
+分页切换接入 `mm::init()`、软件 TLB refill、用户地址空间或调度路径。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 

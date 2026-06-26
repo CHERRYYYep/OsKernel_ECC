@@ -319,6 +319,17 @@ struct EarlyTlbFillProbeReport {
     high_matches: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranslationProbeReport {
+    attempted: bool,
+    before_crmd: usize,
+    enabled_crmd: usize,
+    restored_crmd: usize,
+    pairs_filled: usize,
+    kernel_complete: bool,
+    tlb_ready: bool,
+}
+
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
         entries: [0; PTE_COUNT],
@@ -680,6 +691,8 @@ pub fn report_status() {
         walk_layout,
         after,
     );
+    let translation_probe =
+        inspect_translation_probe(&early_root, &translation_ready, &tlb_probe);
     let linux_compat = inspect_linux_compat_pte_report(&early_root, &readiness);
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
@@ -872,6 +885,16 @@ pub fn report_status() {
         tlb_probe.high_matches
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging pg-probe attempted={} before_crmd={:#x} enabled_crmd={:#x} restored_crmd={:#x} pairs_filled={} kernel_complete={} tlb_ready={}\n",
+        translation_probe.attempted,
+        translation_probe.before_crmd,
+        translation_probe.enabled_crmd,
+        translation_probe.restored_crmd,
+        translation_probe.pairs_filled,
+        translation_probe.kernel_complete,
+        translation_probe.tlb_ready
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -949,11 +972,7 @@ fn inspect_early_tlb_fill_probe(early_root: &EarlyRootTableReport) -> EarlyTlbFi
     let entrylo1 = high_leaf;
 
     flush_tlb_all();
-    write_csr::<CSR_TLBIDX>(PAGE_SIZE_BITS << TLBIDX_PS_SHIFT);
-    write_csr::<CSR_TLBEHI>(entryhi);
-    write_csr::<CSR_TLBELO0>(entrylo0);
-    write_csr::<CSR_TLBELO1>(entrylo1);
-    tlb_fill();
+    fill_tlb_pair(pair_base);
     write_csr::<CSR_TLBEHI>(entryhi);
     tlb_search();
     let searched_tlbidx = read_csr::<CSR_TLBIDX>();
@@ -982,6 +1001,50 @@ fn inspect_early_tlb_fill_probe(early_root: &EarlyRootTableReport) -> EarlyTlbFi
         low_matches: read_entrylo0 == entrylo0,
         high_matches: read_entrylo1 == entrylo1,
     }
+}
+
+fn inspect_translation_probe(
+    early_root: &EarlyRootTableReport,
+    translation_ready: &TranslationEnableReadiness,
+    tlb_probe: &EarlyTlbFillProbeReport,
+) -> TranslationProbeReport {
+    let tlb_ready = tlb_probe.search_hit
+        && tlb_probe.read_pagesize == PAGE_SIZE_BITS
+        && tlb_probe.low_matches
+        && tlb_probe.high_matches;
+    let mut report = TranslationProbeReport {
+        attempted: false,
+        before_crmd: read_csr::<CSR_CRMD>(),
+        enabled_crmd: 0,
+        restored_crmd: 0,
+        pairs_filled: 0,
+        kernel_complete: early_root.kernel_complete,
+        tlb_ready,
+    };
+    if !translation_ready.prerequisites_met || !tlb_ready {
+        report.restored_crmd = report.before_crmd;
+        return report;
+    }
+
+    let pairs_filled = fill_kernel_tlb_pairs(early_root);
+    compiler_fence(Ordering::SeqCst);
+    write_csr::<CSR_CRMD>(translation_ready.target_crmd);
+    compiler_fence(Ordering::SeqCst);
+    let enabled_crmd = read_csr::<CSR_CRMD>();
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging pg-probe-live crmd={enabled_crmd:#x} pairs_filled={pairs_filled}\n"
+    ));
+    compiler_fence(Ordering::SeqCst);
+    write_csr::<CSR_CRMD>(report.before_crmd);
+    compiler_fence(Ordering::SeqCst);
+    let restored_crmd = read_csr::<CSR_CRMD>();
+    flush_tlb_all();
+
+    report.attempted = true;
+    report.enabled_crmd = enabled_crmd;
+    report.restored_crmd = restored_crmd;
+    report.pairs_filled = pairs_filled;
+    report
 }
 
 fn inspect_linux_compat_pte_report(
@@ -1110,6 +1173,32 @@ fn tlb_fill() {
     }
 }
 
+fn fill_kernel_tlb_pairs(early_root: &EarlyRootTableReport) -> usize {
+    if !early_root.kernel_complete {
+        return 0;
+    }
+    let start = early_root.kernel_start & TLB_ENTRYHI_VPPN_MASK;
+    let end = align_up(early_root.kernel_end, TLB_PAIR_SIZE);
+    let mut pairs = 0;
+    let mut pair_base = start;
+    while pair_base < end {
+        fill_tlb_pair(pair_base);
+        pairs += 1;
+        pair_base += TLB_PAIR_SIZE;
+    }
+    pairs
+}
+
+fn fill_tlb_pair(pair_base: usize) {
+    let entrylo0 = software_walk_leaf(pair_base).unwrap_or(0);
+    let entrylo1 = software_walk_leaf(pair_base + PAGE_SIZE).unwrap_or(0);
+    write_csr::<CSR_TLBIDX>(PAGE_SIZE_BITS << TLBIDX_PS_SHIFT);
+    write_csr::<CSR_TLBEHI>(pair_base & TLB_ENTRYHI_VPPN_MASK);
+    write_csr::<CSR_TLBELO0>(entrylo0);
+    write_csr::<CSR_TLBELO1>(entrylo1);
+    tlb_fill();
+}
+
 fn tlb_search() {
     unsafe {
         // SAFETY: `tlbsrch` searches using the current `TLBEHI`/`ASID` state
@@ -1214,6 +1303,10 @@ fn inspect_page_walk_layout(plan: PageWalkConfig) -> PageWalkLayoutReport {
 
 const fn field(value: usize, shift: usize, width: usize) -> usize {
     (value >> shift) & ((1usize << width) - 1)
+}
+
+const fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
 }
 
 fn inspect_early_walk_readiness() -> EarlyWalkReadiness {
