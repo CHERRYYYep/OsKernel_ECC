@@ -26,14 +26,12 @@ pub extern "C" fn rust_main_la() -> ! {
         loongarch64::platform::HIGH_MEMORY_BASE,
         loongarch64::platform::HIGH_MEMORY_SIZE,
     );
-    loop {
-        core::hint::spin_loop();
-    }
+    loongarch64::platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
+    loongarch64::platform::halt();
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+fn panic(info: &PanicInfo) -> ! {
+    loongarch64::platform::console_write_fmt(format_args!("[kernel-la] panic: {info}\n"));
+    loongarch64::platform::halt();
 }
