@@ -41,6 +41,10 @@ pub extern "C" fn rust_main_la() -> ! {
         loongarch64::platform::HIGH_MEMORY_SIZE,
     );
     loongarch64::platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
+    let _exit_hooks: (fn() -> !, fn() -> !) = (
+        loongarch64::platform::exit_success,
+        loongarch64::platform::exit_failure,
+    );
     loongarch64::platform::console_write_str("[kernel-la] clear_bss begin\n");
     clear_bss();
     loongarch64::platform::console_write_str("[kernel-la] clear_bss done\n");

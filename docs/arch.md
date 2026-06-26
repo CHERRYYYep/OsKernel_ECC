@@ -105,10 +105,11 @@ status:             Disabled
 页表 token，也不执行 TLB refill/flush。共享的 `MemorySet`、`PageTable`、RISC-V SV39
 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
-LoongArch64 timer/shutdown 当前仍是占位 platform 接口：`read_timer()` 返回固定 `0`，
-`set_timer()` 只打印 unsupported 日志，`shutdown()` 打印 unsupported 日志后 halt。QEMU
-`virt` 的真实 timer、interrupt controller 和退出设备尚未接入，验证时依赖 `timeout`
-结束模拟器。
+LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
+`CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer
+interrupt dispatch 或 scheduler tick，所以该能力只验证 platform CSR 访问，不代表已经支持
+抢占调度。QEMU `virt` 的退出设备尚未接入，`shutdown()`、`exit_success()` 和
+`exit_failure()` 仍会打印 unsupported 日志后 halt，验证时依赖 `timeout` 结束模拟器。
 
 ## Trap 与上下文切换
 

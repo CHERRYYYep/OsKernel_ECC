@@ -1,5 +1,6 @@
 //! LoongArch64 QEMU virt platform hooks.
 
+use core::arch::asm;
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -30,6 +31,10 @@ pub const HIGH_MEMORY_SIZE: usize = 0x3000_0000;
 const UART_THR: usize = 0;
 const UART_LSR: usize = 5;
 const UART_LSR_THRE: u8 = 1 << 5;
+const CSR_TCFG: usize = 0x41;
+const CSR_TICLR: usize = 0x44;
+const TCFG_ENABLE: usize = 1 << 0;
+const TCFG_INITVAL_SHIFT: usize = 2;
 
 struct Console;
 
@@ -66,18 +71,43 @@ pub fn console_write_fmt(args: fmt::Arguments<'_>) {
 }
 
 /// Read the current LoongArch64 timer value.
-///
-/// The early backend has not wired the QEMU virt timer yet, so this returns a
-/// stable placeholder and keeps the unsupported state explicit in logs.
 pub fn read_timer() -> usize {
-    0
+    let ticks: usize;
+    unsafe {
+        // SAFETY: `rdtime.d` reads the architectural stable counter and does
+        // not mutate memory or privilege state.
+        asm!("rdtime.d {ticks}, $r0", ticks = out(reg) ticks, options(nomem, nostack));
+    }
+    ticks
 }
 
 /// Program the next LoongArch64 timer interrupt.
 ///
-/// Timer interrupts are not enabled in the early backend yet.
-pub fn set_timer(_next: usize) {
-    console_write_str("[kernel-la] timer set unsupported\n");
+/// The early backend programs the per-CPU timer CSR but does not enable global
+/// interrupts or enter the scheduler yet.
+pub fn set_timer(next: usize) {
+    let now = read_timer();
+    let max_delta = usize::MAX >> TCFG_INITVAL_SHIFT;
+    let delta = next.saturating_sub(now).clamp(1, max_delta);
+    let config = (delta << TCFG_INITVAL_SHIFT) | TCFG_ENABLE;
+    unsafe {
+        // SAFETY: `CSR.TICLR` acknowledges a pending local timer interrupt,
+        // and `CSR.TCFG` programs the local timer. This early single-core path
+        // has not enabled interrupt dispatch yet, so only the local timer CSR
+        // state is changed.
+        asm!(
+            "csrwr {clear}, {ticlr}",
+            "csrwr {config}, {tcfg}",
+            clear = in(reg) 1usize,
+            ticlr = const CSR_TICLR,
+            config = in(reg) config,
+            tcfg = const CSR_TCFG,
+            options(nomem, nostack)
+        );
+    }
+    console_write_fmt(format_args!(
+        "[kernel-la] timer set next={next} delta={delta}\n"
+    ));
 }
 
 /// Shut down the LoongArch64 platform.
@@ -86,6 +116,22 @@ pub fn set_timer(_next: usize) {
 /// the limitation and halts.
 pub fn shutdown() -> ! {
     console_write_str("[kernel-la] shutdown unsupported; halt\n");
+    halt();
+}
+
+/// Exit QEMU with success if the platform supports it.
+///
+/// QEMU LoongArch64 `virt` exit MMIO is not wired in this backend yet.
+pub fn exit_success() -> ! {
+    console_write_str("[kernel-la] exit success unsupported; halt\n");
+    halt();
+}
+
+/// Exit QEMU with failure if the platform supports it.
+///
+/// QEMU LoongArch64 `virt` exit MMIO is not wired in this backend yet.
+pub fn exit_failure() -> ! {
+    console_write_str("[kernel-la] exit failure unsupported; halt\n");
     halt();
 }
 

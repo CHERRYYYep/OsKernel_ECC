@@ -171,6 +171,8 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] trap init done
 [kernel-la] paging status=Disabled
 [kernel-la] switch skeleton
+[kernel-la] timer ticks=<nonzero counter>
+[kernel-la] timer set next=<counter> delta=<delta>
 [kernel-la] shutdown unsupported; halt
 ```
 
