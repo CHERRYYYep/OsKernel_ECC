@@ -31,8 +31,13 @@ pub const HIGH_MEMORY_SIZE: usize = 0x3000_0000;
 const UART_THR: usize = 0;
 const UART_LSR: usize = 5;
 const UART_LSR_THRE: u8 = 1 << 5;
+const CSR_CRMD: usize = 0x0;
 const CSR_TCFG: usize = 0x41;
 const CSR_TICLR: usize = 0x44;
+const CRMD_PG: usize = 1 << 4;
+const DMW_PABITS: usize = 48;
+const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
+const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
 const TCFG_ENABLE: usize = 1 << 0;
 const TCFG_INITVAL_SHIFT: usize = 2;
 
@@ -146,12 +151,31 @@ unsafe fn read_uart(offset: usize) -> u8 {
     // SAFETY: The caller guarantees `offset` selects a byte-wide register in
     // the QEMU `virt` ns16550a UART MMIO window. Volatile is required because
     // device registers are not normal memory.
-    unsafe { read_volatile((UART_BASE + offset) as *const u8) }
+    unsafe { read_volatile(uart_register_addr(offset) as *const u8) }
 }
 
 unsafe fn write_uart(offset: usize, value: u8) {
     // SAFETY: The caller guarantees `offset` selects a byte-wide register in
     // the QEMU `virt` ns16550a UART MMIO window. Volatile is required because
     // device registers are not normal memory.
-    unsafe { write_volatile((UART_BASE + offset) as *mut u8, value) };
+    unsafe { write_volatile(uart_register_addr(offset) as *mut u8, value) };
+}
+
+fn uart_register_addr(offset: usize) -> usize {
+    let physical = UART_BASE + offset;
+    if paging_enabled() {
+        DMW0_BASE | (physical & PA_MASK)
+    } else {
+        physical
+    }
+}
+
+fn paging_enabled() -> bool {
+    let crmd: usize;
+    unsafe {
+        // SAFETY: `CSR.CRMD` is readable in kernel privilege. The read only
+        // snapshots processor state and does not access Rust-managed memory.
+        asm!("csrrd {crmd}, {csr}", crmd = out(reg) crmd, csr = const CSR_CRMD, options(nomem, nostack));
+    }
+    crmd & CRMD_PG != 0
 }

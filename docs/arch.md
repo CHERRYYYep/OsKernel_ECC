@@ -129,9 +129,12 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 直接命中 DMW 段、未来可使用的 DMW alias，以及 early table entry 的 raw flags。日志还会集中报告
 `translation-ready` 条件，包括计划的 `CRMD` 目标值、root CSR 是否指向 early root、page-walk CSR
 是否读回匹配、DMW 是否已配置、`EENTRY` 是否仍指向当前 trap entry，以及 trap/report/check 路径是否
-都能被 early root table 软件 walk 覆盖。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译；
-直接在该点写入目标 `CRMD` 的实验会停在 `translation-ready` 日志之后，未返回后续 UART 输出，也未进入
-当前 fatal trap 日志，因此下一步需要继续排查硬件 page-walk/PTE layout 条件，而不能直接提交 PG enable。
+都能被 early root table 软件 walk 覆盖。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译。
+QEMU LoongArch64 CPU 的 `CPUCFG2.PTW=false`、`CPUCFG2.LSPW=true`，因此后续不能依赖硬件 page table
+walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refill 路径。`CSR.TLBRENTRY` 已能指向
+`loongarch_trap_entry` 的 cached DMW alias，启动日志会报告 `alias_match` 和 `tlbr_walk`，用于确认 refill
+入口自身不依赖尚未填入 TLB 的 translated mapping。LoongArch64 early UART 会在 `CSR.CRMD.PG` 打开后自动
+使用 `DMWIN0` uncached alias 访问 UART MMIO，避免分页启用后的诊断输出再次依赖低地址翻译。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
