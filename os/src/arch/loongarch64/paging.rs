@@ -340,6 +340,7 @@ static mut LOONGARCH_TLB_REFILL_COUNT: usize = 0;
 #[no_mangle]
 static mut LOONGARCH_TLB_REFILL_BADV: usize = 0;
 
+#[no_mangle]
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
         entries: [0; PTE_COUNT],
@@ -513,6 +514,21 @@ pub fn build_early_root_table() -> EarlyRootTableReport {
         link_table(EARLY_SHARED_L1, uart_indexes[1], EARLY_UART_L2);
         link_table(EARLY_UART_L2, uart_indexes[2], EARLY_UART_L3);
         write_entry(EARLY_UART_L3, uart_indexes[3], uart_leaf);
+        if uart_indexes[3] + 1 < PTE_COUNT {
+            write_entry(
+                EARLY_UART_L3,
+                uart_indexes[3] + 1,
+                raw_pte_bits(
+                    (platform::UART_BASE >> PAGE_SIZE_BITS) + 1,
+                    PTE_FLAG_VALID
+                        | PTE_FLAG_DIRTY
+                        | PTE_FLAG_GLOBAL
+                        | PTE_PLV_KERNEL
+                        | PTE_MAT_WEAK_ORDERED_UNCACHED
+                        | PTE_FLAG_NO_EXECUTE,
+                ),
+            );
+        }
     }
     let kernel_first_leaf = if kernel_complete {
         pte_bits(kernel_start_ppn, kernel_flags)

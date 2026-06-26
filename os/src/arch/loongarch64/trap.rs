@@ -16,6 +16,9 @@ const CSR_TLBELO1: usize = 0x13;
 const CSR_ASID: usize = 0x18;
 const CSR_PGD: usize = 0x1b;
 const CSR_TLBRENTRY: usize = 0x88;
+const CSR_TLBRELO0: usize = 0x8c;
+const CSR_TLBRELO1: usize = 0x8d;
+const CSR_TLBREHI: usize = 0x8e;
 const DMW_PABITS: usize = 48;
 const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
 const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
@@ -78,6 +81,10 @@ extern "C" fn loongarch_trap_handler(estat: usize, era: usize, badv: usize) -> !
         "[kernel-la] trap tlb tlbidx={:#x} tlbehi={:#x} tlbelo0={:#x} tlbelo1={:#x}\n",
         snapshot.tlbidx, snapshot.tlbehi, snapshot.tlbelo0, snapshot.tlbelo1
     ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] trap tlbr ehi={:#x} elo0={:#x} elo1={:#x}\n",
+        snapshot.tlbrehi, snapshot.tlbrelo0, snapshot.tlbrelo1
+    ));
     platform::halt();
 }
 
@@ -93,6 +100,9 @@ struct TrapSnapshot {
     tlbehi: usize,
     tlbelo0: usize,
     tlbelo1: usize,
+    tlbrehi: usize,
+    tlbrelo0: usize,
+    tlbrelo1: usize,
 }
 
 impl TrapSnapshot {
@@ -108,6 +118,9 @@ impl TrapSnapshot {
             tlbehi: read_csr::<CSR_TLBEHI>(),
             tlbelo0: read_csr::<CSR_TLBELO0>(),
             tlbelo1: read_csr::<CSR_TLBELO1>(),
+            tlbrehi: read_csr::<CSR_TLBREHI>(),
+            tlbrelo0: read_csr::<CSR_TLBRELO0>(),
+            tlbrelo1: read_csr::<CSR_TLBRELO1>(),
         }
     }
 }
