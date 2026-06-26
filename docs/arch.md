@@ -111,11 +111,14 @@ LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `
 
 该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
 `CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于
-4 KiB、4 级页表的 page-walk 控制值。当前仍不分配真实 LoongArch 根页表、不安装内核映射、
-不写入 `CSR.PGDL`/`CSR.PGDH` 或页表遍历控制 CSR，也不启用地址翻译。`activate_token()`
-只校验并记录未来地址空间切换边界后执行本地 `invtlb`，不能代表 LoongArch 已经完成 paging
-接入。共享的 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma`
-路径保持不变。
+4 KiB、4 级页表的 page-walk 控制值。early 启动路径还会在私有、页对齐的静态存储中构造一份
+可检查的 LoongArch 根页表样本，当前只映射 kernel base 和 UART MMIO 两个页面，用于验证 root
+token、VPN index 和 PTE flag 编码边界。
+
+当前仍不把这份 early root table 写入 `CSR.PGDL`/`CSR.PGDH`，不写页表遍历控制 CSR，也不启用
+地址翻译。该 root table 只是下一步接入 `mm::init` 前的构造自检，不代表 LoongArch 已经完成
+paging 接入。`activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
+`MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
 `CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer

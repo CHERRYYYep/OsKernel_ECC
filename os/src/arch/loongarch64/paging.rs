@@ -7,6 +7,7 @@
 
 use super::platform;
 use core::arch::asm;
+use core::ptr::{addr_of_mut, write_bytes};
 
 /// Page size used by the LoongArch64 paging backend.
 pub const PAGE_SIZE: usize = 4096;
@@ -130,6 +131,28 @@ const PWCTL1_PTW_SHIFT: usize = 24;
 const PAGE_WALK_WIDTH: usize = 9;
 const PAGE_WALK_PTEW_64BIT: usize = 1;
 const PAGE_WALK_PTW_64BIT: usize = 1;
+const EARLY_TABLE_COUNT: usize = 6;
+const EARLY_TABLE_ROOT: usize = 0;
+const EARLY_SHARED_L1: usize = 1;
+const EARLY_KERNEL_L2: usize = 2;
+const EARLY_KERNEL_L3: usize = 3;
+const EARLY_UART_L2: usize = 4;
+const EARLY_UART_L3: usize = 5;
+const GENERIC_FLAG_V: usize = 1 << 0;
+const GENERIC_FLAG_R: usize = 1 << 1;
+const GENERIC_FLAG_W: usize = 1 << 2;
+const GENERIC_FLAG_X: usize = 1 << 3;
+
+#[repr(align(4096))]
+struct EarlyPageTablePage {
+    entries: [usize; PTE_COUNT],
+}
+
+static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
+    EarlyPageTablePage {
+        entries: [0; PTE_COUNT],
+    }
+}; EARLY_TABLE_COUNT];
 
 /// Current LoongArch64 paging state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +199,23 @@ pub struct PageWalkConfig {
     pub rvacfg: usize,
 }
 
+/// Snapshot of the early LoongArch64 root table built for paging bring-up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EarlyRootTableReport {
+    /// Physical page number of the early root table.
+    pub root_ppn: usize,
+    /// Future token derived from the early root table.
+    pub token: usize,
+    /// Kernel sample virtual page indexes.
+    pub kernel_indexes: [usize; PAGE_TABLE_LEVELS],
+    /// Kernel sample leaf PTE bits.
+    pub kernel_leaf: usize,
+    /// UART sample virtual page indexes.
+    pub uart_indexes: [usize; PAGE_TABLE_LEVELS],
+    /// UART sample leaf PTE bits.
+    pub uart_leaf: usize,
+}
+
 /// Return the current LoongArch64 paging state.
 pub fn status() -> PagingStatus {
     let crmd = read_csr::<CSR_CRMD>();
@@ -218,6 +258,51 @@ pub const fn planned_page_walk_config() -> PageWalkConfig {
             | (PAGE_WALK_PTW_64BIT << PWCTL1_PTW_SHIFT),
         stlbpgsize: PAGE_SIZE_BITS,
         rvacfg: 0,
+    }
+}
+
+/// Build a minimal early root table for the current kernel and UART pages.
+///
+/// The table is a construction and inspection target only. The current
+/// LoongArch64 path does not install it into `CSR.PGDL`/`CSR.PGDH` and does
+/// not enable translated addressing.
+pub fn build_early_root_table() -> EarlyRootTableReport {
+    let root_ppn = early_table_ppn(EARLY_TABLE_ROOT);
+    let kernel_indexes = vpn_indexes(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
+    let kernel_leaf = pte_bits(
+        platform::KERNEL_BASE >> PAGE_SIZE_BITS,
+        GENERIC_FLAG_V | GENERIC_FLAG_R | GENERIC_FLAG_W | GENERIC_FLAG_X,
+    );
+    let uart_indexes = vpn_indexes(platform::UART_BASE >> PAGE_SIZE_BITS);
+    let uart_leaf = raw_pte_bits(
+        platform::UART_BASE >> PAGE_SIZE_BITS,
+        PTE_FLAG_VALID
+            | PTE_FLAG_DIRTY
+            | PTE_FLAG_GLOBAL
+            | PTE_PLV_KERNEL
+            | PTE_MAT_WEAK_ORDERED_UNCACHED
+            | PTE_FLAG_NO_EXECUTE,
+    );
+    unsafe {
+        // SAFETY: `EARLY_PAGE_TABLES` is private to the single-core early
+        // LoongArch64 path. This function runs after `.bss` is cleared and
+        // before any paging hardware consumes these tables.
+        clear_early_tables();
+        link_table(EARLY_TABLE_ROOT, kernel_indexes[0], EARLY_SHARED_L1);
+        link_table(EARLY_SHARED_L1, kernel_indexes[1], EARLY_KERNEL_L2);
+        link_table(EARLY_KERNEL_L2, kernel_indexes[2], EARLY_KERNEL_L3);
+        write_entry(EARLY_KERNEL_L3, kernel_indexes[3], kernel_leaf);
+        link_table(EARLY_SHARED_L1, uart_indexes[1], EARLY_UART_L2);
+        link_table(EARLY_UART_L2, uart_indexes[2], EARLY_UART_L3);
+        write_entry(EARLY_UART_L3, uart_indexes[3], uart_leaf);
+    }
+    EarlyRootTableReport {
+        root_ppn,
+        token: make_token(root_ppn),
+        kernel_indexes,
+        kernel_leaf,
+        uart_indexes,
+        uart_leaf,
     }
 }
 
@@ -359,6 +444,7 @@ pub fn report_status() {
     let status = status();
     let registers = read_registers();
     let plan = planned_page_walk_config();
+    let early_root = build_early_root_table();
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
@@ -425,6 +511,17 @@ pub fn report_status() {
         plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging early root_ppn={:#x} token={:#x} kernel_idx={:?} kernel_leaf={:#x} kernel_flags={:#x} uart_idx={:?} uart_leaf={:#x} uart_flags={:#x}\n",
+        early_root.root_ppn,
+        early_root.token,
+        early_root.kernel_indexes,
+        early_root.kernel_leaf,
+        pte_flags(early_root.kernel_leaf),
+        early_root.uart_indexes,
+        early_root.uart_leaf,
+        pte_flags(early_root.uart_leaf)
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -447,4 +544,50 @@ fn read_csr<const CSR: usize>() -> usize {
         asm!("csrrd {value}, {csr}", value = out(reg) value, csr = const CSR, options(nomem, nostack));
     }
     value
+}
+
+fn early_table_ppn(index: usize) -> usize {
+    early_table_addr(index) >> PAGE_SIZE_BITS
+}
+
+fn early_table_addr(index: usize) -> usize {
+    unsafe {
+        // SAFETY: `index` is selected from the private early page-table page
+        // constants in this module and is below `EARLY_TABLE_COUNT`.
+        let base = addr_of_mut!(EARLY_PAGE_TABLES) as *mut EarlyPageTablePage;
+        base.add(index) as usize
+    }
+}
+
+unsafe fn clear_early_tables() {
+    // SAFETY: The caller has exclusive early-boot access to the static table
+    // storage. `write_bytes` clears exactly the allocated table array.
+    unsafe {
+        write_bytes(
+            addr_of_mut!(EARLY_PAGE_TABLES) as *mut u8,
+            0,
+            core::mem::size_of::<[EarlyPageTablePage; EARLY_TABLE_COUNT]>(),
+        );
+    }
+}
+
+unsafe fn link_table(parent: usize, index: usize, child: usize) {
+    // SAFETY: The caller passes valid private table indexes and a VPN index
+    // produced by `vpn_indexes`, so the selected entry is within bounds.
+    unsafe {
+        write_entry(
+            parent,
+            index,
+            pte_bits(early_table_ppn(child), GENERIC_FLAG_V),
+        );
+    }
+}
+
+unsafe fn write_entry(table: usize, index: usize, value: usize) {
+    // SAFETY: The caller ensures `table < EARLY_TABLE_COUNT` and
+    // `index < PTE_COUNT`. All accesses target the private early table array.
+    unsafe {
+        let base = addr_of_mut!(EARLY_PAGE_TABLES) as *mut EarlyPageTablePage;
+        (*base.add(table)).entries[index] = value;
+    }
 }
