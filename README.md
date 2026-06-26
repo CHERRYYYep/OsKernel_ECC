@@ -12,15 +12,15 @@ OsKernel_ECC 是一个使用 Rust 编写的 RISC-V 64 位教学型操作系统�
 
 - 根目录 `Makefile` 是最终评测入口，`make all` 会构建 release 内核并生成 `kernel-rv` 与 `kernel-la`。
 - 默认 target 为 `riscv64gc-unknown-none-elf`，链接脚本为 `os/src/linker.ld`。
-- 当前真实支持的内核架构只有 RISC-V 64。`kernel-la` 只是为了满足评测产物命名要求而复制出的兼容文件，内容仍是同一个 RISC-V ELF，不表示已经支持 LoongArch。
+- 当前完整评测路径仍只有 RISC-V 64。`kernel-la` 已预留为独立 LoongArch64 构建产物，但现阶段只包含极早期入口骨架，不表示已经支持 LoongArch 用户态或评测路径。
 - `make run` 会使用 QEMU `virt` 机器启动内核，并默认挂载根目录下的 `sdcard-rv.img`。当前 `Makefile` 的运行目标会设置 `OSKERNEL_RUN_SHELL=1`，因此 `make run` 进入 `/musl/busybox sh -i` 交互 shell。
 - 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL`，产出的 `target/riscv64gc-unknown-none-elf/release/os`、`kernel-rv` 和 `kernel-la` 会进入自动 judge 流程。
 
 ### 架构边界
 
-仓库已经建立 `os/src/arch/` 抽象层骨架，当前只有 `riscv64` 后端。上层代码通过 `arch::platform`、`arch::riscv64::trap`、`arch::riscv64::switch` 和 `arch::riscv64::paging` 访问已隔离的 RISC-V/QEMU/OpenSBI/SV39 入口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export，避免一次性改变既有 public API。
+仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小 `loongarch64` 构建后端。上层 RISC-V 代码通过 `arch::platform`、`arch::riscv64::trap`、`arch::riscv64::switch` 和 `arch::riscv64::paging` 访问已隔离的 RISC-V/QEMU/OpenSBI/SV39 入口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export，避免一次性改变既有 public API。
 
-新增第二架构时，必须补齐真实 target、linker script、entry asm、trap entry/return、context switch、页表实现、timer/console/shutdown、MMIO/driver、QEMU 或模拟器启动命令，以及 ABI 验证。当前没有 LoongArch kernel、LoongArch 用户态 ELF 加载 ABI 或 LoongArch QEMU 启动路径。
+继续完善 LoongArch 时，必须补齐 trap entry/return、context switch、页表实现、timer/console/shutdown、MMIO/driver、QEMU 启动验证，以及 ABI 验证。当前没有 LoongArch 用户态 ELF 加载 ABI 或 LoongArch 评测路径。
 
 ### 用户态程序运行
 

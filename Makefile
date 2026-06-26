@@ -6,16 +6,17 @@ ROOT_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 OS_DIR := $(ROOT_DIR)os
 RV_ARCH := rv
 RV_TARGET := riscv64gc-unknown-none-elf
+LA_ARCH := la
+LA_TARGET := loongarch64-unknown-none
 TARGET := $(RV_TARGET)
 MODE := release
 KERNEL_RV_ELF := $(ROOT_DIR)target/$(RV_TARGET)/$(MODE)/os
+KERNEL_LA_ELF := $(ROOT_DIR)target/$(LA_TARGET)/$(MODE)/kernel-la
 KERNEL_RV := $(ROOT_DIR)kernel-$(RV_ARCH)
-# Compatibility artifact required by the judge name contract.
-# This is still the RISC-V ELF today, not a LoongArch kernel.
-KERNEL_LA_COMPAT := $(ROOT_DIR)kernel-la
+KERNEL_LA := $(ROOT_DIR)kernel-$(LA_ARCH)
 KERNEL_ELF := $(KERNEL_RV_ELF)
-KERNEL_LA := $(KERNEL_LA_COMPAT)
 LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
+LA_LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker-loongarch64.ld
 RUN_TARGET_DIR ?= /tmp/osk-ecc-run-target
 RUN_KERNEL_ELF := $(RUN_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 RUN_KERNEL_RV ?= /tmp/osk-ecc-run-kernel-rv
@@ -28,28 +29,46 @@ RUSTC ?= rustc
 export CARGO_BUILD_TARGET := $(TARGET)
 export CARGO_TARGET_DIR := $(ROOT_DIR)target
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
+export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel kernel-rv kernel-la disk-img-optional run-kernel-rv run clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run-kernel-rv run clean
 
 all: kernel-rv kernel-la disk-img-optional
 
 build: kernel
 
-kernel:
+kernel: build-rv
+
+build-rv:
 	@echo Platform: qemu
-	@RUSTC='$(RUSTC)' $(CARGO) build \
+	@RUSTC='$(RUSTC)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
 		--manifest-path $(OS_DIR)/Cargo.toml \
+		--bin os \
 		--release \
 		--locked
 
-kernel-rv: kernel
+build-la:
+	@echo Platform: loongarch64-qemu
+	@RUSTC='$(RUSTC)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(CARGO) build \
+		-Zbuild-std=core,alloc,compiler_builtins \
+		--manifest-path $(OS_DIR)/Cargo.toml \
+		--bin kernel-la \
+		--release \
+		--locked
+
+kernel-rv: build-rv
 	@rm -f $(KERNEL_RV)
 	@cp $(KERNEL_RV_ELF) $(KERNEL_RV)
 
-kernel-la: kernel
-	@echo "kernel-la: compatibility artifact copied from RISC-V build"
-	@rm -f $(KERNEL_LA_COMPAT)
-	@cp $(KERNEL_RV_ELF) $(KERNEL_LA_COMPAT)
+kernel-la: build-la
+	@rm -f $(KERNEL_LA)
+	@cp $(KERNEL_LA_ELF) $(KERNEL_LA)
 
 disk-img-optional:
 	@if [ -e "$(ROOT_DIR)disk.img" ]; then \

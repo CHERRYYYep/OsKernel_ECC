@@ -9,8 +9,9 @@ riscv64gc-unknown-none-elf
 ```
 
 运行环境为 QEMU `virt` machine，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
-仓库已经建立 `os/src/arch/` 抽象层骨架，但当前只有 `riscv64` 后端，不包含真实的
-LoongArch 或其他第二架构实现。
+仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小
+`loongarch64` 构建后端。LoongArch64 现阶段只包含 linker script、entry 汇编占位、
+QEMU virt 基础常量和早期空转入口，不包含 trap、分页、用户态或评测路径。
 
 ## 架构抽象层边界
 
@@ -28,9 +29,9 @@ LoongArch 或其他第二架构实现。
 
 ## 构建产物
 
-根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。当前真实支持的内核仍只有
-RISC-V 64；`kernel-la` 是为了满足评测产物命名要求而复制出的兼容文件，内容仍是同一个
-RISC-V ELF，不表示已经支持 LoongArch。
+根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。`kernel-rv` 是完整 RISC-V 64
+评测内核；`kernel-la` 走独立 `loongarch64-unknown-none` 构建路径，当前只表示
+LoongArch64 早期启动骨架，不表示已经支持 LoongArch 用户态或 LTP。
 
 ## 地址空间
 
@@ -117,4 +118,4 @@ a0: return value
 10. QEMU 或目标模拟器启动命令、BIOS/firmware 配置、磁盘镜像挂载方式。
 11. 用户态 ELF machine、syscall ABI、参数寄存器、返回值和错误码约定验证。
 
-在这些内容完成前，`kernel-la` 不应被描述为真实 LoongArch 内核。
+在这些内容完成前，`kernel-la` 不应被描述为具备完整 LoongArch 内核能力。
