@@ -107,7 +107,9 @@ status:             Disabled
 `os/src/arch/loongarch64/paging.rs` 当前提供 LA64 4 KiB 页的地址 mask、sign extension、
 4 级 VPN index 分解、PTE PPN 编码、root token 编码和本地 TLB flush 边界。PTE 准备层使用
 LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `RPLV`；普通 RAM
-默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。
+默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。中间 page-table entry 与 leaf
+mapping 分开编码：table entry 只记录下级页表 PPN 和 `V`，leaf entry 才记录权限、缓存属性和
+`NR`/`NX`。
 
 该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
 `CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于
@@ -124,9 +126,10 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 和各级 `DIRBASE/DIRWIDTH` 是否覆盖完整 36-bit VPN，并确认 64-bit PTE/table width 与当前软件构造的
 4 KiB、512-entry、4 级表一致。启动日志还会用软件 walk 检查 early root table 是否覆盖 `_start`、
 `loongarch_trap_entry`、boot stack、early page table storage 和 UART MMIO，并报告当前链接地址是否
-直接命中 DMW 段以及未来可使用的 DMW alias。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址
-翻译；这些 CSR 写入、layout 解码和 readiness 检查只是下一步启用 translated addressing 和接入
-`mm::init` 前的硬件配置自检，不代表 LoongArch 已经完成共享 `mm::init`、用户页表或地址空间切换接入。
+直接命中 DMW 段、未来可使用的 DMW alias，以及 early table entry 的 raw flags。当前仍不修改
+`CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译；这些 CSR 写入、layout 解码和 readiness 检查只是
+下一步启用 translated addressing 和接入 `mm::init` 前的硬件配置自检，不代表 LoongArch 已经完成
+共享 `mm::init`、用户页表或地址空间切换接入。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 

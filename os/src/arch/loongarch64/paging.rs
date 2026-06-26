@@ -178,6 +178,9 @@ struct EarlyWalkReadiness {
     uart_current_dmw: bool,
     kernel_dmw_alias: usize,
     uart_dmw_alias: usize,
+    root_table_entry: usize,
+    l1_table_entry: usize,
+    l2_table_entry: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -434,6 +437,14 @@ const fn raw_pte_bits(ppn: usize, flags: usize) -> usize {
     ((ppn & PTE_PPN_MASK) << PTE_PPN_SHIFT) | flags
 }
 
+const fn raw_pte_flags(bits: usize) -> usize {
+    bits & !(PTE_PPN_MASK << PTE_PPN_SHIFT)
+}
+
+const fn table_pte_bits(ppn: usize) -> usize {
+    raw_pte_bits(ppn, PTE_FLAG_VALID)
+}
+
 /// Extract generic page-table flags from raw LoongArch64 PTE bits.
 pub const fn pte_flags(bits: usize) -> u8 {
     let mut flags = 0u8;
@@ -650,7 +661,7 @@ pub fn report_status() {
         pte_flags(early_root.uart_leaf)
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging readiness kernel_walk={} trap_walk={} stack_walk={} table_walk={} uart_walk={} kernel_dmw_current={} uart_dmw_current={} kernel_dmw_alias={:#x} uart_dmw_alias={:#x}\n",
+        "[kernel-la] paging readiness kernel_walk={} trap_walk={} stack_walk={} table_walk={} uart_walk={} kernel_dmw_current={} uart_dmw_current={} kernel_dmw_alias={:#x} uart_dmw_alias={:#x} table_entries=({:#x},{:#x},{:#x}) table_raw_flags=({:#x},{:#x},{:#x})\n",
         readiness.kernel_entry.is_some(),
         readiness.trap_entry.is_some(),
         readiness.boot_stack_entry.is_some(),
@@ -659,7 +670,13 @@ pub fn report_status() {
         readiness.kernel_current_dmw,
         readiness.uart_current_dmw,
         readiness.kernel_dmw_alias,
-        readiness.uart_dmw_alias
+        readiness.uart_dmw_alias,
+        readiness.root_table_entry,
+        readiness.l1_table_entry,
+        readiness.l2_table_entry,
+        raw_pte_flags(readiness.root_table_entry),
+        raw_pte_flags(readiness.l1_table_entry),
+        raw_pte_flags(readiness.l2_table_entry)
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
@@ -798,6 +815,7 @@ fn inspect_early_walk_readiness() -> EarlyWalkReadiness {
     let early_table = early_table_addr(EARLY_TABLE_ROOT);
     let kernel_dmw_alias = DMW1_BASE | mask_phys_addr(kernel_entry);
     let uart_dmw_alias = DMW0_BASE | mask_phys_addr(platform::UART_BASE);
+    let kernel_indexes = vpn_indexes(kernel_entry >> PAGE_SIZE_BITS);
     EarlyWalkReadiness {
         kernel_entry: software_walk_leaf(kernel_entry),
         trap_entry: software_walk_leaf(trap_entry),
@@ -808,6 +826,9 @@ fn inspect_early_walk_readiness() -> EarlyWalkReadiness {
         uart_current_dmw: dmw_matches_current_address(platform::UART_BASE, planned_dmwin0()),
         kernel_dmw_alias,
         uart_dmw_alias,
+        root_table_entry: early_table_entry(EARLY_TABLE_ROOT, kernel_indexes[0]),
+        l1_table_entry: early_table_entry(EARLY_SHARED_L1, kernel_indexes[1]),
+        l2_table_entry: early_table_entry(EARLY_KERNEL_L2, kernel_indexes[2]),
     }
 }
 
@@ -883,11 +904,7 @@ unsafe fn link_table(parent: usize, index: usize, child: usize) {
     // SAFETY: The caller passes valid private table indexes and a VPN index
     // produced by `vpn_indexes`, so the selected entry is within bounds.
     unsafe {
-        write_entry(
-            parent,
-            index,
-            pte_bits(early_table_ppn(child), GENERIC_FLAG_V),
-        );
+        write_entry(parent, index, table_pte_bits(early_table_ppn(child)));
     }
 }
 
