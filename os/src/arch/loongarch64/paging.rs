@@ -115,6 +115,7 @@ pub const CSR_DMWIN0: usize = 0x180;
 /// CSR number for direct mapped window 1.
 pub const CSR_DMWIN1: usize = 0x181;
 
+const CSR_EENTRY: usize = 0xc;
 const CRMD_PG: usize = 1 << 4;
 const CRMD_DA: usize = 1 << 3;
 const DMW_PABITS: usize = 48;
@@ -193,6 +194,22 @@ struct PageWalkLayoutReport {
     page_table_width_64: bool,
     covers_vpn: bool,
     matches_software_walk: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TranslationEnableReadiness {
+    current_crmd: usize,
+    target_crmd: usize,
+    eentry: usize,
+    root_addr: usize,
+    root_match: bool,
+    csr_match: bool,
+    dmw_match: bool,
+    eentry_match: bool,
+    eentry_walk: bool,
+    report_walk: bool,
+    enable_check_walk: bool,
+    prerequisites_met: bool,
 }
 
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
@@ -545,6 +562,14 @@ pub fn report_status() {
     let readiness = inspect_early_walk_readiness();
     let walk_layout = inspect_page_walk_layout(plan);
     let after = read_registers();
+    let translation_ready = inspect_translation_enable_readiness(
+        &early_root,
+        install,
+        plan,
+        &readiness,
+        walk_layout,
+        after,
+    );
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
@@ -679,6 +704,21 @@ pub fn report_status() {
         raw_pte_flags(readiness.l2_table_entry)
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging translation-ready prerequisites={} current_crmd={:#x} target_crmd={:#x} root={:#x} root_match={} csr_match={} dmw_match={} eentry={:#x} eentry_match={} eentry_walk={} report_walk={} enable_check_walk={}\n",
+        translation_ready.prerequisites_met,
+        translation_ready.current_crmd,
+        translation_ready.target_crmd,
+        translation_ready.root_addr,
+        translation_ready.root_match,
+        translation_ready.csr_match,
+        translation_ready.dmw_match,
+        translation_ready.eentry,
+        translation_ready.eentry_match,
+        translation_ready.eentry_walk,
+        translation_ready.report_walk,
+        translation_ready.enable_check_walk
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -690,6 +730,62 @@ pub fn report_status() {
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging hooks flush={flush_addr:#x} activate={activate_addr:#x}\n"
     ));
+}
+
+fn inspect_translation_enable_readiness(
+    early_root: &EarlyRootTableReport,
+    install: EarlyPageWalkInstall,
+    plan: PageWalkConfig,
+    readiness: &EarlyWalkReadiness,
+    walk_layout: PageWalkLayoutReport,
+    after: PagingRegisters,
+) -> TranslationEnableReadiness {
+    extern "C" {
+        fn loongarch_trap_entry();
+    }
+    let root_addr = early_root.root_ppn << PAGE_SIZE_BITS;
+    let eentry = read_csr::<CSR_EENTRY>();
+    let root_match = install.installed && after.pgdl == root_addr && after.pgdh == root_addr;
+    let csr_match = after.pwctl0 == plan.pwctl0
+        && after.pwctl1 == plan.pwctl1
+        && after.stlbpgsize == plan.stlbpgsize
+        && after.rvacfg == plan.rvacfg;
+    let dmw_match = after.dmwin0 == planned_dmwin0() && after.dmwin1 == planned_dmwin1();
+    let eentry_match = eentry == loongarch_trap_entry as *const () as usize;
+    let eentry_walk = software_walk_leaf(eentry).is_some();
+    let report_walk = software_walk_leaf(report_status as *const () as usize).is_some();
+    let enable_check_walk =
+        software_walk_leaf(inspect_translation_enable_readiness as *const () as usize).is_some();
+    let target_crmd = (after.crmd | CRMD_PG) & !CRMD_DA;
+    let prerequisites_met = early_root.kernel_complete
+        && walk_layout.matches_software_walk
+        && root_match
+        && csr_match
+        && dmw_match
+        && eentry_match
+        && eentry_walk
+        && report_walk
+        && enable_check_walk
+        && readiness.kernel_entry.is_some()
+        && readiness.trap_entry.is_some()
+        && readiness.boot_stack_entry.is_some()
+        && readiness.early_table_entry.is_some()
+        && readiness.uart_entry.is_some()
+        && after.crmd & CRMD_PG == 0;
+    TranslationEnableReadiness {
+        current_crmd: after.crmd,
+        target_crmd,
+        eentry,
+        root_addr,
+        root_match,
+        csr_match,
+        dmw_match,
+        eentry_match,
+        eentry_walk,
+        report_walk,
+        enable_check_walk,
+        prerequisites_met,
+    }
 }
 
 fn read_csr<const CSR: usize>() -> usize {
