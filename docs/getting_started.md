@@ -8,7 +8,7 @@
 riscv64gc-unknown-none-elf
 ```
 
-构建和运行通常需要以下工具：
+构建和运行 RISC-V 评测路径通常需要以下工具：
 
 1. Rust toolchain，支持 `riscv64gc-unknown-none-elf` target。
 2. `cargo`、`make`。
@@ -18,6 +18,10 @@ riscv64gc-unknown-none-elf
 
 内核 crate 使用 `#![no_std]` 和 `#![no_main]`，不能依赖宿主 Linux 用户态标准库。构建目标和 rustflags 由根目录 `Makefile` 与 `os/.cargo/config.toml` 指定。
 
+LoongArch64 早期启动路径还需要 `loongarch64-unknown-none` Rust target 的 build-std 支持、
+`rust-lld`、`llvm-objcopy` 和 `qemu-system-loongarch64`。当前 LoongArch64 只支持启动到
+early halt，不支持用户态程序或 LTP。
+
 ## 构建内核
 
 根目录 `Makefile` 是评测入口。推荐直接执行：
@@ -26,7 +30,7 @@ riscv64gc-unknown-none-elf
 make all
 ```
 
-该命令会执行：
+该命令会分别构建 RISC-V 和 LoongArch64 内核产物。RISC-V 构建等价执行：
 
 ```bash
 cargo build --manifest-path os/Cargo.toml --release --locked
@@ -40,6 +44,9 @@ CARGO_TARGET_DIR=<repo>/target
 CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS=-Cforce-frame-pointers=yes -Clink-arg=-T<repo>/os/src/linker.ld
 ```
 
+LoongArch64 构建使用 `loongarch64-unknown-none`、`-Zbuild-std=core,alloc,compiler_builtins`
+和 `os/src/linker-loongarch64.ld`。
+
 构建产物：
 
 ```text
@@ -48,7 +55,7 @@ kernel-rv
 kernel-la
 ```
 
-`kernel-rv` 与 `kernel-la` 当前都由同一个 RISC-V ELF 内核复制得到，用于满足评测入口的产物命名要求。
+`kernel-rv` 是完整 RISC-V 64 评测内核；`kernel-la` 是独立构建的 LoongArch64 ELF，只支持早期启动日志。
 
 ## 运行交互 shell
 
@@ -120,3 +127,36 @@ timeout 120s qemu-system-riscv64 \
   -netdev user,id=net \
   -rtc base=utc
 ```
+
+## LoongArch64 早期启动
+
+构建 `kernel-la`：
+
+```bash
+make kernel-la
+```
+
+短超时启动：
+
+```bash
+timeout 8s qemu-system-loongarch64 \
+  -machine virt \
+  -kernel kernel-la \
+  -m 1G \
+  -nographic \
+  -no-reboot
+```
+
+当前预期输出包含：
+
+```text
+[kernel-la] Hello from LoongArch64
+[kernel-la] clear_bss done
+[kernel-la] heap init done
+[kernel-la] trap init done
+[kernel-la] paging status=Disabled
+[kernel-la] switch skeleton
+[kernel-la] shutdown unsupported; halt
+```
+
+这条路径不挂载 `sdcard-rv.img`，不运行 RISC-V 用户程序，也不表示 LoongArch64 已具备评测能力。

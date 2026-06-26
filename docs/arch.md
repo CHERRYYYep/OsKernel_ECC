@@ -10,9 +10,9 @@ riscv64gc-unknown-none-elf
 
 运行环境为 QEMU `virt` machine，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
 仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小
-`loongarch64` 构建后端。LoongArch64 现阶段包含 linker script、entry 汇编、
-QEMU virt 基础常量、ns16550a 早期 UART 输出、早期 heap、最小 trap 框架和 early halt
-入口；分页、用户态和评测路径尚未完成。
+`loongarch64` 后端。LoongArch64 现阶段包含 linker script、entry 汇编、QEMU virt 基础常量、
+ns16550a 早期 UART 输出、`.bss` 清理、早期 heap、最小 trap 框架、paging 状态桩、
+context switch 链接骨架和 early halt 入口；分页、用户态和评测路径尚未完成。
 
 ## 架构抽象层边界
 
@@ -31,9 +31,9 @@ QEMU virt 基础常量、ns16550a 早期 UART 输出、早期 heap、最小 trap
 ## 构建产物
 
 根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。`kernel-rv` 是完整 RISC-V 64
-评测内核；`kernel-la` 走独立 `loongarch64-unknown-none` 构建路径，当前只表示
-LoongArch64 早期启动骨架，可在 QEMU `virt` 上打印 early banner，不表示已经支持
-LoongArch 用户态或 LTP。
+评测内核；`kernel-la` 走独立 `loongarch64-unknown-none` 构建路径，是真实 LoongArch64
+ELF。当前 `kernel-la` 可在 QEMU `virt` 上启动到 `rust_main_la()` 的早期初始化稳定点，
+打印 heap、trap、paging、switch 和 halt 日志；不表示已经支持 LoongArch 用户态或 LTP。
 
 ## 地址空间
 

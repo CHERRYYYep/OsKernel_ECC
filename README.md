@@ -12,15 +12,15 @@ OsKernel_ECC 是一个使用 Rust 编写的 RISC-V 64 位教学型操作系统�
 
 - 根目录 `Makefile` 是最终评测入口，`make all` 会构建 release 内核并生成 `kernel-rv` 与 `kernel-la`。
 - 默认 target 为 `riscv64gc-unknown-none-elf`，链接脚本为 `os/src/linker.ld`。
-- 当前完整评测路径仍只有 RISC-V 64。`kernel-la` 已预留为独立 LoongArch64 构建产物，但现阶段只包含极早期入口骨架，不表示已经支持 LoongArch 用户态或评测路径。
+- 当前完整评测路径仍只有 RISC-V 64。`kernel-la` 是独立构建的真实 LoongArch64 ELF，可在 LoongArch QEMU `virt` 上启动到早期内核初始化稳定点并 halt；它不表示已经支持 LoongArch 用户态或评测路径。
 - `make run` 会使用 QEMU `virt` 机器启动内核，并默认挂载根目录下的 `sdcard-rv.img`。当前 `Makefile` 的运行目标会设置 `OSKERNEL_RUN_SHELL=1`，因此 `make run` 进入 `/musl/busybox sh -i` 交互 shell。
-- 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL`，产出的 `target/riscv64gc-unknown-none-elf/release/os`、`kernel-rv` 和 `kernel-la` 会进入自动 judge 流程。
+- 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL`，产出的 `target/riscv64gc-unknown-none-elf/release/os` 和 `kernel-rv` 会进入自动 judge 流程；`kernel-la` 只执行 LoongArch64 早期启动日志。
 
 ### 架构边界
 
-仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小 `loongarch64` 构建后端。上层 RISC-V 代码通过 `arch::platform`、`arch::riscv64::trap`、`arch::riscv64::switch` 和 `arch::riscv64::paging` 访问已隔离的 RISC-V/QEMU/OpenSBI/SV39 入口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export，避免一次性改变既有 public API。
+仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和早期 `loongarch64` 后端。上层 RISC-V 代码通过 `arch::platform`、`arch::riscv64::trap`、`arch::riscv64::switch` 和 `arch::riscv64::paging` 访问已隔离的 RISC-V/QEMU/OpenSBI/SV39 入口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export，避免一次性改变既有 public API。
 
-继续完善 LoongArch 时，必须补齐 trap entry/return、context switch、页表实现、timer/console/shutdown、MMIO/driver、QEMU 启动验证，以及 ABI 验证。当前没有 LoongArch 用户态 ELF 加载 ABI 或 LoongArch 评测路径。
+LoongArch64 后端当前包含 linker script、entry 汇编、早期 UART、`.bss` 清理、early heap、最小 trap、timer/shutdown 占位接口、paging 状态桩和 context switch 链接骨架。继续完善 LoongArch 时，必须补齐 trap return、真实 timer/shutdown、页表/TLB、driver、scheduler/user mode 接入、QEMU 启动参数固化，以及 ABI 验证。当前没有 LoongArch 用户态 ELF 加载 ABI 或 LoongArch 评测路径。
 
 ### 用户态程序运行
 
@@ -102,7 +102,7 @@ OsKernel_ECC/
 │   ├── .cargo/config.toml      # RISC-V target 配置
 │   └── src/
 │       ├── main.rs             # Rust 内核入口 rust_main
-│       ├── arch/               # 架构抽象层，目前只有 riscv64 后端
+│       ├── arch/               # 架构抽象层，目前包含 riscv64 和早期 loongarch64 后端
 │       ├── entry.asm           # 裸机入口与启动栈
 │       ├── linker.ld           # 内核链接脚本
 │       ├── boards/qemu.rs      # QEMU virt 板级常量和退出接口
@@ -182,6 +182,21 @@ timeout 120s qemu-system-riscv64 \
 ```
 
 更多说明见 [快速开始](docs/getting_started.md)。
+
+### LoongArch64 早期启动验证
+
+`kernel-la` 当前仅用于 LoongArch64 bring-up，可用短超时启动到早期日志：
+
+```bash
+timeout 8s qemu-system-loongarch64 \
+  -machine virt \
+  -kernel kernel-la \
+  -m 1G \
+  -nographic \
+  -no-reboot
+```
+
+预期能看到 `[kernel-la]` 前缀的 early UART 日志，包括 heap、trap、paging status、switch skeleton 和 shutdown unsupported；当前不会进入用户态或 LTP。
 
 
 ## 参考和引用
