@@ -99,12 +99,20 @@ page size:          4096
 page size bits:     12
 page table levels:  4
 pte count/page:     512
+PA width:           48
+VA width:           48
 status:             Disabled
 ```
 
-`os/src/arch/loongarch64/paging.rs` 只报告上述状态，不分配页表、不安装内核映射、不切换
-页表 token，也不执行 TLB refill/flush。共享的 `MemorySet`、`PageTable`、RISC-V SV39
-PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
+`os/src/arch/loongarch64/paging.rs` 当前提供 LA64 4 KiB 页的地址 mask、sign extension、
+4 级 VPN index 分解、PTE PPN 编码、root token 编码和本地 TLB flush 边界。PTE 准备层使用
+LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `RPLV`；普通 RAM
+默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。
+
+该阶段仍不分配真实 LoongArch 根页表、不安装内核映射、不写入 `CSR.PGDL`/`CSR.PGDH` 或页表
+遍历控制 CSR，也不启用地址翻译。`activate_token()` 只校验并记录未来地址空间切换边界后执行
+本地 `invtlb`，不能代表 LoongArch 已经完成 paging 接入。共享的 `MemorySet`、`PageTable`、
+RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
 `CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer
