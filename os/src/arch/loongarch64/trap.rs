@@ -6,6 +6,21 @@ use super::platform;
 
 global_asm!(include_str!("trap.S"));
 
+const CSR_PRMD: usize = 0x1;
+const CSR_BADI: usize = 0x8;
+const CSR_EENTRY: usize = 0xc;
+const CSR_TLBIDX: usize = 0x10;
+const CSR_TLBEHI: usize = 0x11;
+const CSR_TLBELO0: usize = 0x12;
+const CSR_TLBELO1: usize = 0x13;
+const CSR_ASID: usize = 0x18;
+const CSR_PGD: usize = 0x1b;
+
+const ESTAT_ECODE_SHIFT: usize = 16;
+const ESTAT_ECODE_MASK: usize = 0x3f;
+const ESTAT_ESUBCODE_SHIFT: usize = 22;
+const ESTAT_ESUBCODE_MASK: usize = 0x1ff;
+
 extern "C" {
     fn loongarch_trap_entry();
 }
@@ -33,8 +48,63 @@ pub fn trigger_test_exception() -> ! {
 
 #[no_mangle]
 extern "C" fn loongarch_trap_handler(estat: usize, era: usize, badv: usize) -> ! {
+    let snapshot = TrapSnapshot::read();
+    let ecode = estat_field(estat, ESTAT_ECODE_SHIFT, ESTAT_ECODE_MASK);
+    let esubcode = estat_field(estat, ESTAT_ESUBCODE_SHIFT, ESTAT_ESUBCODE_MASK);
     platform::console_write_fmt(format_args!(
-        "[kernel-la] trap estat={estat:#x} era={era:#x} badv={badv:#x}\n"
+        "[kernel-la] trap estat={estat:#x} ecode={ecode:#x} esubcode={esubcode:#x} era={era:#x} badv={badv:#x}\n"
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] trap csr eentry={:#x} prmd={:#x} badi={:#x} pgd={:#x} asid={:#x}\n",
+        snapshot.eentry, snapshot.prmd, snapshot.badi, snapshot.pgd, snapshot.asid
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] trap tlb tlbidx={:#x} tlbehi={:#x} tlbelo0={:#x} tlbelo1={:#x}\n",
+        snapshot.tlbidx, snapshot.tlbehi, snapshot.tlbelo0, snapshot.tlbelo1
     ));
     platform::halt();
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TrapSnapshot {
+    eentry: usize,
+    prmd: usize,
+    badi: usize,
+    pgd: usize,
+    asid: usize,
+    tlbidx: usize,
+    tlbehi: usize,
+    tlbelo0: usize,
+    tlbelo1: usize,
+}
+
+impl TrapSnapshot {
+    fn read() -> Self {
+        Self {
+            eentry: read_csr::<CSR_EENTRY>(),
+            prmd: read_csr::<CSR_PRMD>(),
+            badi: read_csr::<CSR_BADI>(),
+            pgd: read_csr::<CSR_PGD>(),
+            asid: read_csr::<CSR_ASID>(),
+            tlbidx: read_csr::<CSR_TLBIDX>(),
+            tlbehi: read_csr::<CSR_TLBEHI>(),
+            tlbelo0: read_csr::<CSR_TLBELO0>(),
+            tlbelo1: read_csr::<CSR_TLBELO1>(),
+        }
+    }
+}
+
+fn estat_field(estat: usize, shift: usize, mask: usize) -> usize {
+    (estat >> shift) & mask
+}
+
+fn read_csr<const CSR: usize>() -> usize {
+    let value: usize;
+    unsafe {
+        // SAFETY: The selected LoongArch64 CSR is readable at kernel
+        // privilege in the fatal early trap path. `csrrd` does not access
+        // Rust-managed memory and only snapshots processor state.
+        core::arch::asm!("csrrd {value}, {csr}", value = out(reg) value, csr = const CSR, options(nomem, nostack));
+    }
+    value
 }

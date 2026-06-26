@@ -166,7 +166,8 @@ LoongArch64 当前只有最小 early trap 框架：
 
 1. `os/src/arch/loongarch64/trap.rs` 设置 `CSR.EENTRY`。
 2. `os/src/arch/loongarch64/trap.S` 读取 `ESTAT`、`ERA` 和 `BADV` 后调用 Rust handler。
-3. Rust handler 通过 early UART 打印异常寄存器并 halt。
+3. Rust handler 通过 early UART 打印 `ESTAT` 的 `ecode`/`esubcode`、`ERA`、`BADV`、`EENTRY`、
+   `PRMD`、`BADI`、`PGD`、`ASID` 和 TLB 相关 CSR，然后 halt。
 4. 阶段 11 只通过主动 `break` 验证 trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
 
 LoongArch64 context switch 当前只有链接级骨架：
