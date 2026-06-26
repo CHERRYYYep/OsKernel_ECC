@@ -208,8 +208,18 @@ pub struct EarlyRootTableReport {
     pub token: usize,
     /// Kernel sample virtual page indexes.
     pub kernel_indexes: [usize; PAGE_TABLE_LEVELS],
-    /// Kernel sample leaf PTE bits.
-    pub kernel_leaf: usize,
+    /// First kernel range leaf PTE bits.
+    pub kernel_first_leaf: usize,
+    /// Last kernel range leaf PTE bits.
+    pub kernel_last_leaf: usize,
+    /// First covered kernel virtual address.
+    pub kernel_start: usize,
+    /// End of the covered kernel virtual address range.
+    pub kernel_end: usize,
+    /// Number of mapped kernel pages.
+    pub kernel_pages: usize,
+    /// Whether the current fixed early tables covered the whole kernel range.
+    pub kernel_complete: bool,
     /// UART sample virtual page indexes.
     pub uart_indexes: [usize; PAGE_TABLE_LEVELS],
     /// UART sample leaf PTE bits.
@@ -268,11 +278,14 @@ pub const fn planned_page_walk_config() -> PageWalkConfig {
 /// not enable translated addressing.
 pub fn build_early_root_table() -> EarlyRootTableReport {
     let root_ppn = early_table_ppn(EARLY_TABLE_ROOT);
-    let kernel_indexes = vpn_indexes(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
-    let kernel_leaf = pte_bits(
-        platform::KERNEL_BASE >> PAGE_SIZE_BITS,
-        GENERIC_FLAG_V | GENERIC_FLAG_R | GENERIC_FLAG_W | GENERIC_FLAG_X,
-    );
+    let kernel_start = kernel_start();
+    let kernel_end = kernel_end();
+    let kernel_start_ppn = kernel_start >> PAGE_SIZE_BITS;
+    let kernel_pages = page_count(kernel_start, kernel_end);
+    let kernel_indexes = vpn_indexes(kernel_start_ppn);
+    let kernel_last_ppn = kernel_start_ppn.saturating_add(kernel_pages.saturating_sub(1));
+    let kernel_last_indexes = vpn_indexes(kernel_last_ppn);
+    let kernel_flags = GENERIC_FLAG_V | GENERIC_FLAG_R | GENERIC_FLAG_W | GENERIC_FLAG_X;
     let uart_indexes = vpn_indexes(platform::UART_BASE >> PAGE_SIZE_BITS);
     let uart_leaf = raw_pte_bits(
         platform::UART_BASE >> PAGE_SIZE_BITS,
@@ -283,6 +296,11 @@ pub fn build_early_root_table() -> EarlyRootTableReport {
             | PTE_MAT_WEAK_ORDERED_UNCACHED
             | PTE_FLAG_NO_EXECUTE,
     );
+    let kernel_complete = kernel_pages != 0
+        && kernel_indexes[0] == kernel_last_indexes[0]
+        && kernel_indexes[1] == kernel_last_indexes[1]
+        && kernel_indexes[2] == kernel_last_indexes[2]
+        && kernel_pages <= PTE_COUNT - kernel_indexes[3];
     unsafe {
         // SAFETY: `EARLY_PAGE_TABLES` is private to the single-core early
         // LoongArch64 path. This function runs after `.bss` is cleared and
@@ -291,16 +309,39 @@ pub fn build_early_root_table() -> EarlyRootTableReport {
         link_table(EARLY_TABLE_ROOT, kernel_indexes[0], EARLY_SHARED_L1);
         link_table(EARLY_SHARED_L1, kernel_indexes[1], EARLY_KERNEL_L2);
         link_table(EARLY_KERNEL_L2, kernel_indexes[2], EARLY_KERNEL_L3);
-        write_entry(EARLY_KERNEL_L3, kernel_indexes[3], kernel_leaf);
+        if kernel_complete {
+            map_leaf_range(
+                EARLY_KERNEL_L3,
+                kernel_indexes[3],
+                kernel_start_ppn,
+                kernel_pages,
+                kernel_flags,
+            );
+        }
         link_table(EARLY_SHARED_L1, uart_indexes[1], EARLY_UART_L2);
         link_table(EARLY_UART_L2, uart_indexes[2], EARLY_UART_L3);
         write_entry(EARLY_UART_L3, uart_indexes[3], uart_leaf);
     }
+    let kernel_first_leaf = if kernel_complete {
+        pte_bits(kernel_start_ppn, kernel_flags)
+    } else {
+        0
+    };
+    let kernel_last_leaf = if kernel_complete {
+        pte_bits(kernel_last_ppn, kernel_flags)
+    } else {
+        0
+    };
     EarlyRootTableReport {
         root_ppn,
         token: make_token(root_ppn),
         kernel_indexes,
-        kernel_leaf,
+        kernel_first_leaf,
+        kernel_last_leaf,
+        kernel_start,
+        kernel_end,
+        kernel_pages,
+        kernel_complete,
         uart_indexes,
         uart_leaf,
     }
@@ -511,12 +552,17 @@ pub fn report_status() {
         plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging early root_ppn={:#x} token={:#x} kernel_idx={:?} kernel_leaf={:#x} kernel_flags={:#x} uart_idx={:?} uart_leaf={:#x} uart_flags={:#x}\n",
+        "[kernel-la] paging early root_ppn={:#x} token={:#x} kernel={:#x}..{:#x} pages={} complete={} kernel_idx={:?} first_leaf={:#x} last_leaf={:#x} kernel_flags={:#x} uart_idx={:?} uart_leaf={:#x} uart_flags={:#x}\n",
         early_root.root_ppn,
         early_root.token,
+        early_root.kernel_start,
+        early_root.kernel_end,
+        early_root.kernel_pages,
+        early_root.kernel_complete,
         early_root.kernel_indexes,
-        early_root.kernel_leaf,
-        pte_flags(early_root.kernel_leaf),
+        early_root.kernel_first_leaf,
+        early_root.kernel_last_leaf,
+        pte_flags(early_root.kernel_first_leaf),
         early_root.uart_indexes,
         early_root.uart_leaf,
         pte_flags(early_root.uart_leaf)
@@ -583,6 +629,26 @@ unsafe fn link_table(parent: usize, index: usize, child: usize) {
     }
 }
 
+unsafe fn map_leaf_range(
+    table: usize,
+    start_index: usize,
+    start_ppn: usize,
+    page_count: usize,
+    flags: usize,
+) {
+    for offset in 0..page_count {
+        // SAFETY: The caller has checked that `start_index + page_count`
+        // stays within one leaf table.
+        unsafe {
+            write_entry(
+                table,
+                start_index + offset,
+                pte_bits(start_ppn + offset, flags),
+            );
+        }
+    }
+}
+
 unsafe fn write_entry(table: usize, index: usize, value: usize) {
     // SAFETY: The caller ensures `table < EARLY_TABLE_COUNT` and
     // `index < PTE_COUNT`. All accesses target the private early table array.
@@ -590,4 +656,32 @@ unsafe fn write_entry(table: usize, index: usize, value: usize) {
         let base = addr_of_mut!(EARLY_PAGE_TABLES) as *mut EarlyPageTablePage;
         (*base.add(table)).entries[index] = value;
     }
+}
+
+fn kernel_start() -> usize {
+    extern "C" {
+        fn skernel();
+    }
+    skernel as *const () as usize
+}
+
+fn kernel_end() -> usize {
+    extern "C" {
+        fn ekernel();
+    }
+    ekernel as *const () as usize
+}
+
+fn page_count(start: usize, end: usize) -> usize {
+    if end <= start {
+        return 0;
+    }
+    let Some(size) = end.checked_sub(start) else {
+        return 0;
+    };
+    let misalignment = start & (PAGE_SIZE - 1);
+    let Some(covered_size) = size.checked_add(misalignment) else {
+        return 0;
+    };
+    covered_size.div_ceil(PAGE_SIZE)
 }
