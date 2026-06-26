@@ -134,7 +134,35 @@ pub const fn pte_ppn(bits: usize) -> usize {
 
 /// Build raw LoongArch64 PTE bits from a physical page number and flag bits.
 pub const fn pte_bits(ppn: usize, flags: usize) -> usize {
+    ((ppn & PTE_PPN_MASK) << PTE_PPN_SHIFT) | encode_generic_flags(flags as u8)
+}
+
+const fn raw_pte_bits(ppn: usize, flags: usize) -> usize {
     ((ppn & PTE_PPN_MASK) << PTE_PPN_SHIFT) | flags
+}
+
+/// Extract generic page-table flags from raw LoongArch64 PTE bits.
+pub const fn pte_flags(bits: usize) -> u8 {
+    let mut flags = 0u8;
+    if bits & PTE_FLAG_VALID != 0 {
+        flags |= 1 << 0;
+    }
+    if bits & PTE_FLAG_NO_READ == 0 {
+        flags |= 1 << 1;
+    }
+    if bits & PTE_FLAG_DIRTY != 0 {
+        flags |= 1 << 2;
+    }
+    if bits & PTE_FLAG_NO_EXECUTE == 0 {
+        flags |= 1 << 3;
+    }
+    if bits & PTE_PLV_MASK == PTE_PLV_USER {
+        flags |= 1 << 4;
+    }
+    if bits & PTE_FLAG_GLOBAL != 0 {
+        flags |= 1 << 5;
+    }
+    flags
 }
 
 /// Extract the root physical page number from a LoongArch64 page-table token.
@@ -155,6 +183,32 @@ pub fn vpn_indexes(mut vpn: usize) -> [usize; PAGE_TABLE_LEVELS] {
         vpn >>= 9;
     }
     idx
+}
+
+const fn encode_generic_flags(flags: u8) -> usize {
+    let mut bits = 0usize;
+    if flags & (1 << 0) != 0 {
+        bits |= PTE_FLAG_VALID;
+    }
+    if flags & (1 << 2) != 0 {
+        bits |= PTE_FLAG_DIRTY;
+    }
+    if flags & (1 << 4) != 0 {
+        bits |= PTE_PLV_USER;
+    } else {
+        bits |= PTE_PLV_KERNEL;
+    }
+    if flags & (1 << 5) != 0 {
+        bits |= PTE_FLAG_GLOBAL;
+    }
+    bits |= PTE_MAT_COHERENT_CACHED;
+    if flags & (1 << 1) == 0 {
+        bits |= PTE_FLAG_NO_READ;
+    }
+    if flags & (1 << 3) == 0 {
+        bits |= PTE_FLAG_NO_EXECUTE;
+    }
+    bits
 }
 
 /// Flush all address translations from the local TLB.
@@ -183,19 +237,9 @@ pub fn report_status() {
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
-    let sample_pte = pte_bits(
-        platform::KERNEL_BASE >> PAGE_SIZE_BITS,
-        PTE_FLAG_VALID | PTE_FLAG_DIRTY | PTE_PLV_KERNEL | PTE_MAT_COHERENT_CACHED,
-    );
-    let sample_user_pte = pte_bits(
-        0,
-        PTE_FLAG_VALID
-            | PTE_PLV_USER
-            | PTE_MAT_COHERENT_CACHED
-            | PTE_FLAG_NO_EXECUTE
-            | PTE_FLAG_RESTRICTED_PLV,
-    );
-    let sample_mmio_pte = pte_bits(
+    let sample_pte = pte_bits(platform::KERNEL_BASE >> PAGE_SIZE_BITS, 0b0000_1111);
+    let sample_user_pte = pte_bits(0, 0b0001_0111);
+    let sample_mmio_pte = raw_pte_bits(
         platform::UART_BASE >> PAGE_SIZE_BITS,
         PTE_FLAG_VALID
             | PTE_FLAG_DIRTY
@@ -204,9 +248,13 @@ pub fn report_status() {
             | PTE_MAT_WEAK_ORDERED_UNCACHED
             | PTE_FLAG_NO_EXECUTE,
     );
-    let sample_strong_pte = pte_bits(
+    let sample_strong_pte = raw_pte_bits(
         0,
-        PTE_FLAG_VALID | PTE_PLV_KERNEL | PTE_MAT_STRONG_ORDERED_UNCACHED | PTE_FLAG_NO_READ,
+        PTE_FLAG_VALID
+            | PTE_PLV_KERNEL
+            | PTE_MAT_STRONG_ORDERED_UNCACHED
+            | PTE_FLAG_NO_READ
+            | PTE_FLAG_RESTRICTED_PLV,
     );
     let sample_masks = (
         mask_phys_addr(usize::MAX),
@@ -216,6 +264,12 @@ pub fn report_status() {
         sign_extend_virt_addr(1usize << (VA_WIDTH - 1)),
     );
     let field_masks = PTE_PLV_MASK | PTE_MAT_MASK;
+    let sample_flags = (
+        pte_flags(sample_pte),
+        pte_flags(sample_user_pte),
+        pte_flags(sample_mmio_pte),
+        pte_flags(sample_strong_pte),
+    );
     let flush_addr = flush_tlb_all as *const () as usize;
     let activate_addr = activate_token as *const () as usize;
     platform::console_write_fmt(format_args!(
@@ -228,7 +282,7 @@ pub fn report_status() {
         token_ppn(sample_token)
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging pte kernel={sample_pte:#x} user={sample_user_pte:#x} mmio={sample_mmio_pte:#x} strong={sample_strong_pte:#x} ppn={:#x} masks={sample_masks:?} field_masks={field_masks:#x}\n",
+        "[kernel-la] paging pte kernel={sample_pte:#x} user={sample_user_pte:#x} mmio={sample_mmio_pte:#x} strong={sample_strong_pte:#x} flags={sample_flags:?} ppn={:#x} masks={sample_masks:?} field_masks={field_masks:#x}\n",
         pte_ppn(sample_pte)
     ));
     platform::console_write_fmt(format_args!(

@@ -72,6 +72,11 @@ pub const fn pte_bits(ppn: usize, flags: usize) -> usize {
     (ppn << PTE_PPN_SHIFT) | flags
 }
 
+/// Extract generic page-table flags from raw SV39 PTE bits.
+pub const fn pte_flags(bits: usize) -> u8 {
+    bits as u8
+}
+
 /// Extract the root physical page number from an SV39 `satp` token.
 pub const fn token_ppn(token: usize) -> usize {
     token & PTE_PPN_MASK
