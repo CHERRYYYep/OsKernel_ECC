@@ -48,7 +48,11 @@ pub extern "C" fn rust_main_la() -> ! {
     init_heap();
     loongarch64::platform::console_write_str("[kernel-la] heap init done\n");
     heap_smoke_test();
-    loongarch64::platform::halt();
+    loongarch64::platform::console_write_str("[kernel-la] trap init begin\n");
+    loongarch64::trap::init();
+    loongarch64::platform::console_write_str("[kernel-la] trap init done\n");
+    loongarch64::platform::console_write_str("[kernel-la] trigger trap\n");
+    loongarch64::trap::trigger_test_exception();
 }
 
 fn clear_bss() {

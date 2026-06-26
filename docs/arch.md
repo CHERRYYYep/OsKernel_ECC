@@ -110,6 +110,13 @@ os/src/task/context.rs
 4. trap return 通过 `__restore` 切回用户页表并执行 `sret`。
 5. `__switch` 遵循 RISC-V calling convention，只保存和恢复 callee-saved 寄存器、`ra` 与 `sp`。
 
+LoongArch64 当前只有最小 early trap 框架：
+
+1. `os/src/arch/loongarch64/trap.rs` 设置 `CSR.EENTRY`。
+2. `os/src/arch/loongarch64/trap.S` 读取 `ESTAT`、`ERA` 和 `BADV` 后调用 Rust handler。
+3. Rust handler 通过 early UART 打印异常寄存器并 halt。
+4. 阶段 11 只通过主动 `break` 验证 trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
+
 ## ABI 约定
 
 系统调用遵循 Linux/RISC-V ABI：
