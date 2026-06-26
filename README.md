@@ -185,7 +185,14 @@ timeout 120s qemu-system-riscv64 \
 
 ### LoongArch64 早期启动验证
 
-`kernel-la` 当前仅用于 LoongArch64 bring-up，可用短超时启动到早期日志：
+`kernel-la` 当前仅用于 LoongArch64 bring-up，可用 `make run-la` 挂载 `sdcard-la.img`
+并短超时启动到早期日志：
+
+```bash
+timeout 8s make run-la
+```
+
+等价 QEMU 命令为：
 
 ```bash
 timeout 8s qemu-system-loongarch64 \
@@ -193,6 +200,9 @@ timeout 8s qemu-system-loongarch64 \
   -kernel kernel-la \
   -m 1G \
   -nographic \
+  -smp 1 \
+  -drive file=sdcard-la.img,if=none,format=raw,readonly=on,id=la0 \
+  -device virtio-blk-pci,drive=la0 \
   -no-reboot
 ```
 

@@ -24,6 +24,8 @@ FS_IMG ?= $(ROOT_DIR)sdcard-rv.img
 MEM ?= 1G
 SMP ?= 1
 QEMU_RISCV ?= qemu-system-riscv64
+QEMU_LA ?= qemu-system-loongarch64
+LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
 CARGO ?= cargo
 RUSTC ?= rustc
 export CARGO_BUILD_TARGET := $(TARGET)
@@ -31,7 +33,7 @@ export CARGO_TARGET_DIR := $(ROOT_DIR)target
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run-kernel-rv run clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run-kernel-rv run run-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -111,6 +113,23 @@ run: run-kernel-rv
 		-device virtio-net-device,netdev=net \
 		-netdev user,id=net \
 		-rtc base=utc
+
+run-la: kernel-la
+	@if [ ! -e "$(LA_FS_IMG)" ]; then \
+		echo "missing LoongArch filesystem image: $(LA_FS_IMG)"; \
+		echo "usage: make run-la LA_FS_IMG=/path/to/sdcard-la.img"; \
+		exit 1; \
+	fi
+	@echo "Running LoongArch64 kernel with $(LA_FS_IMG)"
+	@$(QEMU_LA) \
+		-machine virt \
+		-kernel $(KERNEL_LA) \
+		-m $(MEM) \
+		-nographic \
+		-smp $(SMP) \
+		-drive file=$(LA_FS_IMG),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-no-reboot
 
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml

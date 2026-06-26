@@ -136,7 +136,19 @@ timeout 120s qemu-system-riscv64 \
 make kernel-la
 ```
 
-短超时启动：
+短超时启动，默认挂载根目录 `sdcard-la.img`：
+
+```bash
+timeout 8s make run-la
+```
+
+如需指定镜像：
+
+```bash
+timeout 8s make run-la LA_FS_IMG=/path/to/sdcard-la.img
+```
+
+等价 QEMU 命令：
 
 ```bash
 timeout 8s qemu-system-loongarch64 \
@@ -144,6 +156,9 @@ timeout 8s qemu-system-loongarch64 \
   -kernel kernel-la \
   -m 1G \
   -nographic \
+  -smp 1 \
+  -drive file=sdcard-la.img,if=none,format=raw,readonly=on,id=la0 \
+  -device virtio-blk-pci,drive=la0 \
   -no-reboot
 ```
 
@@ -159,4 +174,6 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] shutdown unsupported; halt
 ```
 
-这条路径不挂载 `sdcard-rv.img`，不运行 RISC-V 用户程序，也不表示 LoongArch64 已具备评测能力。
+这条路径使用 QEMU `virt` 的 PCI virtio-blk 设备挂载 `sdcard-la.img`，但当前 LoongArch64
+内核还没有 PCI/virtio-blk、VFS、用户 ELF 加载或 syscall 返回路径，因此不会读取磁盘、
+运行用户程序或进入 LTP。

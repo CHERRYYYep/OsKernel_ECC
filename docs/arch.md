@@ -35,6 +35,10 @@ context switch 链接骨架和 early halt 入口；分页、用户态和评测�
 ELF。当前 `kernel-la` 可在 QEMU `virt` 上启动到 `rust_main_la()` 的早期初始化稳定点，
 打印 heap、trap、paging、switch 和 halt 日志；不表示已经支持 LoongArch 用户态或 LTP。
 
+`make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
+`virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核尚未实现 PCI/virtio-blk 驱动、
+VFS 接入或用户 ELF 加载，所以该镜像只作为后续阶段的运行入口固化，不会被内核读取。
+
 ## 地址空间
 
 内核使用 RISC-V SV39 页表。主要架构常量由 `os/src/arch/riscv64/paging.rs` 定义，并经
