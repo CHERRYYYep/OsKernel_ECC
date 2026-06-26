@@ -37,12 +37,12 @@ pub fn init() {
         // SAFETY: This writes CSR.EENTRY to the address of the assembly trap
         // entry linked in the current kernel image. The early LoongArch64 path
         // runs without paging, so the linked address is the execution address.
-        asm!("csrwr {entry}, 0xc", entry = in(reg) entry);
+        asm!("csrwr {entry}, 0xc", entry = inout(reg) entry => _);
         // SAFETY: TLB refill uses its own exception vector. Store the cached
         // direct-map alias of the same fatal trap entry so a future paging
         // probe can still reach diagnostics without depending on a translated
         // mapping for the refill vector itself.
-        asm!("csrwr {entry}, 0x88", entry = in(reg) refill_entry);
+        asm!("csrwr {entry}, 0x88", entry = inout(reg) refill_entry => _);
     }
 }
 
