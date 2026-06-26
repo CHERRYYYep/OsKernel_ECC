@@ -149,6 +149,26 @@ const GENERIC_FLAG_V: usize = 1 << 0;
 const GENERIC_FLAG_R: usize = 1 << 1;
 const GENERIC_FLAG_W: usize = 1 << 2;
 const GENERIC_FLAG_X: usize = 1 << 3;
+const LINUX_PAGE_PRESENT: usize = 1 << 7;
+const LINUX_PAGE_WRITE: usize = 1 << 8;
+const LINUX_PAGE_MODIFIED: usize = 1 << 9;
+const LINUX_PAGE_PROTNONE: usize = 1 << 10;
+const LINUX_PAGE_SPECIAL: usize = 1 << 11;
+const LINUX_PAGE_PRESENT_INVALID: usize = 1usize << 60;
+const LINUX_PAGE_KERNEL_FLAGS: usize = PTE_FLAG_VALID
+    | PTE_FLAG_DIRTY
+    | PTE_FLAG_GLOBAL
+    | PTE_PLV_KERNEL
+    | PTE_MAT_COHERENT_CACHED
+    | LINUX_PAGE_PRESENT
+    | LINUX_PAGE_WRITE;
+const LINUX_PAGE_KERNEL_WUC_FLAGS: usize = PTE_FLAG_VALID
+    | PTE_FLAG_DIRTY
+    | PTE_FLAG_GLOBAL
+    | PTE_PLV_KERNEL
+    | PTE_MAT_WEAK_ORDERED_UNCACHED
+    | LINUX_PAGE_PRESENT
+    | LINUX_PAGE_WRITE;
 
 #[repr(align(4096))]
 struct EarlyPageTablePage {
@@ -210,6 +230,21 @@ struct TranslationEnableReadiness {
     report_walk: bool,
     enable_check_walk: bool,
     prerequisites_met: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LinuxCompatPteReport {
+    kernel_flags: usize,
+    kernel_linux_flags: usize,
+    kernel_missing_flags: usize,
+    kernel_extra_flags: usize,
+    uart_flags: usize,
+    uart_linux_wuc_flags: usize,
+    uart_missing_flags: usize,
+    uart_extra_flags: usize,
+    table_flags: usize,
+    table_linux_software_flags: usize,
+    software_bit_mask: usize,
 }
 
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
@@ -570,6 +605,7 @@ pub fn report_status() {
         walk_layout,
         after,
     );
+    let linux_compat = inspect_linux_compat_pte_report(&early_root, &readiness);
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
@@ -728,8 +764,52 @@ pub fn report_status() {
         pte_ppn(sample_pte)
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging linux-compat kernel_flags={:#x} linux_kernel={:#x} missing={:#x} extra={:#x} uart_flags={:#x} linux_wuc={:#x} uart_missing={:#x} uart_extra={:#x} table_flags={:#x} table_linux_sw={:#x} sw_mask={:#x}\n",
+        linux_compat.kernel_flags,
+        linux_compat.kernel_linux_flags,
+        linux_compat.kernel_missing_flags,
+        linux_compat.kernel_extra_flags,
+        linux_compat.uart_flags,
+        linux_compat.uart_linux_wuc_flags,
+        linux_compat.uart_missing_flags,
+        linux_compat.uart_extra_flags,
+        linux_compat.table_flags,
+        linux_compat.table_linux_software_flags,
+        linux_compat.software_bit_mask
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging hooks flush={flush_addr:#x} activate={activate_addr:#x}\n"
     ));
+}
+
+fn inspect_linux_compat_pte_report(
+    early_root: &EarlyRootTableReport,
+    readiness: &EarlyWalkReadiness,
+) -> LinuxCompatPteReport {
+    let kernel_flags = raw_pte_flags(early_root.kernel_first_leaf);
+    let uart_flags = raw_pte_flags(early_root.uart_leaf);
+    let table_flags = raw_pte_flags(readiness.root_table_entry)
+        | raw_pte_flags(readiness.l1_table_entry)
+        | raw_pte_flags(readiness.l2_table_entry);
+    let software_bit_mask = LINUX_PAGE_PRESENT
+        | LINUX_PAGE_WRITE
+        | LINUX_PAGE_MODIFIED
+        | LINUX_PAGE_PROTNONE
+        | LINUX_PAGE_SPECIAL
+        | LINUX_PAGE_PRESENT_INVALID;
+    LinuxCompatPteReport {
+        kernel_flags,
+        kernel_linux_flags: LINUX_PAGE_KERNEL_FLAGS,
+        kernel_missing_flags: LINUX_PAGE_KERNEL_FLAGS & !kernel_flags,
+        kernel_extra_flags: kernel_flags & !LINUX_PAGE_KERNEL_FLAGS,
+        uart_flags,
+        uart_linux_wuc_flags: LINUX_PAGE_KERNEL_WUC_FLAGS,
+        uart_missing_flags: LINUX_PAGE_KERNEL_WUC_FLAGS & !uart_flags,
+        uart_extra_flags: uart_flags & !LINUX_PAGE_KERNEL_WUC_FLAGS,
+        table_flags,
+        table_linux_software_flags: table_flags & software_bit_mask,
+        software_bit_mask,
+    }
 }
 
 fn inspect_translation_enable_readiness(
