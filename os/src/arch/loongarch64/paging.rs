@@ -8,6 +8,7 @@
 use super::platform;
 use core::arch::asm;
 use core::ptr::{addr_of_mut, write_bytes};
+use core::sync::atomic::{compiler_fence, Ordering};
 
 /// Page size used by the LoongArch64 paging backend.
 pub const PAGE_SIZE: usize = 4096;
@@ -148,6 +149,17 @@ struct EarlyPageTablePage {
     entries: [usize; PTE_COUNT],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EarlyPageWalkInstall {
+    pgdl: usize,
+    pgdh: usize,
+    pwctl0: usize,
+    pwctl1: usize,
+    stlbpgsize: usize,
+    rvacfg: usize,
+    installed: bool,
+}
+
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
         entries: [0; PTE_COUNT],
@@ -274,8 +286,8 @@ pub const fn planned_page_walk_config() -> PageWalkConfig {
 /// Build a minimal early root table for the current kernel and UART pages.
 ///
 /// The table is a construction and inspection target only. The current
-/// LoongArch64 path does not install it into `CSR.PGDL`/`CSR.PGDH` and does
-/// not enable translated addressing.
+/// LoongArch64 path installs the table and page-walk CSRs for validation, but
+/// does not enable translated addressing.
 pub fn build_early_root_table() -> EarlyRootTableReport {
     let root_ppn = early_table_ppn(EARLY_TABLE_ROOT);
     let kernel_start = kernel_start();
@@ -483,9 +495,11 @@ pub fn activate_token(token: usize) {
 /// Report the current paging state through the early console.
 pub fn report_status() {
     let status = status();
-    let registers = read_registers();
+    let before = read_registers();
     let plan = planned_page_walk_config();
     let early_root = build_early_root_table();
+    let install = install_early_page_walk(&early_root, plan);
+    let after = read_registers();
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
@@ -526,9 +540,9 @@ pub fn report_status() {
     let activate_addr = activate_token as *const () as usize;
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging status={status:?} crmd={:#x} da={} pg={} page_size={} page_bits={} levels={} pte_count={} pa_width={} va_width={}\n",
-        registers.crmd,
-        (registers.crmd & CRMD_DA) != 0,
-        (registers.crmd & CRMD_PG) != 0,
+        before.crmd,
+        (before.crmd & CRMD_DA) != 0,
+        (before.crmd & CRMD_PG) != 0,
         PAGE_SIZE,
         PAGE_SIZE_BITS,
         PAGE_TABLE_LEVELS,
@@ -537,19 +551,40 @@ pub fn report_status() {
         VA_WIDTH
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging csr pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
-        registers.pgdl,
-        registers.pgdh,
-        registers.pwctl0,
-        registers.pwctl1,
-        registers.stlbpgsize,
-        registers.rvacfg,
-        registers.dmwin0,
-        registers.dmwin1
+        "[kernel-la] paging csr-before pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
+        before.pgdl,
+        before.pgdh,
+        before.pwctl0,
+        before.pwctl1,
+        before.stlbpgsize,
+        before.rvacfg,
+        before.dmwin0,
+        before.dmwin1
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging planned pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x}\n",
         plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging install installed={} pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x}\n",
+        install.installed,
+        install.pgdl,
+        install.pgdh,
+        install.pwctl0,
+        install.pwctl1,
+        install.stlbpgsize,
+        install.rvacfg
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging csr-after pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} da={} pg={}\n",
+        after.pgdl,
+        after.pgdh,
+        after.pwctl0,
+        after.pwctl1,
+        after.stlbpgsize,
+        after.rvacfg,
+        (after.crmd & CRMD_DA) != 0,
+        (after.crmd & CRMD_PG) != 0
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging early root_ppn={:#x} token={:#x} kernel={:#x}..{:#x} pages={} complete={} kernel_idx={:?} first_leaf={:#x} last_leaf={:#x} kernel_flags={:#x} uart_idx={:?} uart_leaf={:#x} uart_flags={:#x}\n",
@@ -590,6 +625,52 @@ fn read_csr<const CSR: usize>() -> usize {
         asm!("csrrd {value}, {csr}", value = out(reg) value, csr = const CSR, options(nomem, nostack));
     }
     value
+}
+
+fn write_csr<const CSR: usize>(value: usize) {
+    unsafe {
+        // SAFETY: The caller supplies a LoongArch64 CSR number that is
+        // writable at the current kernel privilege level. `csrwr` writes the
+        // previous CSR value back into the register operand, so the operand is
+        // modeled as clobbered instead of a pure input.
+        asm!("csrwr {value}, {csr}", value = inout(reg) value => _, csr = const CSR, options(nomem, nostack));
+    }
+}
+
+fn install_early_page_walk(
+    early_root: &EarlyRootTableReport,
+    plan: PageWalkConfig,
+) -> EarlyPageWalkInstall {
+    if !early_root.kernel_complete {
+        return EarlyPageWalkInstall {
+            pgdl: 0,
+            pgdh: 0,
+            pwctl0: plan.pwctl0,
+            pwctl1: plan.pwctl1,
+            stlbpgsize: plan.stlbpgsize,
+            rvacfg: plan.rvacfg,
+            installed: false,
+        };
+    }
+    let root_addr = early_root.root_ppn << PAGE_SIZE_BITS;
+    compiler_fence(Ordering::Release);
+    write_csr::<CSR_PWCTL0>(plan.pwctl0);
+    write_csr::<CSR_PWCTL1>(plan.pwctl1);
+    write_csr::<CSR_STLBPGSIZE>(plan.stlbpgsize);
+    write_csr::<CSR_RVACFG>(plan.rvacfg);
+    write_csr::<CSR_PGDL>(root_addr);
+    write_csr::<CSR_PGDH>(root_addr);
+    flush_tlb_all();
+    compiler_fence(Ordering::Acquire);
+    EarlyPageWalkInstall {
+        pgdl: root_addr,
+        pgdh: root_addr,
+        pwctl0: plan.pwctl0,
+        pwctl1: plan.pwctl1,
+        stlbpgsize: plan.stlbpgsize,
+        rvacfg: plan.rvacfg,
+        installed: true,
+    }
 }
 
 fn early_table_ppn(index: usize) -> usize {

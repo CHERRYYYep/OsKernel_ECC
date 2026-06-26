@@ -111,15 +111,17 @@ LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `
 
 该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
 `CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于
-4 KiB、4 级页表的 page-walk 控制值。early 启动路径还会在私有、页对齐的静态存储中构造一份
+4 KiB、4 级页表的 page-walk 控制值。early 启动路径会在私有、页对齐的静态存储中构造一份
 可检查的 LoongArch 根页表样本，覆盖当前 linker script 的 `skernel..ekernel` 内核早期范围和
 UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 PTE flag 编码边界。该构造
 会报告页数和是否完整覆盖当前固定 early leaf table；如果未来内核镜像跨出当前固定 leaf table，
 该自检会报告 `complete=false`，而不会把不完整映射安装给硬件。
 
-当前仍不把这份 early root table 写入 `CSR.PGDL`/`CSR.PGDH`，不写页表遍历控制 CSR，也不启用
-地址翻译。该 root table 只是下一步接入 `mm::init` 前的构造自检，不代表 LoongArch 已经完成
-paging 接入。`activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
+如果 early root table 完整覆盖当前 early kernel 范围，启动路径会把 root table 物理地址写入
+`CSR.PGDL`/`CSR.PGDH`，并写入 `CSR.PWCTL0`、`CSR.PWCTL1`、`CSR.STLBPGSIZE` 和
+`CSR.RVACFG` 后读回报告。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译；这些
+CSR 写入只是下一步接入 `mm::init` 前的硬件配置自检，不代表 LoongArch 已经完成 paging 接入。
+`activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
