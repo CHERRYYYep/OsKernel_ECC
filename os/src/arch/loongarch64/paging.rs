@@ -86,16 +86,139 @@ pub const PTE_MAT_COHERENT_CACHED: usize = 1 << PTE_MAT_SHIFT;
 /// Weakly ordered uncached memory attribute used for MMIO mappings.
 pub const PTE_MAT_WEAK_ORDERED_UNCACHED: usize = 2 << PTE_MAT_SHIFT;
 
+/// CSR number for the current mode register.
+pub const CSR_CRMD: usize = 0x0;
+
+/// CSR number for the low-half page directory root.
+pub const CSR_PGDL: usize = 0x19;
+
+/// CSR number for the high-half page directory root.
+pub const CSR_PGDH: usize = 0x1a;
+
+/// CSR number for page-walk control word 0.
+pub const CSR_PWCTL0: usize = 0x1c;
+
+/// CSR number for page-walk control word 1.
+pub const CSR_PWCTL1: usize = 0x1d;
+
+/// CSR number for STLB page size.
+pub const CSR_STLBPGSIZE: usize = 0x1e;
+
+/// CSR number for reduced virtual address configuration.
+pub const CSR_RVACFG: usize = 0x1f;
+
+/// CSR number for direct mapped window 0.
+pub const CSR_DMWIN0: usize = 0x180;
+
+/// CSR number for direct mapped window 1.
+pub const CSR_DMWIN1: usize = 0x181;
+
+const CRMD_PG: usize = 1 << 4;
+const CRMD_DA: usize = 1 << 3;
+const PWCTL0_PTBASE_SHIFT: usize = 0;
+const PWCTL0_PTWIDTH_SHIFT: usize = 5;
+const PWCTL0_DIR0BASE_SHIFT: usize = 10;
+const PWCTL0_DIR0WIDTH_SHIFT: usize = 15;
+const PWCTL0_DIR1BASE_SHIFT: usize = 20;
+const PWCTL0_DIR1WIDTH_SHIFT: usize = 25;
+const PWCTL0_PTEW_SHIFT: usize = 30;
+const PWCTL1_DIR2BASE_SHIFT: usize = 0;
+const PWCTL1_DIR2WIDTH_SHIFT: usize = 6;
+const PWCTL1_DIR3BASE_SHIFT: usize = 12;
+const PWCTL1_DIR3WIDTH_SHIFT: usize = 18;
+const PWCTL1_PTW_SHIFT: usize = 24;
+const PAGE_WALK_WIDTH: usize = 9;
+const PAGE_WALK_PTEW_64BIT: usize = 1;
+const PAGE_WALK_PTW_64BIT: usize = 1;
+
 /// Current LoongArch64 paging state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PagingStatus {
     /// Paging is not enabled and no TLB/page-table switch is performed.
     Disabled,
+    /// Paging is enabled in `CSR.CRMD`.
+    Enabled,
+}
+
+/// Snapshot of the LoongArch64 paging-related CSRs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PagingRegisters {
+    /// Current mode register.
+    pub crmd: usize,
+    /// Low-half page directory root.
+    pub pgdl: usize,
+    /// High-half page directory root.
+    pub pgdh: usize,
+    /// Page-walk control word 0.
+    pub pwctl0: usize,
+    /// Page-walk control word 1.
+    pub pwctl1: usize,
+    /// STLB page size register.
+    pub stlbpgsize: usize,
+    /// Reduced virtual address configuration register.
+    pub rvacfg: usize,
+    /// Direct mapped window 0.
+    pub dmwin0: usize,
+    /// Direct mapped window 1.
+    pub dmwin1: usize,
+}
+
+/// Planned 4-level LoongArch64 page-walk control values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PageWalkConfig {
+    /// Value for `CSR.PWCTL0`.
+    pub pwctl0: usize,
+    /// Value for `CSR.PWCTL1`.
+    pub pwctl1: usize,
+    /// Value for `CSR.STLBPGSIZE`.
+    pub stlbpgsize: usize,
+    /// Value for `CSR.RVACFG`.
+    pub rvacfg: usize,
 }
 
 /// Return the current LoongArch64 paging state.
 pub fn status() -> PagingStatus {
-    PagingStatus::Disabled
+    let crmd = read_csr::<CSR_CRMD>();
+    if crmd & CRMD_PG == 0 {
+        PagingStatus::Disabled
+    } else {
+        PagingStatus::Enabled
+    }
+}
+
+/// Read the LoongArch64 paging-related CSRs used by the planned backend.
+pub fn read_registers() -> PagingRegisters {
+    PagingRegisters {
+        crmd: read_csr::<CSR_CRMD>(),
+        pgdl: read_csr::<CSR_PGDL>(),
+        pgdh: read_csr::<CSR_PGDH>(),
+        pwctl0: read_csr::<CSR_PWCTL0>(),
+        pwctl1: read_csr::<CSR_PWCTL1>(),
+        stlbpgsize: read_csr::<CSR_STLBPGSIZE>(),
+        rvacfg: read_csr::<CSR_RVACFG>(),
+        dmwin0: read_csr::<CSR_DMWIN0>(),
+        dmwin1: read_csr::<CSR_DMWIN1>(),
+    }
+}
+
+/// Return the planned 4-level page-walk control values for 4 KiB pages.
+pub const fn planned_page_walk_config() -> PageWalkConfig {
+    PageWalkConfig {
+        pwctl0: (PAGE_SIZE_BITS << PWCTL0_PTBASE_SHIFT)
+            | (PAGE_WALK_WIDTH << PWCTL0_PTWIDTH_SHIFT)
+            | ((PAGE_SIZE_BITS + PAGE_WALK_WIDTH) << PWCTL0_DIR0BASE_SHIFT)
+            | (PAGE_WALK_WIDTH << PWCTL0_DIR0WIDTH_SHIFT)
+            | ((PAGE_SIZE_BITS + PAGE_WALK_WIDTH * 2) << PWCTL0_DIR1BASE_SHIFT)
+            | (PAGE_WALK_WIDTH << PWCTL0_DIR1WIDTH_SHIFT)
+            | (PAGE_WALK_PTEW_64BIT << PWCTL0_PTEW_SHIFT),
+        pwctl1: ((PAGE_SIZE_BITS + PAGE_WALK_WIDTH * 3) << PWCTL1_DIR2BASE_SHIFT)
+            | (PAGE_WALK_WIDTH << PWCTL1_DIR2WIDTH_SHIFT)
+            | (0 << PWCTL1_DIR3BASE_SHIFT)
+            | (0 << PWCTL1_DIR3WIDTH_SHIFT)
+            | (PAGE_WALK_PTW_64BIT << PWCTL1_PTW_SHIFT),
+        stlbpgsize: PAGE_SIZE_BITS,
+        rvacfg: 0,
+    }
 }
 
 /// Mask a physical address to the supported width.
@@ -234,6 +357,8 @@ pub fn activate_token(token: usize) {
 /// Report the current paging state through the early console.
 pub fn report_status() {
     let status = status();
+    let registers = read_registers();
+    let plan = planned_page_walk_config();
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
     let sample_token = make_token(platform::KERNEL_BASE >> PAGE_SIZE_BITS);
@@ -273,8 +398,31 @@ pub fn report_status() {
     let flush_addr = flush_tlb_all as *const () as usize;
     let activate_addr = activate_token as *const () as usize;
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging status={status:?} page_size={} page_bits={} levels={} pte_count={} pa_width={} va_width={}\n",
-        PAGE_SIZE, PAGE_SIZE_BITS, PAGE_TABLE_LEVELS, PTE_COUNT, PA_WIDTH, VA_WIDTH
+        "[kernel-la] paging status={status:?} crmd={:#x} da={} pg={} page_size={} page_bits={} levels={} pte_count={} pa_width={} va_width={}\n",
+        registers.crmd,
+        (registers.crmd & CRMD_DA) != 0,
+        (registers.crmd & CRMD_PG) != 0,
+        PAGE_SIZE,
+        PAGE_SIZE_BITS,
+        PAGE_TABLE_LEVELS,
+        PTE_COUNT,
+        PA_WIDTH,
+        VA_WIDTH
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging csr pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
+        registers.pgdl,
+        registers.pgdh,
+        registers.pwctl0,
+        registers.pwctl1,
+        registers.stlbpgsize,
+        registers.rvacfg,
+        registers.dmwin0,
+        registers.dmwin1
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging planned pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x}\n",
+        plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
@@ -288,4 +436,15 @@ pub fn report_status() {
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging hooks flush={flush_addr:#x} activate={activate_addr:#x}\n"
     ));
+}
+
+fn read_csr<const CSR: usize>() -> usize {
+    let value: usize;
+    unsafe {
+        // SAFETY: The caller supplies a LoongArch64 CSR number that is
+        // readable at the current kernel privilege level. `csrrd` only reads
+        // processor state and does not touch Rust-managed memory.
+        asm!("csrrd {value}, {csr}", value = out(reg) value, csr = const CSR, options(nomem, nostack));
+    }
+    value
 }

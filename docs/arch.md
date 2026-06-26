@@ -109,10 +109,13 @@ status:             Disabled
 LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `RPLV`；普通 RAM
 默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。
 
-该阶段仍不分配真实 LoongArch 根页表、不安装内核映射、不写入 `CSR.PGDL`/`CSR.PGDH` 或页表
-遍历控制 CSR，也不启用地址翻译。`activate_token()` 只校验并记录未来地址空间切换边界后执行
-本地 `invtlb`，不能代表 LoongArch 已经完成 paging 接入。共享的 `MemorySet`、`PageTable`、
-RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
+该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
+`CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于
+4 KiB、4 级页表的 page-walk 控制值。当前仍不分配真实 LoongArch 根页表、不安装内核映射、
+不写入 `CSR.PGDL`/`CSR.PGDH` 或页表遍历控制 CSR，也不启用地址翻译。`activate_token()`
+只校验并记录未来地址空间切换边界后执行本地 `invtlb`，不能代表 LoongArch 已经完成 paging
+接入。共享的 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma`
+路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
 `CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer
