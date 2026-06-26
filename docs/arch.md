@@ -10,9 +10,9 @@ riscv64gc-unknown-none-elf
 
 运行环境为 QEMU `virt` machine，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
 仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小
-`loongarch64` 构建后端。LoongArch64 现阶段只包含 linker script、entry 汇编占位、
-QEMU virt 基础常量、ns16550a 早期 UART 输出和早期 halt 入口，不包含 trap、分页、
-用户态或评测路径。
+`loongarch64` 构建后端。LoongArch64 现阶段包含 linker script、entry 汇编、
+QEMU virt 基础常量、ns16550a 早期 UART 输出、早期 heap、最小 trap 框架和 early halt
+入口；分页、用户态和评测路径尚未完成。
 
 ## 架构抽象层边界
 
@@ -85,7 +85,21 @@ high memory window:   0x9000_0000..0xc000_0000
 
 `rust_main_la()` 会先通过早期 UART 输出日志，然后清理 linker script 提供的 `sbss..ebss`，
 再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。该路径尚未启用页表、TLB
-管理、trap 或用户态。
+管理或用户态。
+
+LoongArch64 paging 当前只建立准备边界，不启用硬件分页：
+
+```text
+page size:          4096
+page size bits:     12
+page table levels:  4
+pte count/page:     512
+status:             Disabled
+```
+
+`os/src/arch/loongarch64/paging.rs` 只报告上述状态，不分配页表、不安装内核映射、不切换
+页表 token，也不执行 TLB refill/flush。共享的 `MemorySet`、`PageTable`、RISC-V SV39
+PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer/shutdown 当前仍是占位 platform 接口：`read_timer()` 返回固定 `0`，
 `set_timer()` 只打印 unsupported 日志，`shutdown()` 打印 unsupported 日志后 halt。QEMU

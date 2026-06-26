@@ -4,4 +4,5 @@
 //! contains enough platform description for building a real LoongArch64 ELF.
 
 pub mod platform;
+pub mod paging;
 pub mod trap;
