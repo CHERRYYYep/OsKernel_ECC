@@ -1,0 +1,29 @@
+//! LoongArch64 task context layout for the future scheduler path.
+
+/// LoongArch64 kernel task context.
+///
+/// The layout is matched by `switch.S`: `ra`, `sp`, `fp`, then callee-saved
+/// registers `$r23..$r31`.
+#[repr(C)]
+pub struct TaskContext {
+    /// Return address, `$r1`.
+    ra: usize,
+    /// Stack pointer, `$r3`.
+    sp: usize,
+    /// Frame pointer, `$r22`.
+    fp: usize,
+    /// Callee-saved registers `$r23..$r31`.
+    s: [usize; 9],
+}
+
+impl TaskContext {
+    /// Create an empty LoongArch64 task context.
+    pub const fn zero_init() -> Self {
+        Self {
+            ra: 0,
+            sp: 0,
+            fp: 0,
+            s: [0; 9],
+        }
+    }
+}

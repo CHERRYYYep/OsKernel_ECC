@@ -136,6 +136,13 @@ LoongArch64 当前只有最小 early trap 框架：
 3. Rust handler 通过 early UART 打印异常寄存器并 halt。
 4. 阶段 11 只通过主动 `break` 验证 trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
 
+LoongArch64 context switch 当前只有链接级骨架：
+
+1. `os/src/arch/loongarch64/context.rs` 定义独立的 `TaskContext`，不复用或改变 RISC-V `TaskContext`。
+2. `os/src/arch/loongarch64/switch.S` 导出 `__switch`，保存并恢复 `$r1`、`$r3`、`$r22` 和 `$r23..$r31`。
+3. 当前 LoongArch64 启动路径只报告 `TaskContext` 大小和 `__switch` 地址，不实际进入 scheduler、用户态或任务切换。
+4. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
+
 ## ABI 约定
 
 系统调用遵循 Linux/RISC-V ABI：
