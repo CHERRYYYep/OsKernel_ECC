@@ -69,6 +69,24 @@ virtio-blk 使用固定 MMIO 地址：
 0x1000_2000: optional easy-fs disk
 ```
 
+## LoongArch64 早期内存布局
+
+LoongArch64 当前只支持 QEMU `virt` 上的早期内核入口，不启用分页。阶段 10 的执行假设是
+链接地址、加载地址和当前执行地址一致：
+
+```text
+kernel link/load base: 0x9000_0000
+boot stack:           .bss.stack, 64 KiB
+early heap:           .bss.heap, 64 KiB
+UART MMIO:            0x1fe0_01e0, ns16550a
+low memory window:    0x0000_0000..0x1000_0000
+high memory window:   0x9000_0000..0xc000_0000
+```
+
+`rust_main_la()` 会先通过早期 UART 输出日志，然后清理 linker script 提供的 `sbss..ebss`，
+再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。该路径尚未启用页表、TLB
+管理、trap 或用户态。
+
 ## Trap 与上下文切换
 
 体系结构相关的高风险代码集中在：
