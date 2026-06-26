@@ -119,8 +119,6 @@ pub fn block_current_and_run_next() {
     exit_current_if_sigkill_pending();
 }
 
-use crate::board::QEMUExit;
-
 /// Exit the current 'Running' task and run the next task in task list.
 pub fn exit_current_and_run_next(exit_code: i32) {
     trace!(
@@ -175,11 +173,11 @@ pub fn exit_current_and_run_next(exit_code: i32) {
                 exit_code
             );
             if exit_code != 0 {
-                //crate::sbi::shutdown(255); //255 == -1 for err hint
-                crate::board::QEMU_EXIT_HANDLE.exit_failure();
+                // non-zero idle exit means failure for the QEMU judge harness
+                crate::arch::platform::exit_failure();
             } else {
-                //crate::sbi::shutdown(0); //0 for success hint
-                crate::board::QEMU_EXIT_HANDLE.exit_success();
+                // zero idle exit means success for the QEMU judge harness
+                crate::arch::platform::exit_success();
             }
         }
         if is_judge_root {
@@ -232,9 +230,9 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         if is_judge_root {
             if !judge::spawn_after_exit() {
                 if exit_code != 0 {
-                    crate::board::QEMU_EXIT_HANDLE.exit_failure();
+                    crate::arch::platform::exit_failure();
                 } else {
-                    crate::board::QEMU_EXIT_HANDLE.exit_success();
+                    crate::arch::platform::exit_success();
                 }
             }
         }

@@ -1,9 +1,9 @@
 use super::File;
+use crate::arch::platform::{console_getchar, console_putchar};
 use crate::config::PAGE_SIZE;
 use crate::drivers::BLOCK_DEVICE;
 use crate::fs::ext4;
 use crate::mm::UserBuffer;
-use crate::sbi::{console_getchar, console_putchar};
 use crate::sync::UPSafeCell;
 use crate::task::suspend_current_and_run_next;
 use crate::task::{current_task, pid2process};

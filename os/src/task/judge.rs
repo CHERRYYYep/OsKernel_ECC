@@ -1,4 +1,4 @@
-use crate::board::{QEMUExit, QEMU_EXIT_HANDLE};
+use crate::arch::platform::{exit_failure, exit_success};
 use crate::fs::{list_root_entries, open_file, reset_overlay, File, OpenFlags};
 use crate::sync::UPSafeCell;
 use crate::task::process::ProcessControlBlock;
@@ -674,7 +674,7 @@ pub fn add_initproc() {
     state.running = None;
     drop(state);
     if !spawn_next_action() {
-        QEMU_EXIT_HANDLE.exit_success();
+        exit_success();
     }
 }
 
@@ -683,7 +683,7 @@ pub fn add_shell_initproc() {
     let cwd = String::from("/musl");
     let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
         println!("[kernel] shell init failed: missing /musl/busybox");
-        QEMU_EXIT_HANDLE.exit_failure();
+        exit_failure();
     };
     let image = inode.read_all();
     let args = vec![String::from("busybox"), String::from("sh"), String::from("-i")];

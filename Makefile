@@ -4,14 +4,20 @@
 
 ROOT_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 OS_DIR := $(ROOT_DIR)os
-TARGET := riscv64gc-unknown-none-elf
+RV_ARCH := rv
+RV_TARGET := riscv64gc-unknown-none-elf
+TARGET := $(RV_TARGET)
 MODE := release
-KERNEL_ELF := $(ROOT_DIR)target/$(TARGET)/$(MODE)/os
-KERNEL_RV := $(ROOT_DIR)kernel-rv
-KERNEL_LA := $(ROOT_DIR)kernel-la
+KERNEL_RV_ELF := $(ROOT_DIR)target/$(RV_TARGET)/$(MODE)/os
+KERNEL_RV := $(ROOT_DIR)kernel-$(RV_ARCH)
+# Compatibility artifact required by the judge name contract.
+# This is still the RISC-V ELF today, not a LoongArch kernel.
+KERNEL_LA_COMPAT := $(ROOT_DIR)kernel-la
+KERNEL_ELF := $(KERNEL_RV_ELF)
+KERNEL_LA := $(KERNEL_LA_COMPAT)
 LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
 RUN_TARGET_DIR ?= /tmp/osk-ecc-run-target
-RUN_KERNEL_ELF := $(RUN_TARGET_DIR)/$(TARGET)/$(MODE)/os
+RUN_KERNEL_ELF := $(RUN_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 RUN_KERNEL_RV ?= /tmp/osk-ecc-run-kernel-rv
 FS_IMG ?= $(ROOT_DIR)sdcard-rv.img
 MEM ?= 1G
@@ -38,11 +44,12 @@ kernel:
 
 kernel-rv: kernel
 	@rm -f $(KERNEL_RV)
-	@cp $(KERNEL_ELF) $(KERNEL_RV)
+	@cp $(KERNEL_RV_ELF) $(KERNEL_RV)
 
 kernel-la: kernel
-	@rm -f $(KERNEL_LA)
-	@cp $(KERNEL_ELF) $(KERNEL_LA)
+	@echo "kernel-la: compatibility artifact copied from RISC-V build"
+	@rm -f $(KERNEL_LA_COMPAT)
+	@cp $(KERNEL_RV_ELF) $(KERNEL_LA_COMPAT)
 
 disk-img-optional:
 	@if [ -e "$(ROOT_DIR)disk.img" ]; then \

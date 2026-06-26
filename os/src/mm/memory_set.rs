@@ -4,14 +4,13 @@ use super::{frame_alloc, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
+use crate::arch::riscv64::paging;
 use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE};
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::arch::asm;
 use lazy_static::*;
-use riscv::register::satp;
 
 extern "C" {
     fn stext();
@@ -161,9 +160,7 @@ impl MemorySet {
                 None,
             );
         }
-        unsafe {
-            asm!("sfence.vma");
-        }
+        paging::flush_tlb_all();
     }
     /// Add permissions to already mapped user pages in a virtual range.
     pub fn add_permissions(
@@ -185,9 +182,7 @@ impl MemorySet {
                 area.map_perm |= permission;
             }
         }
-        unsafe {
-            asm!("sfence.vma");
-        }
+        paging::flush_tlb_all();
     }
     /// Allocate one page for an anonymous mmap area after a user page fault.
     pub fn handle_lazy_page_fault(
@@ -222,9 +217,7 @@ impl MemorySet {
         if !area.map_one_checked(&mut self.page_table, vpn) {
             return false;
         }
-        unsafe {
-            asm!("sfence.vma");
-        }
+        paging::flush_tlb_all();
         true
     }
     /// Insert a user mmap area backed by pre-existing shared physical frames.
@@ -255,9 +248,7 @@ impl MemorySet {
             map_area.data_frames.insert(vpn, frame);
         }
         self.areas.push(map_area);
-        unsafe {
-            asm!("sfence.vma");
-        }
+        paging::flush_tlb_all();
         true
     }
     /// remove a area
@@ -270,9 +261,7 @@ impl MemorySet {
         {
             area.unmap(&mut self.page_table);
             self.areas.remove(idx);
-            unsafe {
-                asm!("sfence.vma");
-            }
+            paging::flush_tlb_all();
         }
     }
     /// Add a new MapArea into this MemorySet.
@@ -618,11 +607,7 @@ impl MemorySet {
     }
     /// Change page table by writing satp CSR Register.
     pub fn activate(&self) {
-        let satp = self.page_table.token();
-        unsafe {
-            satp::write(satp);
-            asm!("sfence.vma");
-        }
+        paging::activate_token(self.page_table.token());
     }
     /// Translate a virtual page number to a page table entry
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
@@ -693,9 +678,7 @@ impl MemorySet {
                 idx += 1;
             }
         }
-        unsafe {
-            asm!("sfence.vma");
-        }
+        paging::flush_tlb_all();
     }
 
     ///Remove all `MapArea`

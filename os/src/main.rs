@@ -35,6 +35,7 @@ extern crate bitflags;
 #[path = "boards/qemu.rs"]
 mod board;
 
+pub mod arch;
 #[macro_use]
 mod console;
 pub mod config;

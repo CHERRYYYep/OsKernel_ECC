@@ -11,12 +11,12 @@ pub const KERNEL_HEAP_SIZE: usize = 0x400_0000;
 /// physical memory end address
 pub const MEMORY_END: usize = 0x88000000;
 /// page size : 4KB
-pub const PAGE_SIZE: usize = 0x1000;
+pub use crate::arch::riscv64::paging::PAGE_SIZE;
 /// page size bits: 12
-pub const PAGE_SIZE_BITS: usize = 0xc;
+pub use crate::arch::riscv64::paging::PAGE_SIZE_BITS;
 /// the virtual addr of trapoline
-pub const TRAMPOLINE: usize = usize::MAX - PAGE_SIZE + 1;
+pub use crate::arch::riscv64::paging::TRAMPOLINE;
 /// the virtual addr of trap context
-pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
+pub use crate::arch::riscv64::paging::TRAP_CONTEXT_BASE;
 /// qemu board info
-pub use crate::board::{CLOCK_FREQ, MMIO};
+pub use crate::arch::platform::{CLOCK_FREQ, MMIO};

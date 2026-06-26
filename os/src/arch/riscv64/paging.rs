@@ -1,0 +1,112 @@
+//! RISC-V 64 SV39 paging constants and helpers.
+
+use core::arch::asm;
+
+use riscv::register::satp;
+
+/// Page size in bytes used by SV39.
+pub const PAGE_SIZE: usize = 0x1000;
+/// Page offset width used by SV39.
+pub const PAGE_SIZE_BITS: usize = 0xc;
+/// Physical address width used by this SV39 kernel.
+pub const PA_WIDTH: usize = 56;
+/// Virtual address width used by SV39.
+pub const VA_WIDTH: usize = 39;
+/// Physical page number width used by this SV39 kernel.
+pub const PPN_WIDTH: usize = PA_WIDTH - PAGE_SIZE_BITS;
+/// Virtual page number width used by SV39.
+pub const VPN_WIDTH: usize = VA_WIDTH - PAGE_SIZE_BITS;
+/// Number of page-table levels in SV39.
+pub const PAGE_TABLE_LEVELS: usize = 3;
+/// Number of entries in one SV39 page-table page.
+pub const PTE_COUNT: usize = 512;
+/// Mask selecting one SV39 VPN index.
+pub const VPN_INDEX_MASK: usize = PTE_COUNT - 1;
+/// Bit shift of the physical page number inside an SV39 PTE.
+pub const PTE_PPN_SHIFT: usize = 10;
+/// Mask for the physical page number field inside an SV39 PTE.
+pub const PTE_PPN_MASK: usize = (1usize << PPN_WIDTH) - 1;
+/// SV39 mode value for `satp`.
+pub const SATP_MODE: usize = 8;
+/// Virtual address of the trampoline page.
+pub const TRAMPOLINE: usize = usize::MAX - PAGE_SIZE + 1;
+/// Base virtual address of per-thread trap contexts.
+pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
+
+/// Mask a physical address to the supported width.
+pub const fn mask_phys_addr(addr: usize) -> usize {
+    addr & ((1usize << PA_WIDTH) - 1)
+}
+
+/// Mask a physical page number to the supported width.
+pub const fn mask_phys_page_num(ppn: usize) -> usize {
+    ppn & ((1usize << PPN_WIDTH) - 1)
+}
+
+/// Mask a virtual address to the SV39 canonical low bits.
+pub const fn mask_virt_addr(addr: usize) -> usize {
+    addr & ((1usize << VA_WIDTH) - 1)
+}
+
+/// Mask a virtual page number to the SV39 canonical low bits.
+pub const fn mask_virt_page_num(vpn: usize) -> usize {
+    vpn & ((1usize << VPN_WIDTH) - 1)
+}
+
+/// Sign-extend a masked SV39 virtual address to `usize`.
+pub const fn sign_extend_virt_addr(addr: usize) -> usize {
+    if addr >= (1usize << (VA_WIDTH - 1)) {
+        addr | (!((1usize << VA_WIDTH) - 1))
+    } else {
+        addr
+    }
+}
+
+/// Extract the physical page number field from an SV39 PTE.
+pub const fn pte_ppn(bits: usize) -> usize {
+    (bits >> PTE_PPN_SHIFT) & PTE_PPN_MASK
+}
+
+/// Build raw SV39 PTE bits from a physical page number and flag bits.
+pub const fn pte_bits(ppn: usize, flags: usize) -> usize {
+    (ppn << PTE_PPN_SHIFT) | flags
+}
+
+/// Extract the root physical page number from an SV39 `satp` token.
+pub const fn token_ppn(token: usize) -> usize {
+    token & PTE_PPN_MASK
+}
+
+/// Build an SV39 `satp` token from a root physical page number.
+pub const fn make_token(root_ppn: usize) -> usize {
+    (SATP_MODE << 60) | root_ppn
+}
+
+/// Break a virtual page number into SV39 page-table indexes.
+pub fn vpn_indexes(mut vpn: usize) -> [usize; PAGE_TABLE_LEVELS] {
+    let mut idx = [0usize; PAGE_TABLE_LEVELS];
+    for i in (0..PAGE_TABLE_LEVELS).rev() {
+        idx[i] = vpn & VPN_INDEX_MASK;
+        vpn >>= 9;
+    }
+    idx
+}
+
+/// Flush all address translations from the local TLB.
+pub fn flush_tlb_all() {
+    // SAFETY: `sfence.vma` is the architectural RISC-V instruction used after
+    // modifying page tables or switching address spaces. It does not access
+    // Rust-managed memory directly.
+    unsafe {
+        asm!("sfence.vma");
+    }
+}
+
+/// Activate an SV39 address space token.
+pub fn activate_token(token: usize) {
+    // The caller provides an SV39 `satp` token built from a live root
+    // page-table page. Switching `satp` is required to activate the address
+    // space before flushing stale translations.
+    satp::write(token);
+    flush_tlb_all();
+}

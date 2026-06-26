@@ -15,6 +15,7 @@
 mod context;
 
 use crate::config::TRAMPOLINE;
+use crate::arch::riscv64::trap as arch_trap;
 use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
     check_process_alarms, check_signals_of_current, current_add_signal, current_process,
@@ -22,14 +23,7 @@ use crate::task::{
     suspend_current_and_run_next, SignalFlags,
 };
 use crate::timer::{check_timer, get_time_us, set_next_trigger};
-use core::arch::{asm, global_asm};
-use riscv::register::{
-    mtvec::TrapMode,
-    scause::{self, Exception, Interrupt, Trap},
-    sie, stval, stvec,
-};
-
-global_asm!(include_str!("trap.S"));
+use riscv::register::scause::{Exception, Interrupt, Trap};
 
 /// Initialize trap handling
 pub fn init() {
@@ -37,33 +31,24 @@ pub fn init() {
 }
 /// set trap entry for traps happen in kernel(supervisor) mode
 fn set_kernel_trap_entry() {
-    extern "C" {
-        fn __trap_from_kernel();
-    }
-    unsafe {
-        stvec::write(__trap_from_kernel as *const () as usize, TrapMode::Direct);
-    }
+    arch_trap::set_kernel_trap_entry();
 }
 /// set trap entry for traps happen in user mode
 fn set_user_trap_entry() {
-    unsafe {
-        stvec::write(TRAMPOLINE as usize, TrapMode::Direct);
-    }
+    arch_trap::set_user_trap_entry(TRAMPOLINE);
 }
 
 /// enable timer interrupt in supervisor mode
 pub fn enable_timer_interrupt() {
-    unsafe {
-        sie::set_stimer();
-    }
+    arch_trap::enable_timer_interrupt();
 }
 
 /// trap handler
 #[no_mangle]
 pub fn trap_handler() -> ! {
     set_kernel_trap_entry();
-    let scause = scause::read();
-    let stval = stval::read();
+    let scause = arch_trap::read_scause();
+    let stval = arch_trap::read_stval();
     // trace!("into {:?}", scause.cause());
     match scause.cause() {
         Trap::Exception(Exception::UserEnvCall) => {
@@ -149,34 +134,19 @@ pub fn trap_return() -> ! {
     set_user_trap_entry();
     let trap_cx_user_va = current_trap_cx_user_va();
     let user_satp = current_user_token();
-    extern "C" {
-        fn __alltraps();
-        fn __restore();
-    }
-    let restore_va =
-        __restore as *const () as usize - __alltraps as *const () as usize + TRAMPOLINE;
+    let restore_va = arch_trap::restore_va(TRAMPOLINE);
     // trace!("[kernel] trap_return: ..before return");
-    unsafe {
-        asm!(
-            "fence.i",
-            "jr {restore_va}",         // jump to new addr of __restore asm function
-            restore_va = in(reg) restore_va,
-            in("a0") trap_cx_user_va,      // a0 = virt addr of Trap Context
-            in("a1") user_satp,        // a1 = phy addr of usr page table
-            options(noreturn)
-        );
-    }
+    arch_trap::jump_to_restore(restore_va, trap_cx_user_va, user_satp);
 }
 
 /// handle trap from kernel
 #[no_mangle]
 pub fn trap_from_kernel() -> ! {
-    use riscv::register::sepc;
     panic!(
         "a trap {:?} from kernel! stval={:#x} sepc={:#x}",
-        scause::read().cause(),
-        stval::read(),
-        sepc::read(),
+        arch_trap::read_scause().cause(),
+        arch_trap::read_stval(),
+        arch_trap::read_sepc(),
     );
 }
 

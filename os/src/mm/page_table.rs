@@ -1,5 +1,6 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 use super::{frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
+use crate::arch::riscv64::paging;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,7 +32,7 @@ impl PageTableEntry {
     /// Create a new page table entry
     pub fn new(ppn: PhysPageNum, flags: PTEFlags) -> Self {
         PageTableEntry {
-            bits: ppn.0 << 10 | flags.bits as usize,
+            bits: paging::pte_bits(ppn.0, flags.bits as usize),
         }
     }
     /// Create an empty page table entry
@@ -40,7 +41,7 @@ impl PageTableEntry {
     }
     /// Get the physical page number from the page table entry
     pub fn ppn(&self) -> PhysPageNum {
-        (self.bits >> 10 & ((1usize << 44) - 1)).into()
+        paging::pte_ppn(self.bits).into()
     }
     /// Get the flags from the page table entry
     pub fn flags(&self) -> PTEFlags {
@@ -83,7 +84,7 @@ impl PageTable {
     /// Temporarily used to get arguments from user space.
     pub fn from_token(satp: usize) -> Self {
         Self {
-            root_ppn: PhysPageNum::from(satp & ((1usize << 44) - 1)),
+            root_ppn: PhysPageNum::from(paging::token_ppn(satp)),
             frames: Vec::new(),
         }
     }
@@ -163,7 +164,7 @@ impl PageTable {
     }
     /// get the token from the page table
     pub fn token(&self) -> usize {
-        8usize << 60 | self.root_ppn.0
+        paging::make_token(self.root_ppn.0)
     }
 }
 

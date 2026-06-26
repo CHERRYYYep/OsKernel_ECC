@@ -1,0 +1,11 @@
+//! Architecture-specific interfaces.
+//!
+//! The kernel currently builds and runs on RISC-V 64. This module provides a
+//! narrow boundary for platform and architecture hooks while keeping the
+//! existing RISC-V implementation in place.
+
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::platform;

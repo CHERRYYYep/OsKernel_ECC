@@ -2,17 +2,40 @@
 
 ## 目标架构
 
-当前内核目标架构固定为：
+当前真实支持的内核目标架构固定为：
 
 ```text
 riscv64gc-unknown-none-elf
 ```
 
 运行环境为 QEMU `virt` machine，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
+仓库已经建立 `os/src/arch/` 抽象层骨架，但当前只有 `riscv64` 后端，不包含真实的
+LoongArch 或其他第二架构实现。
+
+## 架构抽象层边界
+
+当前抽象层采用保守拆分，保持既有 RISC-V 64 行为不变：
+
+1. `os/src/arch/mod.rs` 通过 `target_arch = "riscv64"` 暴露当前后端和 `arch::platform`。
+2. `os/src/arch/riscv64/platform.rs` 封装 QEMU virt/OpenSBI 相关的 console、timer、shutdown、QEMU exit 和 MMIO/CLOCK 常量。
+3. `os/src/arch/riscv64/sbi.rs` 保存当前 RISC-V OpenSBI legacy call 与 QEMU UART exit 的底层实现。
+4. `os/src/arch/riscv64/trap.rs` 归档 trap entry 汇编包含、CSR helper 和跳转到 trampoline restore 的入口。
+5. `os/src/arch/riscv64/switch.rs` 归档 `__switch` 汇编包含与 Rust FFI 声明。
+6. `os/src/arch/riscv64/paging.rs` 归档 SV39、`satp`、`sfence.vma`、PTE layout、`TRAMPOLINE` 和 `TRAP_CONTEXT_BASE` 等页表相关依赖。
+
+为了降低迁移风险，`os/src/config.rs`、`os/src/sbi.rs`、`os/src/task/switch.rs` 等旧入口仍保留
+兼容 re-export。上层新代码应优先通过 `arch` 层访问架构和平台功能。
+
+## 构建产物
+
+根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。当前真实支持的内核仍只有
+RISC-V 64；`kernel-la` 是为了满足评测产物命名要求而复制出的兼容文件，内容仍是同一个
+RISC-V ELF，不表示已经支持 LoongArch。
 
 ## 地址空间
 
-内核使用 RISC-V SV39 页表。主要常量定义在 `os/src/config.rs`：
+内核使用 RISC-V SV39 页表。主要架构常量由 `os/src/arch/riscv64/paging.rs` 定义，并经
+`os/src/config.rs` 兼容导出：
 
 ```text
 PAGE_SIZE = 0x1000
@@ -24,11 +47,12 @@ TRAMPOLINE = usize::MAX - PAGE_SIZE + 1
 TRAP_CONTEXT_BASE = TRAMPOLINE - PAGE_SIZE
 ```
 
-内核页表由 `MemorySet::new_kernel()` 构造，并在 `mm::init()` 中激活。
+内核页表由 `MemorySet::new_kernel()` 构造，并在 `mm::init()` 中激活。页表切换通过
+`arch::riscv64::paging::activate_token()` 写入 `satp` 后执行 `sfence.vma`。
 
 ## QEMU virt 平台
 
-板级配置位于 `os/src/boards/qemu.rs`。当前依赖的主要设备包括：
+板级基础常量保留在 `os/src/boards/qemu.rs`，上层通过 `arch::platform` 使用。当前依赖的主要设备包括：
 
 1. SBI console，用于字符输入输出。
 2. SBI timer，用于时钟中断。
@@ -47,6 +71,8 @@ virtio-blk 使用固定 MMIO 地址：
 体系结构相关的高风险代码集中在：
 
 ```text
+os/src/arch/riscv64/trap.rs
+os/src/arch/riscv64/switch.rs
 os/src/trap/trap.S
 os/src/trap/context.rs
 os/src/task/switch.S
@@ -54,6 +80,14 @@ os/src/task/context.rs
 ```
 
 `TrapContext` 保存用户态 trap 现场，`TaskContext` 保存内核任务调度现场。trap 返回通过 trampoline 代码恢复用户寄存器和用户页表，context switch 通过 `__switch` 在内核栈之间切换。
+
+当前整理没有改变结构体布局、汇编保存约定、寄存器偏移或 `sret` 返回路径。相关假设如下：
+
+1. OpenSBI 进入后内核运行于 RISC-V S-mode。
+2. 用户程序运行于 U-mode，并通过 `ecall` 进入内核。
+3. trap entry 保存通用寄存器、`sstatus` 和 `sepc` 到 `TrapContext`。
+4. trap return 通过 `__restore` 切回用户页表并执行 `sret`。
+5. `__switch` 遵循 RISC-V calling convention，只保存和恢复 callee-saved 寄存器、`ra` 与 `sp`。
 
 ## ABI 约定
 
@@ -66,3 +100,21 @@ a0: return value
 ```
 
 成功通常返回非负值，错误返回负 errno，例如未实现系统调用返回 `-38` (`ENOSYS`)。
+
+## 新增第二架构必须补齐的内容
+
+当前 `arch` 层只是为后续多架构预留边界。新增 LoongArch 或其他第二架构时，至少需要补齐：
+
+1. Rust target、`.cargo/config.toml` 配置和根目录 `Makefile` 构建目标。
+2. 对应架构的 linker script，明确内核加载地址、段布局、trampoline 或等价入口布局。
+3. 裸机 entry asm、启动栈、清 BSS、进入 Rust 入口的约定。
+4. trap entry、trap handler 入口、trap return 和用户态返回路径。
+5. `TrapContext` 与 `TaskContext` 的结构体布局、对齐、寄存器保存约定和汇编偏移。
+6. context switch 汇编实现，并核对 calling convention。
+7. 页表格式、地址宽度、PTE flags、地址空间 token、TLB flush 和地址空间切换接口。
+8. timer、console、shutdown、machine/supervisor call 或对应固件接口。
+9. 板级 MMIO 地址、块设备和其他驱动入口。
+10. QEMU 或目标模拟器启动命令、BIOS/firmware 配置、磁盘镜像挂载方式。
+11. 用户态 ELF machine、syscall ABI、参数寄存器、返回值和错误码约定验证。
+
+在这些内容完成前，`kernel-la` 不应被描述为真实 LoongArch 内核。

@@ -1,7 +1,6 @@
 use super::File;
+use crate::arch::platform::{console_getchar, console_putchar};
 use crate::mm::UserBuffer;
-use crate::sbi::console_getchar;
-use crate::sbi::console_putchar;
 use crate::task::suspend_current_and_run_next;
 use alloc::string::{String, ToString};
 

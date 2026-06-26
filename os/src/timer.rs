@@ -2,14 +2,13 @@
 
 use core::cmp::Ordering;
 
+use crate::arch::platform::{read_timer, set_timer};
 use crate::config::CLOCK_FREQ;
-use crate::sbi::set_timer;
 use crate::sync::UPSafeCell;
 use crate::task::{current_task, wakeup_task, TaskControlBlock};
 use alloc::collections::BinaryHeap;
 use alloc::sync::Arc;
 use lazy_static::*;
-use riscv::register::time;
 /// The number of ticks per second
 const TICKS_PER_SEC: usize = 100;
 /// The number of milliseconds per second
@@ -20,17 +19,17 @@ const MICRO_PER_SEC: usize = 1_000_000;
 
 /// Get the current time in ticks
 pub fn get_time() -> usize {
-    time::read()
+    read_timer()
 }
 
 /// Get the current time in milliseconds
 pub fn get_time_ms() -> usize {
-    time::read() * MSEC_PER_SEC / CLOCK_FREQ
+    read_timer() * MSEC_PER_SEC / CLOCK_FREQ
 }
 
 /// get current time in microseconds
 pub fn get_time_us() -> usize {
-    let raw = ((time::read() as u128) * (MICRO_PER_SEC as u128) / (CLOCK_FREQ as u128)) as usize;
+    let raw = ((read_timer() as u128) * (MICRO_PER_SEC as u128) / (CLOCK_FREQ as u128)) as usize;
     let mut last = LAST_TIME_US.exclusive_access();
     if raw > *last {
         *last = raw;
