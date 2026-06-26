@@ -117,6 +117,11 @@ pub const CSR_DMWIN1: usize = 0x181;
 
 const CRMD_PG: usize = 1 << 4;
 const CRMD_DA: usize = 1 << 3;
+const DMW_PABITS: usize = 48;
+const DMW_PLV0: usize = 1 << 0;
+const DMW_MAT_COHERENT_CACHED: usize = 1 << 4;
+const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
+const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
 const PWCTL0_PTBASE_SHIFT: usize = 0;
 const PWCTL0_PTWIDTH_SHIFT: usize = 5;
 const PWCTL0_DIR0BASE_SHIFT: usize = 10;
@@ -157,6 +162,8 @@ struct EarlyPageWalkInstall {
     pwctl1: usize,
     stlbpgsize: usize,
     rvacfg: usize,
+    dmwin0: usize,
+    dmwin1: usize,
     installed: bool,
 }
 
@@ -566,14 +573,16 @@ pub fn report_status() {
         plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] paging install installed={} pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x}\n",
+        "[kernel-la] paging install installed={} pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
         install.installed,
         install.pgdl,
         install.pgdh,
         install.pwctl0,
         install.pwctl1,
         install.stlbpgsize,
-        install.rvacfg
+        install.rvacfg,
+        install.dmwin0,
+        install.dmwin1
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging csr-after pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} da={} pg={}\n",
@@ -649,15 +658,21 @@ fn install_early_page_walk(
             pwctl1: plan.pwctl1,
             stlbpgsize: plan.stlbpgsize,
             rvacfg: plan.rvacfg,
+            dmwin0: planned_dmwin0(),
+            dmwin1: planned_dmwin1(),
             installed: false,
         };
     }
     let root_addr = early_root.root_ppn << PAGE_SIZE_BITS;
+    let dmwin0 = planned_dmwin0();
+    let dmwin1 = planned_dmwin1();
     compiler_fence(Ordering::Release);
     write_csr::<CSR_PWCTL0>(plan.pwctl0);
     write_csr::<CSR_PWCTL1>(plan.pwctl1);
     write_csr::<CSR_STLBPGSIZE>(plan.stlbpgsize);
     write_csr::<CSR_RVACFG>(plan.rvacfg);
+    write_csr::<CSR_DMWIN0>(dmwin0);
+    write_csr::<CSR_DMWIN1>(dmwin1);
     write_csr::<CSR_PGDL>(root_addr);
     write_csr::<CSR_PGDH>(root_addr);
     flush_tlb_all();
@@ -669,8 +684,18 @@ fn install_early_page_walk(
         pwctl1: plan.pwctl1,
         stlbpgsize: plan.stlbpgsize,
         rvacfg: plan.rvacfg,
+        dmwin0,
+        dmwin1,
         installed: true,
     }
+}
+
+const fn planned_dmwin0() -> usize {
+    DMW0_BASE | DMW_PLV0
+}
+
+const fn planned_dmwin1() -> usize {
+    DMW1_BASE | DMW_MAT_COHERENT_CACHED | DMW_PLV0
 }
 
 fn early_table_ppn(index: usize) -> usize {
