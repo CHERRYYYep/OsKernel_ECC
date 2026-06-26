@@ -167,6 +167,19 @@ struct EarlyPageWalkInstall {
     installed: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EarlyWalkReadiness {
+    kernel_entry: Option<usize>,
+    trap_entry: Option<usize>,
+    boot_stack_entry: Option<usize>,
+    early_table_entry: Option<usize>,
+    uart_entry: Option<usize>,
+    kernel_current_dmw: bool,
+    uart_current_dmw: bool,
+    kernel_dmw_alias: usize,
+    uart_dmw_alias: usize,
+}
+
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
         entries: [0; PTE_COUNT],
@@ -506,6 +519,7 @@ pub fn report_status() {
     let plan = planned_page_walk_config();
     let early_root = build_early_root_table();
     let install = install_early_page_walk(&early_root, plan);
+    let readiness = inspect_early_walk_readiness();
     let after = read_registers();
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
@@ -612,6 +626,18 @@ pub fn report_status() {
         pte_flags(early_root.uart_leaf)
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging readiness kernel_walk={} trap_walk={} stack_walk={} table_walk={} uart_walk={} kernel_dmw_current={} uart_dmw_current={} kernel_dmw_alias={:#x} uart_dmw_alias={:#x}\n",
+        readiness.kernel_entry.is_some(),
+        readiness.trap_entry.is_some(),
+        readiness.boot_stack_entry.is_some(),
+        readiness.early_table_entry.is_some(),
+        readiness.uart_entry.is_some(),
+        readiness.kernel_current_dmw,
+        readiness.uart_current_dmw,
+        readiness.kernel_dmw_alias,
+        readiness.uart_dmw_alias
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -696,6 +722,74 @@ const fn planned_dmwin0() -> usize {
 
 const fn planned_dmwin1() -> usize {
     DMW1_BASE | DMW_MAT_COHERENT_CACHED | DMW_PLV0
+}
+
+fn inspect_early_walk_readiness() -> EarlyWalkReadiness {
+    extern "C" {
+        fn _start();
+        fn loongarch_trap_entry();
+        fn boot_stack_top();
+    }
+    let kernel_entry = _start as *const () as usize;
+    let trap_entry = loongarch_trap_entry as *const () as usize;
+    let boot_stack = boot_stack_top as *const () as usize - core::mem::size_of::<usize>();
+    let early_table = early_table_addr(EARLY_TABLE_ROOT);
+    let kernel_dmw_alias = DMW1_BASE | mask_phys_addr(kernel_entry);
+    let uart_dmw_alias = DMW0_BASE | mask_phys_addr(platform::UART_BASE);
+    EarlyWalkReadiness {
+        kernel_entry: software_walk_leaf(kernel_entry),
+        trap_entry: software_walk_leaf(trap_entry),
+        boot_stack_entry: software_walk_leaf(boot_stack),
+        early_table_entry: software_walk_leaf(early_table),
+        uart_entry: software_walk_leaf(platform::UART_BASE),
+        kernel_current_dmw: dmw_matches_current_address(kernel_entry, planned_dmwin1()),
+        uart_current_dmw: dmw_matches_current_address(platform::UART_BASE, planned_dmwin0()),
+        kernel_dmw_alias,
+        uart_dmw_alias,
+    }
+}
+
+fn software_walk_leaf(addr: usize) -> Option<usize> {
+    let indexes = vpn_indexes(addr >> PAGE_SIZE_BITS);
+    let mut table = EARLY_TABLE_ROOT;
+    for (level, index) in indexes.into_iter().enumerate() {
+        let entry = early_table_entry(table, index);
+        if entry & PTE_FLAG_VALID == 0 {
+            return None;
+        }
+        if level == PAGE_TABLE_LEVELS - 1 {
+            return Some(entry);
+        }
+        table = early_table_index_from_ppn(pte_ppn(entry))?;
+    }
+    None
+}
+
+fn early_table_entry(table: usize, index: usize) -> usize {
+    if table >= EARLY_TABLE_COUNT || index >= PTE_COUNT {
+        return 0;
+    }
+    unsafe {
+        // SAFETY: Bounds are checked above, and the early table storage is
+        // private to the single-core LoongArch64 early boot path.
+        let base = addr_of_mut!(EARLY_PAGE_TABLES) as *mut EarlyPageTablePage;
+        (*base.add(table)).entries[index]
+    }
+}
+
+fn early_table_index_from_ppn(ppn: usize) -> Option<usize> {
+    let base = early_table_ppn(EARLY_TABLE_ROOT);
+    let offset = ppn.checked_sub(base)?;
+    if offset < EARLY_TABLE_COUNT {
+        Some(offset)
+    } else {
+        None
+    }
+}
+
+fn dmw_matches_current_address(addr: usize, dmwin: usize) -> bool {
+    let segment = dmwin & (0xffffusize << DMW_PABITS);
+    segment != 0 && (addr & (0xffffusize << DMW_PABITS)) == segment
 }
 
 fn early_table_ppn(index: usize) -> usize {

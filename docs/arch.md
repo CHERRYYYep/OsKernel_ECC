@@ -120,9 +120,11 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 如果 early root table 完整覆盖当前 early kernel 范围，启动路径会把 root table 物理地址写入
 `CSR.PGDL`/`CSR.PGDH`，并写入 `CSR.PWCTL0`、`CSR.PWCTL1`、`CSR.STLBPGSIZE` 和
 `CSR.RVACFG` 后读回报告；同时预配置 `CSR.DMWIN0` 为 PLV0 uncached direct map、`CSR.DMWIN1`
-为 PLV0 cached direct map。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译；这些
-CSR 写入只是下一步启用 translated addressing 和接入 `mm::init` 前的硬件配置自检，不代表
-LoongArch 已经完成共享 `mm::init`、用户页表或地址空间切换接入。
+为 PLV0 cached direct map。启动日志还会用软件 walk 检查 early root table 是否覆盖 `_start`、
+`loongarch_trap_entry`、boot stack、early page table storage 和 UART MMIO，并报告当前链接地址是否
+直接命中 DMW 段以及未来可使用的 DMW alias。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址
+翻译；这些 CSR 写入和 readiness 检查只是下一步启用 translated addressing 和接入 `mm::init`
+前的硬件配置自检，不代表 LoongArch 已经完成共享 `mm::init`、用户页表或地址空间切换接入。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
