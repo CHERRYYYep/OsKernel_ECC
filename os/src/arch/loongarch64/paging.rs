@@ -180,6 +180,18 @@ struct EarlyWalkReadiness {
     uart_dmw_alias: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PageWalkLayoutReport {
+    ptbase: usize,
+    ptwidth: usize,
+    dir_bases: [usize; PAGE_TABLE_LEVELS - 1],
+    dir_widths: [usize; PAGE_TABLE_LEVELS - 1],
+    pte_width_64: bool,
+    page_table_width_64: bool,
+    covers_vpn: bool,
+    matches_software_walk: bool,
+}
+
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
         entries: [0; PTE_COUNT],
@@ -520,6 +532,7 @@ pub fn report_status() {
     let early_root = build_early_root_table();
     let install = install_early_page_walk(&early_root, plan);
     let readiness = inspect_early_walk_readiness();
+    let walk_layout = inspect_page_walk_layout(plan);
     let after = read_registers();
     let sample_va = platform::KERNEL_BASE >> PAGE_SIZE_BITS;
     let sample_indexes = vpn_indexes(sample_va);
@@ -585,6 +598,17 @@ pub fn report_status() {
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging planned pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x}\n",
         plan.pwctl0, plan.pwctl1, plan.stlbpgsize, plan.rvacfg
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging walk-layout pt=({},{}) dirs={:?}/{:?} pte64={} table64={} covers_vpn={} software_match={}\n",
+        walk_layout.ptbase,
+        walk_layout.ptwidth,
+        walk_layout.dir_bases,
+        walk_layout.dir_widths,
+        walk_layout.pte_width_64,
+        walk_layout.page_table_width_64,
+        walk_layout.covers_vpn,
+        walk_layout.matches_software_walk
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging install installed={} pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
@@ -722,6 +746,44 @@ const fn planned_dmwin0() -> usize {
 
 const fn planned_dmwin1() -> usize {
     DMW1_BASE | DMW_MAT_COHERENT_CACHED | DMW_PLV0
+}
+
+fn inspect_page_walk_layout(plan: PageWalkConfig) -> PageWalkLayoutReport {
+    let ptbase = field(plan.pwctl0, PWCTL0_PTBASE_SHIFT, 5);
+    let ptwidth = field(plan.pwctl0, PWCTL0_PTWIDTH_SHIFT, 5);
+    let dir_bases = [
+        field(plan.pwctl0, PWCTL0_DIR0BASE_SHIFT, 5),
+        field(plan.pwctl0, PWCTL0_DIR1BASE_SHIFT, 5),
+        field(plan.pwctl1, PWCTL1_DIR2BASE_SHIFT, 6),
+    ];
+    let dir_widths = [
+        field(plan.pwctl0, PWCTL0_DIR0WIDTH_SHIFT, 5),
+        field(plan.pwctl0, PWCTL0_DIR1WIDTH_SHIFT, 5),
+        field(plan.pwctl1, PWCTL1_DIR2WIDTH_SHIFT, 6),
+    ];
+    let pte_width_64 = field(plan.pwctl0, PWCTL0_PTEW_SHIFT, 2) == PAGE_WALK_PTEW_64BIT;
+    let page_table_width_64 = field(plan.pwctl1, PWCTL1_PTW_SHIFT, 1) == PAGE_WALK_PTW_64BIT;
+    let covers_vpn = ptbase == PAGE_SIZE_BITS
+        && ptwidth == PAGE_WALK_WIDTH
+        && dir_bases[0] == PAGE_SIZE_BITS + PAGE_WALK_WIDTH
+        && dir_bases[1] == PAGE_SIZE_BITS + PAGE_WALK_WIDTH * 2
+        && dir_bases[2] == PAGE_SIZE_BITS + PAGE_WALK_WIDTH * 3
+        && dir_widths == [PAGE_WALK_WIDTH; PAGE_TABLE_LEVELS - 1]
+        && ptbase + ptwidth + dir_widths.iter().sum::<usize>() == PAGE_SIZE_BITS + VPN_WIDTH;
+    PageWalkLayoutReport {
+        ptbase,
+        ptwidth,
+        dir_bases,
+        dir_widths,
+        pte_width_64,
+        page_table_width_64,
+        covers_vpn,
+        matches_software_walk: covers_vpn && pte_width_64 && page_table_width_64,
+    }
+}
+
+const fn field(value: usize, shift: usize, width: usize) -> usize {
+    (value >> shift) & ((1usize << width) - 1)
 }
 
 fn inspect_early_walk_readiness() -> EarlyWalkReadiness {
