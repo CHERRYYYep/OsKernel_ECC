@@ -50,9 +50,12 @@ pub extern "C" fn rust_main_la() -> ! {
     heap_smoke_test();
     loongarch64::platform::console_write_str("[kernel-la] trap init begin\n");
     loongarch64::trap::init();
+    let _trap_smoke_entry: fn() -> ! = loongarch64::trap::trigger_test_exception;
     loongarch64::platform::console_write_str("[kernel-la] trap init done\n");
-    loongarch64::platform::console_write_str("[kernel-la] trigger trap\n");
-    loongarch64::trap::trigger_test_exception();
+    let ticks = loongarch64::platform::read_timer();
+    loongarch64::platform::console_write_fmt(format_args!("[kernel-la] timer ticks={ticks}\n"));
+    loongarch64::platform::set_timer(ticks + 1);
+    loongarch64::platform::shutdown();
 }
 
 fn clear_bss() {

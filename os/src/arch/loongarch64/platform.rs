@@ -65,6 +65,30 @@ pub fn console_write_fmt(args: fmt::Arguments<'_>) {
     let _ = Console.write_fmt(args);
 }
 
+/// Read the current LoongArch64 timer value.
+///
+/// The early backend has not wired the QEMU virt timer yet, so this returns a
+/// stable placeholder and keeps the unsupported state explicit in logs.
+pub fn read_timer() -> usize {
+    0
+}
+
+/// Program the next LoongArch64 timer interrupt.
+///
+/// Timer interrupts are not enabled in the early backend yet.
+pub fn set_timer(_next: usize) {
+    console_write_str("[kernel-la] timer set unsupported\n");
+}
+
+/// Shut down the LoongArch64 platform.
+///
+/// A real QEMU exit or firmware reset path is not wired yet, so this reports
+/// the limitation and halts.
+pub fn shutdown() -> ! {
+    console_write_str("[kernel-la] shutdown unsupported; halt\n");
+    halt();
+}
+
 /// Halt the LoongArch64 CPU in a low-power loop.
 pub fn halt() -> ! {
     loop {

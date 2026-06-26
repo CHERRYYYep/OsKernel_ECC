@@ -87,6 +87,11 @@ high memory window:   0x9000_0000..0xc000_0000
 再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。该路径尚未启用页表、TLB
 管理、trap 或用户态。
 
+LoongArch64 timer/shutdown 当前仍是占位 platform 接口：`read_timer()` 返回固定 `0`，
+`set_timer()` 只打印 unsupported 日志，`shutdown()` 打印 unsupported 日志后 halt。QEMU
+`virt` 的真实 timer、interrupt controller 和退出设备尚未接入，验证时依赖 `timeout`
+结束模拟器。
+
 ## Trap 与上下文切换
 
 体系结构相关的高风险代码集中在：
