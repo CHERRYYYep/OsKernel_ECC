@@ -134,9 +134,11 @@ QEMU LoongArch64 CPU 的 `CPUCFG2.PTW=false`、`CPUCFG2.LSPW=true`，因此后�
 walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refill 路径。`CSR.TLBRENTRY` 已指向
 独立的 `loongarch_tlb_refill_entry` cached DMW alias，而不是普通 fatal trap entry；启动日志会报告
 `alias_match` 和 `tlbr_walk`，用于确认 refill 入口自身不依赖尚未填入 TLB 的 translated mapping。
-当前 refill entry 只安装最小软件填充骨架，尚未通过 on-demand 缺页返回探针。LoongArch64 early UART
-会在 `CSR.CRMD.PG` 打开后自动使用 `DMWIN0` uncached alias 访问 UART MMIO，避免分页启用后的诊断输出
-再次依赖低地址翻译。
+当前 refill entry 会在受控探针中用 `TLBREHI`/`TLBRELO0`/`TLBRELO1` 专用 CSR 为 UART MMIO 所在
+8 KiB pair 填入 TLB，并记录 `refill-probe` 的触发次数、`TLBRBADV` 和 UART LSR 读值；这证明
+on-demand refill 入口能够返回到触发指令。它仍是 early UART 专用探针，不是通用软件 page-table walk
+refill。LoongArch64 early UART 会在 `CSR.CRMD.PG` 打开后自动使用 `DMWIN0` uncached alias 访问 UART
+MMIO，避免分页启用后的诊断输出再次依赖低地址翻译。
 当前还会在分页关闭状态下执行一次受控 TLB fill/readback 探针：为 early kernel 入口所在的 8 KiB
 TLB pair 写入 `CSR.TLBIDX`、`CSR.TLBEHI`、`CSR.TLBELO0` 和 `CSR.TLBELO1`，执行 `tlbfill`，再通过
 `tlbsrch`/`tlbrd` 读回并报告 `search_hit`、`read_ps`、`low_match` 和 `high_match`。该探针用于验证

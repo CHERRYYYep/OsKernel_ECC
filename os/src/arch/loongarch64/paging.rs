@@ -326,9 +326,19 @@ struct TranslationProbeReport {
     enabled_crmd: usize,
     restored_crmd: usize,
     pairs_filled: usize,
+    refill_before: usize,
+    refill_after: usize,
+    refill_last_badv: usize,
+    refill_lsr: usize,
     kernel_complete: bool,
     tlb_ready: bool,
 }
+
+#[no_mangle]
+static mut LOONGARCH_TLB_REFILL_COUNT: usize = 0;
+
+#[no_mangle]
+static mut LOONGARCH_TLB_REFILL_BADV: usize = 0;
 
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
     EarlyPageTablePage {
@@ -895,6 +905,16 @@ pub fn report_status() {
         translation_probe.tlb_ready
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging refill-probe before={} after={} delta={} last_badv={:#x} lsr={:#x}\n",
+        translation_probe.refill_before,
+        translation_probe.refill_after,
+        translation_probe
+            .refill_after
+            .saturating_sub(translation_probe.refill_before),
+        translation_probe.refill_last_badv,
+        translation_probe.refill_lsr
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -1019,6 +1039,10 @@ fn inspect_translation_probe(
         enabled_crmd: 0,
         restored_crmd: 0,
         pairs_filled: 0,
+        refill_before: read_refill_count(),
+        refill_after: read_refill_count(),
+        refill_last_badv: read_refill_badv(),
+        refill_lsr: 0,
         kernel_complete: early_root.kernel_complete,
         tlb_ready,
     };
@@ -1032,6 +1056,10 @@ fn inspect_translation_probe(
     write_csr::<CSR_CRMD>(translation_ready.target_crmd);
     compiler_fence(Ordering::SeqCst);
     let enabled_crmd = read_csr::<CSR_CRMD>();
+    let refill_before = read_refill_count();
+    let refill_lsr = unsafe { read_refill_probe_uart_lsr() };
+    let refill_after = read_refill_count();
+    let refill_last_badv = read_refill_badv();
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging pg-probe-live crmd={enabled_crmd:#x} pairs_filled={pairs_filled}\n"
     ));
@@ -1045,12 +1073,28 @@ fn inspect_translation_probe(
     report.enabled_crmd = enabled_crmd;
     report.restored_crmd = restored_crmd;
     report.pairs_filled = pairs_filled;
+    report.refill_before = refill_before;
+    report.refill_after = refill_after;
+    report.refill_last_badv = refill_last_badv;
+    report.refill_lsr = refill_lsr;
     report
 }
 
-#[no_mangle]
-extern "C" fn loongarch_tlb_refill(badv: usize) {
-    fill_tlb_pair(badv & TLB_ENTRYHI_VPPN_MASK);
+fn read_refill_count() -> usize {
+    unsafe {
+        // SAFETY: The early LoongArch64 path is single-core at this point.
+        // Volatile is used because the refill assembly updates this symbol
+        // outside Rust's aliasing model while the PG probe is running.
+        core::ptr::read_volatile(addr_of_mut!(LOONGARCH_TLB_REFILL_COUNT))
+    }
+}
+
+fn read_refill_badv() -> usize {
+    unsafe {
+        // SAFETY: See `read_refill_count`; the assembly refill path writes
+        // this diagnostic word before returning from the refill exception.
+        core::ptr::read_volatile(addr_of_mut!(LOONGARCH_TLB_REFILL_BADV))
+    }
 }
 
 fn inspect_linux_compat_pte_report(
@@ -1203,6 +1247,15 @@ fn fill_tlb_pair(pair_base: usize) {
     write_csr::<CSR_TLBELO0>(entrylo0);
     write_csr::<CSR_TLBELO1>(entrylo1);
     tlb_fill();
+}
+
+unsafe fn read_refill_probe_uart_lsr() -> usize {
+    let addr = platform::UART_BASE + 5;
+    // SAFETY: The caller invokes this only during the controlled PG probe,
+    // after the early root table has mapped the UART page. The low MMIO
+    // virtual address is intentionally not prefilled, so this volatile read
+    // must exercise the TLB refill vector.
+    unsafe { core::ptr::read_volatile(addr as *const u8) as usize }
 }
 
 fn tlb_search() {
