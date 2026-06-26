@@ -11,12 +11,12 @@ use alloc::vec::Vec;
 use lazy_static::*;
 
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
-    //"basic_testcode.sh",
-    //"busybox_testcode.sh",
+    "basic_testcode.sh",
+    "busybox_testcode.sh",
     //"libcbench_testcode.sh",
     "ltp_testcode.sh",
-    //"lua_testcode.sh",
-    //"libctest_testcode.sh",
+    "lua_testcode.sh",
+    "libctest_testcode.sh",
 ];
 const ENABLED_LTP_GROUPS: &[&str] = &["musl"];
 

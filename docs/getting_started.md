@@ -1,0 +1,122 @@
+# 快速开始
+
+## 环境配置
+
+本项目面向 RISC-V 64 位裸机目标：
+
+```text
+riscv64gc-unknown-none-elf
+```
+
+构建和运行通常需要以下工具：
+
+1. Rust toolchain，支持 `riscv64gc-unknown-none-elf` target。
+2. `cargo`、`make`。
+3. `qemu-system-riscv64`，用于运行 QEMU `virt` 机器。
+4. 仓库内 vendored 依赖：`third_party/riscv`、`third_party/virtio-drivers`、`easy-fs`。
+5. ext4 测试镜像，默认使用根目录下的 `sdcard-rv.img`。
+
+内核 crate 使用 `#![no_std]` 和 `#![no_main]`，不能依赖宿主 Linux 用户态标准库。构建目标和 rustflags 由根目录 `Makefile` 与 `os/.cargo/config.toml` 指定。
+
+## 构建内核
+
+根目录 `Makefile` 是评测入口。推荐直接执行：
+
+```bash
+make all
+```
+
+该命令会执行：
+
+```bash
+cargo build --manifest-path os/Cargo.toml --release --locked
+```
+
+并设置：
+
+```text
+CARGO_BUILD_TARGET=riscv64gc-unknown-none-elf
+CARGO_TARGET_DIR=<repo>/target
+CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS=-Cforce-frame-pointers=yes -Clink-arg=-T<repo>/os/src/linker.ld
+```
+
+构建产物：
+
+```text
+target/riscv64gc-unknown-none-elf/release/os
+kernel-rv
+kernel-la
+```
+
+`kernel-rv` 与 `kernel-la` 当前都由同一个 RISC-V ELF 内核复制得到，用于满足评测入口的产物命名要求。
+
+## 运行交互 shell
+
+使用默认镜像运行：
+
+```bash
+make run
+```
+
+指定文件系统镜像：
+
+```bash
+make run FS_IMG=/path/to/sdcard-rv.img
+```
+
+`make run` 会先用单独的 `RUN_TARGET_DIR` 构建运行用内核。当前 `Makefile` 在该构建中设置 `OSKERNEL_RUN_SHELL=1`，因此启动后会进入：
+
+```text
+/musl/busybox sh -i
+```
+
+QEMU 启动参数为：
+
+```bash
+qemu-system-riscv64 \
+  -machine virt \
+  -kernel /tmp/osk-ecc-run-kernel-rv \
+  -m 1G \
+  -nographic \
+  -monitor none \
+  -smp 1 \
+  -bios default \
+  -drive file=sdcard-rv.img,if=none,format=raw,readonly=on,id=x0 \
+  -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+  -no-reboot \
+  -device virtio-net-device,netdev=net \
+  -netdev user,id=net \
+  -rtc base=utc
+```
+
+## 自动评测模式
+
+普通 `make all` 构建不会设置 `OSKERNEL_RUN_SHELL`，因此产出的评测内核会执行 `task::add_initproc()`，进入内置 judge 流程。当前默认启用：
+
+```text
+basic_testcode.sh
+busybox_testcode.sh
+ltp_testcode.sh
+lua_testcode.sh
+libctest_testcode.sh
+```
+
+内核会从 ext4 镜像读取 LTP 可执行文件，逐个创建用户进程运行。
+
+可以用如下方式启动 `make all` 产出的内核并保存输出：
+
+```bash
+timeout 120s qemu-system-riscv64 \
+  -machine virt \
+  -kernel target/riscv64gc-unknown-none-elf/release/os \
+  -m 1G \
+  -nographic \
+  -smp 1 \
+  -bios default \
+  -drive file=sdcard-rv.img,if=none,format=raw,id=x0 \
+  -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+  -no-reboot \
+  -device virtio-net-device,netdev=net \
+  -netdev user,id=net \
+  -rtc base=utc
+```
