@@ -945,11 +945,12 @@ fn inspect_hardware_walk_capability() -> HardwareWalkCapabilityReport {
 
 fn inspect_tlb_refill_vector() -> TlbRefillVectorReport {
     extern "C" {
-        fn loongarch_trap_entry();
+        fn loongarch_tlb_refill_entry();
     }
     let eentry = read_csr::<CSR_EENTRY>();
     let tlbrentry = read_csr::<CSR_TLBRENTRY>();
-    let expected_tlbrentry = DMW1_BASE | mask_phys_addr(loongarch_trap_entry as *const () as usize);
+    let expected_tlbrentry =
+        DMW1_BASE | mask_phys_addr(loongarch_tlb_refill_entry as *const () as usize);
     TlbRefillVectorReport {
         eentry,
         tlbrentry,
@@ -1045,6 +1046,11 @@ fn inspect_translation_probe(
     report.restored_crmd = restored_crmd;
     report.pairs_filled = pairs_filled;
     report
+}
+
+#[no_mangle]
+extern "C" fn loongarch_tlb_refill(badv: usize) {
+    fill_tlb_pair(badv & TLB_ENTRYHI_VPPN_MASK);
 }
 
 fn inspect_linux_compat_pte_report(

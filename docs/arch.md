@@ -131,10 +131,12 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 是否读回匹配、DMW 是否已配置、`EENTRY` 是否仍指向当前 trap entry，以及 trap/report/check 路径是否
 都能被 early root table 软件 walk 覆盖。
 QEMU LoongArch64 CPU 的 `CPUCFG2.PTW=false`、`CPUCFG2.LSPW=true`，因此后续不能依赖硬件 page table
-walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refill 路径。`CSR.TLBRENTRY` 已能指向
-`loongarch_trap_entry` 的 cached DMW alias，启动日志会报告 `alias_match` 和 `tlbr_walk`，用于确认 refill
-入口自身不依赖尚未填入 TLB 的 translated mapping。LoongArch64 early UART 会在 `CSR.CRMD.PG` 打开后自动
-使用 `DMWIN0` uncached alias 访问 UART MMIO，避免分页启用后的诊断输出再次依赖低地址翻译。
+walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refill 路径。`CSR.TLBRENTRY` 已指向
+独立的 `loongarch_tlb_refill_entry` cached DMW alias，而不是普通 fatal trap entry；启动日志会报告
+`alias_match` 和 `tlbr_walk`，用于确认 refill 入口自身不依赖尚未填入 TLB 的 translated mapping。
+当前 refill entry 只安装最小软件填充骨架，尚未通过 on-demand 缺页返回探针。LoongArch64 early UART
+会在 `CSR.CRMD.PG` 打开后自动使用 `DMWIN0` uncached alias 访问 UART MMIO，避免分页启用后的诊断输出
+再次依赖低地址翻译。
 当前还会在分页关闭状态下执行一次受控 TLB fill/readback 探针：为 early kernel 入口所在的 8 KiB
 TLB pair 写入 `CSR.TLBIDX`、`CSR.TLBEHI`、`CSR.TLBELO0` 和 `CSR.TLBELO1`，执行 `tlbfill`，再通过
 `tlbsrch`/`tlbrd` 读回并报告 `search_hit`、`read_ps`、`low_match` 和 `high_match`。该探针用于验证
