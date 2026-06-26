@@ -116,6 +116,12 @@ pub const CSR_DMWIN0: usize = 0x180;
 pub const CSR_DMWIN1: usize = 0x181;
 
 const CSR_EENTRY: usize = 0xc;
+const CSR_ASID: usize = 0x18;
+const CSR_TLBRENTRY: usize = 0x88;
+const CSR_TLBRBADV: usize = 0x89;
+const CSR_TLBRERA: usize = 0x8a;
+const CSR_TLBREHI: usize = 0x8e;
+const CSR_TLBRPRMD: usize = 0x8f;
 const CRMD_PG: usize = 1 << 4;
 const CRMD_DA: usize = 1 << 3;
 const DMW_PABITS: usize = 48;
@@ -169,6 +175,17 @@ const LINUX_PAGE_KERNEL_WUC_FLAGS: usize = PTE_FLAG_VALID
     | PTE_MAT_WEAK_ORDERED_UNCACHED
     | LINUX_PAGE_PRESENT
     | LINUX_PAGE_WRITE;
+const CPUCFG1_PAGING: usize = 1 << 2;
+const CPUCFG1_PABITS_SHIFT: usize = 4;
+const CPUCFG1_VABITS_SHIFT: usize = 12;
+const CPUCFG_ADDR_BITS_MASK: usize = 0xff;
+const CPUCFG2_LSPW: usize = 1 << 21;
+const CPUCFG2_PTW: usize = 1 << 24;
+const CPUCFG3_SPW_LVL_SHIFT: usize = 8;
+const CPUCFG3_SPW_LVL_MASK: usize = 0b111;
+const CPUCFG3_RVA: usize = 1 << 12;
+const CPUCFG3_RVAMAX_SHIFT: usize = 13;
+const CPUCFG3_RVAMAX_MASK: usize = 0xf;
 
 #[repr(align(4096))]
 struct EarlyPageTablePage {
@@ -245,6 +262,35 @@ struct LinuxCompatPteReport {
     table_flags: usize,
     table_linux_software_flags: usize,
     software_bit_mask: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HardwareWalkCapabilityReport {
+    cpucfg0: usize,
+    cpucfg1: usize,
+    cpucfg2: usize,
+    cpucfg3: usize,
+    paging: bool,
+    ptw: bool,
+    lspw: bool,
+    rva: bool,
+    pa_bits: usize,
+    va_bits: usize,
+    spw_levels: usize,
+    rvamax: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TlbRefillVectorReport {
+    eentry: usize,
+    tlbrentry: usize,
+    tlbr_alias_match: bool,
+    tlbr_walk: bool,
+    tlbrbadv: usize,
+    tlbrera: usize,
+    tlbrehi: usize,
+    tlbrprmd: usize,
+    asid: usize,
 }
 
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
@@ -597,6 +643,8 @@ pub fn report_status() {
     let readiness = inspect_early_walk_readiness();
     let walk_layout = inspect_page_walk_layout(plan);
     let after = read_registers();
+    let hardware_walk = inspect_hardware_walk_capability();
+    let refill_vector = inspect_tlb_refill_vector();
     let translation_ready = inspect_translation_enable_readiness(
         &early_root,
         install,
@@ -683,6 +731,21 @@ pub fn report_status() {
         walk_layout.matches_software_walk
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging hw-walk cpucfg=({:#x},{:#x},{:#x},{:#x}) paging={} ptw={} lspw={} rva={} pa_bits={} va_bits={} spw_levels={} rvamax={}\n",
+        hardware_walk.cpucfg0,
+        hardware_walk.cpucfg1,
+        hardware_walk.cpucfg2,
+        hardware_walk.cpucfg3,
+        hardware_walk.paging,
+        hardware_walk.ptw,
+        hardware_walk.lspw,
+        hardware_walk.rva,
+        hardware_walk.pa_bits,
+        hardware_walk.va_bits,
+        hardware_walk.spw_levels,
+        hardware_walk.rvamax
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging install installed={} pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} dmw0={:#x} dmw1={:#x}\n",
         install.installed,
         install.pgdl,
@@ -755,6 +818,18 @@ pub fn report_status() {
         translation_ready.enable_check_walk
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging tlbr eentry={:#x} tlbrentry={:#x} alias_match={} tlbr_walk={} badv={:#x} era={:#x} ehi={:#x} prmd={:#x} asid={:#x}\n",
+        refill_vector.eentry,
+        refill_vector.tlbrentry,
+        refill_vector.tlbr_alias_match,
+        refill_vector.tlbr_walk,
+        refill_vector.tlbrbadv,
+        refill_vector.tlbrera,
+        refill_vector.tlbrehi,
+        refill_vector.tlbrprmd,
+        refill_vector.asid
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -780,6 +855,47 @@ pub fn report_status() {
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging hooks flush={flush_addr:#x} activate={activate_addr:#x}\n"
     ));
+}
+
+fn inspect_hardware_walk_capability() -> HardwareWalkCapabilityReport {
+    let cpucfg0 = read_cpucfg(0);
+    let cpucfg1 = read_cpucfg(1);
+    let cpucfg2 = read_cpucfg(2);
+    let cpucfg3 = read_cpucfg(3);
+    HardwareWalkCapabilityReport {
+        cpucfg0,
+        cpucfg1,
+        cpucfg2,
+        cpucfg3,
+        paging: cpucfg1 & CPUCFG1_PAGING != 0,
+        ptw: cpucfg2 & CPUCFG2_PTW != 0,
+        lspw: cpucfg2 & CPUCFG2_LSPW != 0,
+        rva: cpucfg3 & CPUCFG3_RVA != 0,
+        pa_bits: (cpucfg1 >> CPUCFG1_PABITS_SHIFT) & CPUCFG_ADDR_BITS_MASK,
+        va_bits: (cpucfg1 >> CPUCFG1_VABITS_SHIFT) & CPUCFG_ADDR_BITS_MASK,
+        spw_levels: (cpucfg3 >> CPUCFG3_SPW_LVL_SHIFT) & CPUCFG3_SPW_LVL_MASK,
+        rvamax: (cpucfg3 >> CPUCFG3_RVAMAX_SHIFT) & CPUCFG3_RVAMAX_MASK,
+    }
+}
+
+fn inspect_tlb_refill_vector() -> TlbRefillVectorReport {
+    extern "C" {
+        fn loongarch_trap_entry();
+    }
+    let eentry = read_csr::<CSR_EENTRY>();
+    let tlbrentry = read_csr::<CSR_TLBRENTRY>();
+    let expected_tlbrentry = DMW1_BASE | mask_phys_addr(loongarch_trap_entry as *const () as usize);
+    TlbRefillVectorReport {
+        eentry,
+        tlbrentry,
+        tlbr_alias_match: tlbrentry == expected_tlbrentry,
+        tlbr_walk: software_walk_leaf(tlbrentry).is_some(),
+        tlbrbadv: read_csr::<CSR_TLBRBADV>(),
+        tlbrera: read_csr::<CSR_TLBRERA>(),
+        tlbrehi: read_csr::<CSR_TLBREHI>(),
+        tlbrprmd: read_csr::<CSR_TLBRPRMD>(),
+        asid: read_csr::<CSR_ASID>(),
+    }
 }
 
 fn inspect_linux_compat_pte_report(
@@ -875,6 +991,16 @@ fn read_csr<const CSR: usize>() -> usize {
         // readable at the current kernel privilege level. `csrrd` only reads
         // processor state and does not touch Rust-managed memory.
         asm!("csrrd {value}, {csr}", value = out(reg) value, csr = const CSR, options(nomem, nostack));
+    }
+    value
+}
+
+fn read_cpucfg(index: usize) -> usize {
+    let value: usize;
+    unsafe {
+        // SAFETY: `cpucfg` reads architectural CPU feature data selected by
+        // the register operand. It does not access Rust-managed memory.
+        asm!("cpucfg {value}, {index}", value = out(reg) value, index = in(reg) index, options(nomem, nostack));
     }
     value
 }

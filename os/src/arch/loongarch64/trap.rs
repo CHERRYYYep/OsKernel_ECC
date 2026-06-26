@@ -15,6 +15,10 @@ const CSR_TLBELO0: usize = 0x12;
 const CSR_TLBELO1: usize = 0x13;
 const CSR_ASID: usize = 0x18;
 const CSR_PGD: usize = 0x1b;
+const CSR_TLBRENTRY: usize = 0x88;
+const DMW_PABITS: usize = 48;
+const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
+const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
 
 const ESTAT_ECODE_SHIFT: usize = 16;
 const ESTAT_ECODE_MASK: usize = 0x3f;
@@ -28,11 +32,17 @@ extern "C" {
 /// Install the LoongArch64 exception entry.
 pub fn init() {
     let entry = loongarch_trap_entry as *const () as usize;
+    let refill_entry = DMW1_BASE | (entry & PA_MASK);
     unsafe {
         // SAFETY: This writes CSR.EENTRY to the address of the assembly trap
         // entry linked in the current kernel image. The early LoongArch64 path
         // runs without paging, so the linked address is the execution address.
         asm!("csrwr {entry}, 0xc", entry = in(reg) entry);
+        // SAFETY: TLB refill uses its own exception vector. Store the cached
+        // direct-map alias of the same fatal trap entry so a future paging
+        // probe can still reach diagnostics without depending on a translated
+        // mapping for the refill vector itself.
+        asm!("csrwr {entry}, 0x88", entry = in(reg) refill_entry);
     }
 }
 
@@ -55,8 +65,13 @@ extern "C" fn loongarch_trap_handler(estat: usize, era: usize, badv: usize) -> !
         "[kernel-la] trap estat={estat:#x} ecode={ecode:#x} esubcode={esubcode:#x} era={era:#x} badv={badv:#x}\n"
     ));
     platform::console_write_fmt(format_args!(
-        "[kernel-la] trap csr eentry={:#x} prmd={:#x} badi={:#x} pgd={:#x} asid={:#x}\n",
-        snapshot.eentry, snapshot.prmd, snapshot.badi, snapshot.pgd, snapshot.asid
+        "[kernel-la] trap csr eentry={:#x} tlbrentry={:#x} prmd={:#x} badi={:#x} pgd={:#x} asid={:#x}\n",
+        snapshot.eentry,
+        snapshot.tlbrentry,
+        snapshot.prmd,
+        snapshot.badi,
+        snapshot.pgd,
+        snapshot.asid
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] trap tlb tlbidx={:#x} tlbehi={:#x} tlbelo0={:#x} tlbelo1={:#x}\n",
@@ -68,6 +83,7 @@ extern "C" fn loongarch_trap_handler(estat: usize, era: usize, badv: usize) -> !
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TrapSnapshot {
     eentry: usize,
+    tlbrentry: usize,
     prmd: usize,
     badi: usize,
     pgd: usize,
@@ -82,6 +98,7 @@ impl TrapSnapshot {
     fn read() -> Self {
         Self {
             eentry: read_csr::<CSR_EENTRY>(),
+            tlbrentry: read_csr::<CSR_TLBRENTRY>(),
             prmd: read_csr::<CSR_PRMD>(),
             badi: read_csr::<CSR_BADI>(),
             pgd: read_csr::<CSR_PGD>(),
