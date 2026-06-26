@@ -130,8 +130,8 @@ UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 P
 `translation-ready` 条件，包括计划的 `CRMD` 目标值、root CSR 是否指向 early root、page-walk CSR
 是否读回匹配、DMW 是否已配置、`EENTRY` 是否仍指向当前 trap entry，以及 trap/report/check 路径是否
 都能被 early root table 软件 walk 覆盖。当前仍不修改 `CSR.CRMD` 的 `PG`/`DA` 位，不启用地址翻译；
-这些 CSR 写入、layout 解码和 readiness 检查只是下一步启用 translated addressing 和接入
-`mm::init` 前的硬件配置自检，不代表 LoongArch 已经完成共享 `mm::init`、用户页表或地址空间切换接入。
+直接在该点写入目标 `CRMD` 的实验会停在 `translation-ready` 日志之后，未返回后续 UART 输出，也未进入
+当前 fatal trap 日志，因此下一步需要继续排查硬件 page-walk/PTE layout 条件，而不能直接提交 PG enable。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
