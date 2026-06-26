@@ -122,6 +122,10 @@ const CSR_TLBRBADV: usize = 0x89;
 const CSR_TLBRERA: usize = 0x8a;
 const CSR_TLBREHI: usize = 0x8e;
 const CSR_TLBRPRMD: usize = 0x8f;
+const CSR_TLBIDX: usize = 0x10;
+const CSR_TLBEHI: usize = 0x11;
+const CSR_TLBELO0: usize = 0x12;
+const CSR_TLBELO1: usize = 0x13;
 const CRMD_PG: usize = 1 << 4;
 const CRMD_DA: usize = 1 << 3;
 const DMW_PABITS: usize = 48;
@@ -129,6 +133,12 @@ const DMW_PLV0: usize = 1 << 0;
 const DMW_MAT_COHERENT_CACHED: usize = 1 << 4;
 const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
 const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
+const TLBIDX_INDEX_MASK: usize = 0xfff;
+const TLBIDX_PS_SHIFT: usize = 24;
+const TLBIDX_PS_MASK: usize = 0x3f << TLBIDX_PS_SHIFT;
+const TLBIDX_EHINV: usize = 1 << 31;
+const TLB_PAIR_SIZE: usize = PAGE_SIZE * 2;
+const TLB_ENTRYHI_VPPN_MASK: usize = !((TLB_PAIR_SIZE) - 1);
 const PWCTL0_PTBASE_SHIFT: usize = 0;
 const PWCTL0_PTWIDTH_SHIFT: usize = 5;
 const PWCTL0_DIR0BASE_SHIFT: usize = 10;
@@ -291,6 +301,22 @@ struct TlbRefillVectorReport {
     tlbrehi: usize,
     tlbrprmd: usize,
     asid: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EarlyTlbFillProbeReport {
+    entryhi: usize,
+    entrylo0: usize,
+    entrylo1: usize,
+    searched_index: usize,
+    search_hit: bool,
+    read_index: usize,
+    read_pagesize: usize,
+    read_entryhi: usize,
+    read_entrylo0: usize,
+    read_entrylo1: usize,
+    low_matches: bool,
+    high_matches: bool,
 }
 
 static mut EARLY_PAGE_TABLES: [EarlyPageTablePage; EARLY_TABLE_COUNT] = [const {
@@ -645,6 +671,7 @@ pub fn report_status() {
     let after = read_registers();
     let hardware_walk = inspect_hardware_walk_capability();
     let refill_vector = inspect_tlb_refill_vector();
+    let tlb_probe = inspect_early_tlb_fill_probe(&early_root);
     let translation_ready = inspect_translation_enable_readiness(
         &early_root,
         install,
@@ -830,6 +857,21 @@ pub fn report_status() {
         refill_vector.asid
     ));
     platform::console_write_fmt(format_args!(
+        "[kernel-la] paging tlbfill entryhi={:#x} entrylo0={:#x} entrylo1={:#x} search_hit={} searched_index={:#x} read_index={:#x} read_ps={} read_entryhi={:#x} read_entrylo0={:#x} read_entrylo1={:#x} low_match={} high_match={}\n",
+        tlb_probe.entryhi,
+        tlb_probe.entrylo0,
+        tlb_probe.entrylo1,
+        tlb_probe.search_hit,
+        tlb_probe.searched_index,
+        tlb_probe.read_index,
+        tlb_probe.read_pagesize,
+        tlb_probe.read_entryhi,
+        tlb_probe.read_entrylo0,
+        tlb_probe.read_entrylo1,
+        tlb_probe.low_matches,
+        tlb_probe.high_matches
+    ));
+    platform::console_write_fmt(format_args!(
         "[kernel-la] paging sample vpn_width={} vpn_indexes={sample_indexes:?} token={sample_token:#x} token_ppn={:#x}\n",
         VPN_WIDTH,
         token_ppn(sample_token)
@@ -895,6 +937,50 @@ fn inspect_tlb_refill_vector() -> TlbRefillVectorReport {
         tlbrehi: read_csr::<CSR_TLBREHI>(),
         tlbrprmd: read_csr::<CSR_TLBRPRMD>(),
         asid: read_csr::<CSR_ASID>(),
+    }
+}
+
+fn inspect_early_tlb_fill_probe(early_root: &EarlyRootTableReport) -> EarlyTlbFillProbeReport {
+    let pair_base = early_root.kernel_start & TLB_ENTRYHI_VPPN_MASK;
+    let low_leaf = software_walk_leaf(pair_base).unwrap_or(0);
+    let high_leaf = software_walk_leaf(pair_base + PAGE_SIZE).unwrap_or(0);
+    let entryhi = pair_base;
+    let entrylo0 = low_leaf;
+    let entrylo1 = high_leaf;
+
+    flush_tlb_all();
+    write_csr::<CSR_TLBIDX>(PAGE_SIZE_BITS << TLBIDX_PS_SHIFT);
+    write_csr::<CSR_TLBEHI>(entryhi);
+    write_csr::<CSR_TLBELO0>(entrylo0);
+    write_csr::<CSR_TLBELO1>(entrylo1);
+    tlb_fill();
+    write_csr::<CSR_TLBEHI>(entryhi);
+    tlb_search();
+    let searched_tlbidx = read_csr::<CSR_TLBIDX>();
+    let search_hit = searched_tlbidx & TLBIDX_EHINV == 0;
+    if search_hit {
+        tlb_read();
+    }
+    let read_tlbidx = read_csr::<CSR_TLBIDX>();
+    let read_entryhi = read_csr::<CSR_TLBEHI>();
+    let read_entrylo0 = read_csr::<CSR_TLBELO0>();
+    let read_entrylo1 = read_csr::<CSR_TLBELO1>();
+    let read_pagesize = (read_tlbidx & TLBIDX_PS_MASK) >> TLBIDX_PS_SHIFT;
+    flush_tlb_all();
+
+    EarlyTlbFillProbeReport {
+        entryhi,
+        entrylo0,
+        entrylo1,
+        searched_index: searched_tlbidx & TLBIDX_INDEX_MASK,
+        search_hit,
+        read_index: read_tlbidx & TLBIDX_INDEX_MASK,
+        read_pagesize,
+        read_entryhi,
+        read_entrylo0,
+        read_entrylo1,
+        low_matches: read_entrylo0 == entrylo0,
+        high_matches: read_entrylo1 == entrylo1,
     }
 }
 
@@ -1012,6 +1098,31 @@ fn write_csr<const CSR: usize>(value: usize) {
         // previous CSR value back into the register operand, so the operand is
         // modeled as clobbered instead of a pure input.
         asm!("csrwr {value}, {csr}", value = inout(reg) value => _, csr = const CSR, options(nomem, nostack));
+    }
+}
+
+fn tlb_fill() {
+    unsafe {
+        // SAFETY: The caller has populated `TLBIDX`, `TLBEHI`, `TLBELO0` and
+        // `TLBELO1` with a complete 4 KiB pair mapping. Paging remains off
+        // during this probe, and the entry is flushed before returning.
+        asm!("tlbfill", options(nomem, nostack));
+    }
+}
+
+fn tlb_search() {
+    unsafe {
+        // SAFETY: `tlbsrch` searches using the current `TLBEHI`/`ASID` state
+        // and reports the result in `TLBIDX`. It does not access Rust memory.
+        asm!("tlbsrch", options(nomem, nostack));
+    }
+}
+
+fn tlb_read() {
+    unsafe {
+        // SAFETY: `tlbrd` reads the TLB entry selected by `TLBIDX` into TLB
+        // CSRs. The caller only invokes it after `tlbsrch` reports a hit.
+        asm!("tlbrd", options(nomem, nostack));
     }
 }
 

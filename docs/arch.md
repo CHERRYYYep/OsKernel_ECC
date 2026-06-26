@@ -135,6 +135,11 @@ walker 直接消费 `PWCTL0/PWCTL1` 完成 refill，需要实现软件 TLB refil
 `loongarch_trap_entry` 的 cached DMW alias，启动日志会报告 `alias_match` 和 `tlbr_walk`，用于确认 refill
 入口自身不依赖尚未填入 TLB 的 translated mapping。LoongArch64 early UART 会在 `CSR.CRMD.PG` 打开后自动
 使用 `DMWIN0` uncached alias 访问 UART MMIO，避免分页启用后的诊断输出再次依赖低地址翻译。
+当前还会在分页关闭状态下执行一次受控 TLB fill/readback 探针：为 early kernel 入口所在的 8 KiB
+TLB pair 写入 `CSR.TLBIDX`、`CSR.TLBEHI`、`CSR.TLBELO0` 和 `CSR.TLBELO1`，执行 `tlbfill`，再通过
+`tlbsrch`/`tlbrd` 读回并报告 `search_hit`、`read_ps`、`low_match` 和 `high_match`。该探针用于验证
+手工 TLB entry 编码和 QEMU TLB 指令路径，结束前会再次执行本地 `invtlb`；它仍不打开 `CSR.CRMD.PG`，
+也不表示内核已经完成分页切换。
 `activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
 `MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
