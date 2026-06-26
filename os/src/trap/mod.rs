@@ -15,7 +15,7 @@
 mod context;
 
 use crate::config::TRAMPOLINE;
-use crate::arch::riscv64::trap as arch_trap;
+use crate::arch::trap as arch_trap;
 use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
     check_process_alarms, check_signals_of_current, current_add_signal, current_process,

@@ -1,6 +1,6 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
 use super::{frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
-use crate::arch::riscv64::paging;
+use crate::arch::paging;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;

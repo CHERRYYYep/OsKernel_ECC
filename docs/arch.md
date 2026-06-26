@@ -18,7 +18,7 @@ context switch 链接骨架和 early halt 入口；分页、用户态和评测�
 
 当前抽象层采用保守拆分，保持既有 RISC-V 64 行为不变：
 
-1. `os/src/arch/mod.rs` 通过 `target_arch = "riscv64"` 暴露当前后端和 `arch::platform`。
+1. `os/src/arch/mod.rs` 通过 `target_arch = "riscv64"` 暴露当前后端和 `arch::platform`、`arch::paging`、`arch::trap`、`arch::switch` 等架构接口。
 2. `os/src/arch/riscv64/platform.rs` 封装 QEMU virt/OpenSBI 相关的 console、timer、shutdown、QEMU exit 和 MMIO/CLOCK 常量。
 3. `os/src/arch/riscv64/sbi.rs` 保存当前 RISC-V OpenSBI legacy call 与 QEMU UART exit 的底层实现。
 4. `os/src/arch/riscv64/trap.rs` 归档 trap entry 汇编包含、CSR helper 和跳转到 trampoline restore 的入口。
@@ -26,7 +26,8 @@ context switch 链接骨架和 early halt 入口；分页、用户态和评测�
 6. `os/src/arch/riscv64/paging.rs` 归档 SV39、`satp`、`sfence.vma`、PTE layout、`TRAMPOLINE` 和 `TRAP_CONTEXT_BASE` 等页表相关依赖。
 
 为了降低迁移风险，`os/src/config.rs`、`os/src/sbi.rs`、`os/src/task/switch.rs` 等旧入口仍保留
-兼容 re-export。上层新代码应优先通过 `arch` 层访问架构和平台功能。
+兼容 re-export，但这些兼容入口也通过 `arch` 层转发，不再直接绑定 `arch::riscv64` 路径。
+上层新代码应优先通过 `arch` 层访问架构和平台功能。
 
 ## 构建产物
 

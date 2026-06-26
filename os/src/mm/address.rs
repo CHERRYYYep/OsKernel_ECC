@@ -1,7 +1,7 @@
 //! PhysAddr, VirtAddr, PhysPageNum, VirtPageNum, raw address
 
 use super::PageTableEntry;
-use crate::arch::riscv64::paging;
+use crate::arch::paging;
 use crate::config::PAGE_SIZE;
 use core::fmt::{self, Debug, Formatter};
 
