@@ -160,6 +160,17 @@ pub fn run_user_probe() {
     assert_eq!(exit_code, 7);
 }
 
+/// Return from a scheduled kernel task to LoongArch64 user mode.
+///
+/// The full `task::run_tasks` path needs a stable architecture entry point in
+/// `TaskContext`. LoongArch64 does not yet have the general user restore path
+/// wired to process address spaces, so reaching this function is currently a
+/// controlled failure instead of a fake user return.
+pub fn trap_return() -> ! {
+    platform::console_write_str("[kernel-la] trap_return unsupported; halt\n");
+    platform::halt();
+}
+
 fn handle_user_probe_syscall(context: &mut TrapContext, syscall_id: usize, args: [usize; 6]) {
     match syscall_id {
         SYSCALL_WRITE => {

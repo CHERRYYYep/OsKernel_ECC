@@ -24,6 +24,7 @@ static mut SWITCH_PROBE_IDLE: *mut TaskContext = core::ptr::null_mut();
 static mut SWITCH_PROBE_STAGE: usize = 0;
 static mut SCHED_PROBE_STACK_0: SwitchProbeStack = SwitchProbeStack { _bytes: [0; 4096] };
 static mut SCHED_PROBE_STACK_1: SwitchProbeStack = SwitchProbeStack { _bytes: [0; 4096] };
+static mut TRAP_RETURN_PROBE_STACK: SwitchProbeStack = SwitchProbeStack { _bytes: [0; 4096] };
 static mut SCHED_PROBE_TASKS: [TaskContext; 2] =
     [TaskContext::zero_init(), TaskContext::zero_init()];
 static mut SCHED_PROBE_IDLE: *mut TaskContext = core::ptr::null_mut();
@@ -99,6 +100,26 @@ pub fn run_scheduler_probe() {
         "[kernel-la] scheduler probe complete trace={trace:#x}\n"
     ));
     assert_eq!(trace, 0x1234);
+}
+
+/// Switch into a context built through `TaskContext::goto_trap_return()`.
+///
+/// This is still an early controlled probe. The target LoongArch64
+/// `trap_return` entry currently reports that full user restore is unsupported
+/// and halts instead of pretending to return to a real user address space.
+pub fn run_trap_return_context_probe() -> ! {
+    let mut idle_context = TaskContext::zero_init();
+    let stack_top = scheduler_probe_stack_top(core::ptr::addr_of_mut!(TRAP_RETURN_PROBE_STACK));
+    let trap_return_context = TaskContext::goto_trap_return(stack_top);
+    platform::console_write_str("[kernel-la] trap-return context probe enter\n");
+    unsafe {
+        // SAFETY: This is the final single-core early probe and no locks are
+        // held across the switch. `trap_return_context` lives until the switch
+        // target halts, so the raw pointer remains valid for the transition.
+        __switch(&mut idle_context, &trap_return_context);
+    }
+    platform::console_write_str("[kernel-la] trap-return context probe unexpected resume\n");
+    platform::halt();
 }
 
 extern "C" fn switch_probe_entry() {

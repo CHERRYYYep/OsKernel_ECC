@@ -1,5 +1,7 @@
 //! LoongArch64 task context layout for the future scheduler path.
 
+use super::trap::trap_return;
+
 /// LoongArch64 kernel task context.
 ///
 /// The layout is matched by `switch.S`: `ra`, `sp`, `fp`, then callee-saved
@@ -32,6 +34,16 @@ impl TaskContext {
         Self {
             ra: entry,
             sp: stack_top,
+            fp: 0,
+            s: [0; 9],
+        }
+    }
+
+    /// Create a context that enters the LoongArch64 trap return path.
+    pub fn goto_trap_return(kstack_ptr: usize) -> Self {
+        Self {
+            ra: trap_return as *const () as usize,
+            sp: kstack_ptr,
             fp: 0,
             s: [0; 9],
         }

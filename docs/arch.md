@@ -219,7 +219,13 @@ LoongArch64 context switch 当前已有 early probe：
    context continuation。
 5. 这些 probe 只验证 LoongArch LP64 callee-saved context switch ABI 和最小调度控制流，尚未接入
    通用 `task::run_tasks`、ready queue、用户态 trap return 或正式进程调度。
-6. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
+6. `TaskContext::goto_trap_return()` 已在 LoongArch64 后端提供同名架构入口，供通用 task
+   代码构造初始上下文。当前该入口只报告 `trap_return unsupported` 后 halt，尚未恢复正式用户
+   地址空间或执行 `ertn`。
+7. 启动路径末尾会通过 `__switch` 切入一个由 `TaskContext::goto_trap_return()` 构造的上下文，
+   验证通用 task 初始入口能被 LoongArch context switch 到达。该探针预期在
+   `trap_return unsupported` 日志后 halt。
+8. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
 
 ## ABI 约定
 

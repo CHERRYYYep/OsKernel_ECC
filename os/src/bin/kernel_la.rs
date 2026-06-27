@@ -44,6 +44,7 @@ pub extern "C" fn rust_main_la() -> ! {
         platform::HIGH_MEMORY_SIZE,
     );
     platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
+    let _shutdown_hook: fn() -> ! = platform::shutdown;
     let _exit_hooks: (fn() -> !, fn() -> !) = (platform::exit_success, platform::exit_failure);
     platform::console_write_str("[kernel-la] clear_bss begin\n");
     clear_bss();
@@ -66,7 +67,7 @@ pub extern "C" fn rust_main_la() -> ! {
     let ticks = platform::read_timer();
     platform::console_write_fmt(format_args!("[kernel-la] timer ticks={ticks}\n"));
     platform::set_timer(ticks + 1);
-    platform::shutdown();
+    switch::run_trap_return_context_probe();
 }
 
 fn clear_bss() {
