@@ -24,3 +24,6 @@ pub use riscv64::switch;
 
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::trap;
+
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::trap_context;

@@ -6,3 +6,4 @@ pub mod platform;
 pub mod sbi;
 pub mod switch;
 pub mod trap;
+pub mod trap_context;

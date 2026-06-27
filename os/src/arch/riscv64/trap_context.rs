@@ -1,9 +1,10 @@
-//! Implementation of [`TrapContext`]
+//! RISC-V 64 user trap context layout.
+
 use riscv::register::sstatus::{self, Sstatus, SPP};
 
+/// Trap context structure containing `sstatus`, `sepc`, and registers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-/// trap context structure containing sstatus, sepc and registers
 pub struct TrapContext {
     /// General-Purpose Register x0-31
     pub x: [usize; 32],
@@ -28,6 +29,7 @@ impl TrapContext {
     pub fn set_sp(&mut self, sp: usize) {
         self.x[2] = sp;
     }
+
     /// init the trap context of an application
     pub fn app_init_context(
         entry: usize,

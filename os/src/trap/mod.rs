@@ -12,10 +12,8 @@
 //! was. For example, timer interrupts trigger task preemption, and syscalls go
 //! to [`syscall()`].
 
-mod context;
-
-use crate::config::TRAMPOLINE;
 use crate::arch::trap as arch_trap;
+use crate::config::TRAMPOLINE;
 use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
     check_process_alarms, check_signals_of_current, current_add_signal, current_process,
@@ -150,4 +148,4 @@ pub fn trap_from_kernel() -> ! {
     );
 }
 
-pub use context::TrapContext;
+pub use crate::arch::trap_context::TrapContext;

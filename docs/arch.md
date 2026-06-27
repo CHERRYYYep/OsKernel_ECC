@@ -169,7 +169,7 @@ interrupt dispatch 或 scheduler tick，所以该能力只验证 platform CSR �
 os/src/arch/riscv64/trap.rs
 os/src/arch/riscv64/switch.rs
 os/src/trap/trap.S
-os/src/trap/context.rs
+os/src/arch/riscv64/trap_context.rs
 os/src/task/switch.S
 os/src/arch/riscv64/context.rs
 ```
