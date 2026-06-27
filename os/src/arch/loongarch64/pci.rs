@@ -104,6 +104,9 @@ const ELF_PF_W: u32 = 2;
 const ELF_PF_R: u32 = 4;
 const EARLY_ELF_LOAD_MAX: usize = 4;
 const EARLY_ELF_LOAD_SAMPLE_SIZE: usize = 16;
+const EARLY_ELF_LOAD_VERIFY_CHUNK: usize = 4096;
+const EARLY_ELF_LOAD_DIGEST_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const EARLY_ELF_LOAD_DIGEST_PRIME: u64 = 0x0000_0100_0000_01b3;
 const EARLY_INTERP_LOAD_BASE: u64 = 0x4000_0000;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const EARLY_USER_PAGE_SIZE: u64 = 4096;
@@ -750,7 +753,9 @@ struct EarlyElfLoadDataProbe {
     file_bytes: u64,
     mem_bytes: u64,
     bss_bytes: u64,
+    verified_bytes: u64,
     samples: [EarlyElfLoadSample; EARLY_ELF_LOAD_MAX],
+    digests: [u64; EARLY_ELF_LOAD_MAX],
 }
 
 #[derive(Clone, Copy)]
@@ -921,7 +926,10 @@ where
     let mut file_bytes = 0u64;
     let mut mem_bytes = 0u64;
     let mut bss_bytes = 0u64;
+    let mut verified_bytes = 0u64;
     let mut samples = [EarlyElfLoadSample::empty(); EARLY_ELF_LOAD_MAX];
+    let mut digests = [0u64; EARLY_ELF_LOAD_MAX];
+    let mut verify_buf = [0u8; EARLY_ELF_LOAD_VERIFY_CHUNK];
     let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
     for (index, load) in elf.loads.iter().take(visible_count).enumerate() {
         if load.mem_size < load.file_size {
@@ -941,13 +949,35 @@ where
             sample.len = sample_len;
             samples[index] = sample;
         }
+        let mut digest = EARLY_ELF_LOAD_DIGEST_OFFSET;
+        let mut remaining = load.file_size;
+        let mut offset = load.offset;
+        while remaining != 0 {
+            let chunk_len = usize::try_from(remaining)
+                .ok()
+                .map(|len| len.min(EARLY_ELF_LOAD_VERIFY_CHUNK))
+                .unwrap_or(EARLY_ELF_LOAD_VERIFY_CHUNK);
+            fs.read_at(path, offset, &mut verify_buf[..chunk_len])
+                .ok()?;
+            for byte in verify_buf.iter().take(chunk_len) {
+                digest ^= u64::from(*byte);
+                digest = digest.wrapping_mul(EARLY_ELF_LOAD_DIGEST_PRIME);
+            }
+            let chunk_len_u64 = chunk_len as u64;
+            remaining = remaining.checked_sub(chunk_len_u64)?;
+            offset = offset.checked_add(chunk_len_u64)?;
+            verified_bytes = verified_bytes.checked_add(chunk_len_u64)?;
+        }
+        digests[index] = digest;
     }
     Some(EarlyElfLoadDataProbe {
         load_count: elf.load_count,
         file_bytes,
         mem_bytes,
         bss_bytes,
+        verified_bytes,
         samples,
+        digests,
     })
 }
 
@@ -1208,8 +1238,12 @@ impl core::fmt::Display for ElfLoadData<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "loads={},file={:#x},mem={:#x},bss={:#x},samples=[",
-            self.0.load_count, self.0.file_bytes, self.0.mem_bytes, self.0.bss_bytes
+            "loads={},file={:#x},mem={:#x},bss={:#x},verified={:#x},samples=[",
+            self.0.load_count,
+            self.0.file_bytes,
+            self.0.mem_bytes,
+            self.0.bss_bytes,
+            self.0.verified_bytes
         )?;
         let visible_count = usize::from(self.0.load_count).min(EARLY_ELF_LOAD_MAX);
         for (index, sample) in self.0.samples.iter().take(visible_count).enumerate() {
@@ -1220,6 +1254,7 @@ impl core::fmt::Display for ElfLoadData<'_> {
             for byte in sample.bytes.iter().take(sample.len) {
                 write!(f, "{byte:02x}")?;
             }
+            write!(f, ",digest={:#x}", self.0.digests[index])?;
         }
         if usize::from(self.0.load_count) > EARLY_ELF_LOAD_MAX {
             write!(

@@ -64,8 +64,9 @@ memory size、ELF flags 以及 `PT_TLS` 元数据。当前 `/musl/basic/exit` �
 `AT_ENTRY`、`AT_BASE`、`AT_PHDR`、`AT_PHENT`、`AT_PHNUM` 和 heap bottom；其中
 `combined_plan` 使用 app 的 auxv program-header 信息和 interpreter base/entry，语义对齐后续
 `MemorySet::from_elf_with_interp`/`ElfInfo` 路径。`load_data` 和 `interp_data` 会进一步按
-`PT_LOAD` 的 file range 从 ext4 读取 segment 起始样本，并累计 file bytes、memory bytes 和
-zero-fill bss bytes，用于验证后续真实 loader 的 segment copy 输入范围。`load_pages` 和
+`PT_LOAD` 的 file range 从 ext4 分块读取完整 segment 内容，记录 verified 字节数、segment
+起始样本和 digest，并累计 file bytes、memory bytes 和 zero-fill bss bytes，用于验证后续真实
+loader 的 segment copy 输入范围。`load_pages` 和
 `interp_pages` 则按 4 KiB 用户页计算每个 load segment 的映射范围、页数、copy offset、
 zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址空间提供页级计划。`stack_plan`
 按照当前通用 `ProcessControlBlock::push_args` 栈布局计算用户栈范围、最终 `sp`、`argv`/`envp`
