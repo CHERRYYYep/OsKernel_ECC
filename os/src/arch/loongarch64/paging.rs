@@ -767,6 +767,64 @@ pub fn probe_install_restore_token(user_token: usize, kernel_token: usize) -> To
     }
 }
 
+/// Install a user token, briefly enable paging, then restore the kernel token.
+///
+/// The probe stays in kernel privilege and only performs volatile byte reads
+/// from caller-provided addresses that must already be mapped in the user
+/// address space. It verifies that the current refill path can walk the user
+/// root without entering real user code.
+pub fn probe_user_paging_window(
+    user_token: usize,
+    kernel_token: usize,
+    kernel_probe_addr: usize,
+    user_probe_addr: usize,
+) -> UserPagingProbe {
+    let before = read_registers();
+    let before_refill = read_refill_count();
+    install_token_root(user_token, planned_page_walk_config());
+    flush_tlb_all();
+    let installed = read_registers();
+    let target_crmd = (installed.crmd | CRMD_PG) & !CRMD_DA;
+    compiler_fence(Ordering::SeqCst);
+    write_csr::<CSR_CRMD>(target_crmd);
+    compiler_fence(Ordering::SeqCst);
+    let enabled = read_registers();
+    let kernel_byte = unsafe { read_probe_byte(kernel_probe_addr) };
+    let after_kernel_refill = read_refill_count();
+    let user_byte = unsafe { read_probe_byte(user_probe_addr) };
+    let after_user_refill = read_refill_count();
+    let last_badv = read_refill_badv();
+    compiler_fence(Ordering::SeqCst);
+    write_csr::<CSR_CRMD>(before.crmd);
+    compiler_fence(Ordering::SeqCst);
+    install_token_root(kernel_token, planned_page_walk_config());
+    flush_tlb_all();
+    let restored = read_registers();
+    UserPagingProbe {
+        user_token,
+        kernel_token,
+        kernel_probe_addr,
+        user_probe_addr,
+        before_crmd: before.crmd,
+        enabled_crmd: enabled.crmd,
+        restored_crmd: restored.crmd,
+        user_pgdl: installed.pgdl,
+        restored_pgdl: restored.pgdl,
+        kernel_byte,
+        user_byte,
+        refill_before: before_refill,
+        refill_after_kernel: after_kernel_refill,
+        refill_after_user: after_user_refill,
+        refill_last_badv: last_badv,
+        user_match: installed.pgdl == (token_ppn(user_token) << PAGE_SIZE_BITS)
+            && installed.pgdh == (token_ppn(user_token) << PAGE_SIZE_BITS),
+        restored_match: restored.pgdl == (token_ppn(kernel_token) << PAGE_SIZE_BITS)
+            && restored.pgdh == (token_ppn(kernel_token) << PAGE_SIZE_BITS)
+            && restored.crmd == before.crmd,
+        pg_enabled: enabled.crmd & CRMD_PG != 0,
+    }
+}
+
 /// Result of a controlled LoongArch64 token install/restore probe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TokenInstallProbe {
@@ -789,6 +847,47 @@ pub struct TokenInstallProbe {
     /// Whether the kernel token restore matched all expected CSRs.
     pub restored_match: bool,
     /// Whether paging was enabled at the end of the probe.
+    pub pg_enabled: bool,
+}
+
+/// Result of a controlled LoongArch64 user-root paging window probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserPagingProbe {
+    /// User address-space token installed for the paging window.
+    pub user_token: usize,
+    /// Kernel address-space token restored after the paging window.
+    pub kernel_token: usize,
+    /// Kernel virtual address read while the user token was active.
+    pub kernel_probe_addr: usize,
+    /// User virtual address read while the user token was active.
+    pub user_probe_addr: usize,
+    /// `CRMD` before the probe.
+    pub before_crmd: usize,
+    /// `CRMD` observed after enabling paging.
+    pub enabled_crmd: usize,
+    /// `CRMD` observed after restoring direct-address mode.
+    pub restored_crmd: usize,
+    /// `PGDL` observed after installing the user token.
+    pub user_pgdl: usize,
+    /// `PGDL` observed after restoring the kernel token.
+    pub restored_pgdl: usize,
+    /// Byte read from `kernel_probe_addr`.
+    pub kernel_byte: u8,
+    /// Byte read from `user_probe_addr`.
+    pub user_byte: u8,
+    /// Refill count before enabling paging.
+    pub refill_before: usize,
+    /// Refill count after reading `kernel_probe_addr`.
+    pub refill_after_kernel: usize,
+    /// Refill count after reading `user_probe_addr`.
+    pub refill_after_user: usize,
+    /// Last bad virtual address recorded by the refill path.
+    pub refill_last_badv: usize,
+    /// Whether the user token was installed into both root CSRs.
+    pub user_match: bool,
+    /// Whether the kernel token and original `CRMD` were restored.
+    pub restored_match: bool,
+    /// Whether paging was actually enabled during the window.
     pub pg_enabled: bool,
 }
 
@@ -1395,6 +1494,14 @@ unsafe fn read_refill_probe_uart_lsr() -> usize {
     // virtual address is intentionally not prefilled, so this volatile read
     // must exercise the TLB refill vector.
     unsafe { core::ptr::read_volatile(addr as *const u8) as usize }
+}
+
+unsafe fn read_probe_byte(addr: usize) -> u8 {
+    // SAFETY: Callers only pass addresses that were checked against the
+    // currently installed address-space root before enabling paging. Volatile
+    // keeps the probe load observable and prevents the compiler from folding
+    // it away across the paging window.
+    unsafe { core::ptr::read_volatile(addr as *const u8) }
 }
 
 fn tlb_search() {

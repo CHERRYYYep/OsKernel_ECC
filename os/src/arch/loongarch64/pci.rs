@@ -1095,6 +1095,16 @@ fn report_user_task_memory_probe(
     } else {
         None
     };
+    let paging_probe = if kernel_activation.can_enable_paging {
+        Some(paging::probe_user_paging_window(
+            memory_set.token(),
+            crate::memory_set::kernel_token(),
+            report_user_task_memory_probe as *const () as usize,
+            elf_info.entry,
+        ))
+    } else {
+        None
+    };
     UserTaskMemoryProbe {
         areas: memory_set.areas.len(),
         areas_before_kernel_map,
@@ -1112,6 +1122,7 @@ fn report_user_task_memory_probe(
         user_activation,
         kernel_activation,
         token_probe,
+        paging_probe,
     }
 }
 
@@ -1843,6 +1854,7 @@ struct UserTaskMemoryProbe {
     user_activation: UserActivationProbe,
     kernel_activation: UserActivationProbe,
     token_probe: Option<paging::TokenInstallProbe>,
+    paging_probe: Option<paging::UserPagingProbe>,
 }
 
 struct UserActivationProbe {
@@ -2150,6 +2162,10 @@ impl core::fmt::Display for UserTaskMemoryProbe {
         match self.token_probe {
             Some(probe) => write!(f, ",token_probe={probe}"),
             None => f.write_str(",token_probe=skipped"),
+        }?;
+        match self.paging_probe {
+            Some(probe) => write!(f, ",paging_probe={probe}"),
+            None => f.write_str(",paging_probe=skipped"),
         }
     }
 }
@@ -2186,6 +2202,33 @@ impl core::fmt::Display for paging::TokenInstallProbe {
             self.before_pgdl,
             self.user_pgdl,
             self.restored_pgdl,
+            self.user_match,
+            self.restored_match,
+            self.pg_enabled
+        )
+    }
+}
+
+impl core::fmt::Display for paging::UserPagingProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "user_token={:#x},kernel_token={:#x},kernel_addr={:#x},user_addr={:#x},crmd={:#x}->{:#x}->{:#x},pgdl={:#x}->{:#x},bytes={:#x}/{:#x},refill={}->{}/{},last_badv={:#x},user_match={},restored_match={},pg={}",
+            self.user_token,
+            self.kernel_token,
+            self.kernel_probe_addr,
+            self.user_probe_addr,
+            self.before_crmd,
+            self.enabled_crmd,
+            self.restored_crmd,
+            self.user_pgdl,
+            self.restored_pgdl,
+            self.kernel_byte,
+            self.user_byte,
+            self.refill_before,
+            self.refill_after_kernel,
+            self.refill_after_user,
+            self.refill_last_badv,
             self.user_match,
             self.restored_match,
             self.pg_enabled
