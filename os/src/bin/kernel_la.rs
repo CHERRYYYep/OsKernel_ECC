@@ -58,6 +58,7 @@ pub extern "C" fn rust_main_la() -> ! {
     loongarch64::platform::console_write_str("[kernel-la] trap init done\n");
     loongarch64::trap_context::report_status();
     loongarch64::trap::run_recoverable_probe();
+    loongarch64::trap::run_user_probe();
     loongarch64::paging::report_status();
     loongarch64::switch::report_status();
     let ticks = loongarch64::platform::read_timer();

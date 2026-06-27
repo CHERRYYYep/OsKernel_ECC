@@ -98,6 +98,69 @@ loongarch_syscall_probe:
     syscall 0
     jirl $zero, $ra, 0
 
+    .globl loongarch_user_probe_enter
+loongarch_user_probe_enter:
+    la.local $t0, LOONGARCH_USER_PROBE_KERNEL_SP
+    st.d $sp, $t0, 0
+    la.local $t0, LOONGARCH_USER_PROBE_KERNEL_RA
+    st.d $ra, $t0, 0
+
+    la.local $sp, LOONGARCH_USER_PROBE_STACK_END
+    csrrd $t0, 0x1
+    ori $t1, $zero, 3
+    bstrins.d $t0, $t1, 1, 0
+    bstrins.d $t0, $zero, 2, 2
+    csrwr $t0, 0x1
+    la.local $t0, loongarch_user_probe_entry
+    csrwr $t0, 0x6
+    ertn
+
+    .globl loongarch_user_probe_resume
+loongarch_user_probe_resume:
+    la.local $t0, LOONGARCH_USER_PROBE_EXIT_CODE
+    ld.d $a0, $t0, 0
+    la.local $t0, LOONGARCH_USER_PROBE_KERNEL_RA
+    ld.d $ra, $t0, 0
+    la.local $t0, LOONGARCH_USER_PROBE_KERNEL_SP
+    ld.d $sp, $t0, 0
+    jirl $zero, $ra, 0
+
+    .globl loongarch_user_probe_entry
+loongarch_user_probe_entry:
+    ori $a0, $zero, 1
+    la.local $a1, loongarch_user_probe_message
+    ori $a2, $zero, 29
+    ori $a7, $zero, 64
+    syscall 0
+    ori $a0, $zero, 7
+    ori $a7, $zero, 93
+    syscall 0
+    break 0
+
+    .section .rodata.user_probe, "a"
+    .globl loongarch_user_probe_message
+loongarch_user_probe_message:
+    .ascii "[kernel-la] user probe write\n"
+    .globl loongarch_user_probe_message_end
+loongarch_user_probe_message_end:
+
+    .section .bss.user_probe, "aw", @nobits
+    .align 3
+    .globl LOONGARCH_USER_PROBE_KERNEL_SP
+LOONGARCH_USER_PROBE_KERNEL_SP:
+    .dword 0
+    .globl LOONGARCH_USER_PROBE_KERNEL_RA
+LOONGARCH_USER_PROBE_KERNEL_RA:
+    .dword 0
+    .globl LOONGARCH_USER_PROBE_EXIT_CODE
+LOONGARCH_USER_PROBE_EXIT_CODE:
+    .dword 0
+    .align 12
+    .space 16384
+    .globl LOONGARCH_USER_PROBE_STACK_END
+LOONGARCH_USER_PROBE_STACK_END:
+
+    .section .text.trap, "ax"
     .align 6
     .globl loongarch_tlb_refill_entry
 loongarch_tlb_refill_entry:

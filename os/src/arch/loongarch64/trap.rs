@@ -30,8 +30,14 @@ const ESTAT_ESUBCODE_SHIFT: usize = 22;
 const ESTAT_ESUBCODE_MASK: usize = 0x1ff;
 const ECODE_SYS: usize = 0xb;
 const ECODE_BRK: usize = 0xc;
+const PRMD_PPLV_MASK: usize = 0x3;
 const SYSCALL_INSN_SIZE: usize = 4;
 const BREAK_INSN_SIZE: usize = 4;
+const SYSCALL_WRITE: usize = 64;
+const SYSCALL_EXIT: usize = 93;
+const STDOUT_FILENO: usize = 1;
+const EFAULT: isize = -14;
+const EINVAL: isize = -22;
 const ENOSYS: isize = -38;
 
 extern "C" {
@@ -39,7 +45,14 @@ extern "C" {
     fn loongarch_tlb_refill_entry();
     fn loongarch_break_probe();
     fn loongarch_syscall_probe() -> isize;
+    fn loongarch_user_probe_enter() -> isize;
+    fn loongarch_user_probe_resume();
+    static loongarch_user_probe_message: u8;
+    static loongarch_user_probe_message_end: u8;
+    static mut LOONGARCH_USER_PROBE_EXIT_CODE: usize;
 }
+
+static mut USER_PROBE_ACTIVE: bool = false;
 
 /// Install the LoongArch64 exception entry.
 pub fn init() {
@@ -85,11 +98,15 @@ extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
         ECODE_SYS => {
             let syscall_id = context.syscall_id();
             let args = context.syscall_args();
-            context.era = era.wrapping_add(SYSCALL_INSN_SIZE);
-            context.set_syscall_ret(ENOSYS);
-            platform::console_write_fmt(format_args!(
-                "[kernel-la] trap recover syscall id={syscall_id} args={args:?} ret={ENOSYS}\n"
-            ));
+            if user_probe_active() && previous_plv(context.prmd) == 3 {
+                handle_user_probe_syscall(context, syscall_id, args);
+            } else {
+                context.era = era.wrapping_add(SYSCALL_INSN_SIZE);
+                context.set_syscall_ret(ENOSYS);
+                platform::console_write_fmt(format_args!(
+                    "[kernel-la] trap recover syscall id={syscall_id} args={args:?} ret={ENOSYS}\n"
+                ));
+            }
         }
         _ => fatal_trap(estat, era, badv),
     }
@@ -117,6 +134,101 @@ pub fn run_recoverable_probe() {
         "[kernel-la] trap recover probe syscall_ret={syscall_ret}\n"
     ));
     assert_eq!(syscall_ret, ENOSYS);
+}
+
+/// Run an early PLV3 `ertn` and syscall probe.
+pub fn run_user_probe() {
+    unsafe {
+        // SAFETY: The early LoongArch64 binary is single-core at this point.
+        // This flag is only used to route traps from the immediately following
+        // static probe code; no scheduler or interrupt path can race with it.
+        USER_PROBE_ACTIVE = true;
+        LOONGARCH_USER_PROBE_EXIT_CODE = usize::MAX;
+    }
+    let exit_code = unsafe {
+        // SAFETY: `loongarch_user_probe_enter` saves the current kernel
+        // `sp/ra`, switches to a private static probe stack, sets `PRMD.PPLV`
+        // to PLV3, and returns through `ertn` to static code in this kernel
+        // image. The probe performs only controlled `write` and `exit`
+        // syscalls, and `exit` rewrites the trap return to the PLV0 resume
+        // stub before restoring the saved kernel state.
+        loongarch_user_probe_enter()
+    };
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] user probe returned exit_code={exit_code}\n"
+    ));
+    assert_eq!(exit_code, 7);
+}
+
+fn handle_user_probe_syscall(context: &mut TrapContext, syscall_id: usize, args: [usize; 6]) {
+    match syscall_id {
+        SYSCALL_WRITE => {
+            let ret = write_user_probe_message(args[0], args[1], args[2]);
+            context.era = context.era.wrapping_add(SYSCALL_INSN_SIZE);
+            context.set_syscall_ret(ret);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] user probe syscall write fd={} buf={:#x} len={} ret={ret}\n",
+                args[0], args[1], args[2]
+            ));
+        }
+        SYSCALL_EXIT => {
+            let code = args[0];
+            unsafe {
+                // SAFETY: The probe runs in the single-core early boot path.
+                // The assembly resume stub reads this slot immediately after
+                // trap return to report the probe exit code to Rust.
+                LOONGARCH_USER_PROBE_EXIT_CODE = code;
+                USER_PROBE_ACTIVE = false;
+            }
+            context.era = loongarch_user_probe_resume as *const () as usize;
+            context.prmd &= !PRMD_PPLV_MASK;
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] user probe syscall exit code={code}\n"
+            ));
+        }
+        _ => {
+            context.era = context.era.wrapping_add(SYSCALL_INSN_SIZE);
+            context.set_syscall_ret(ENOSYS);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] user probe syscall id={syscall_id} args={args:?} ret={ENOSYS}\n"
+            ));
+        }
+    }
+}
+
+fn write_user_probe_message(fd: usize, ptr: usize, len: usize) -> isize {
+    if fd != STDOUT_FILENO {
+        return EINVAL;
+    }
+    let message_start = core::ptr::addr_of!(loongarch_user_probe_message) as usize;
+    let message_end = core::ptr::addr_of!(loongarch_user_probe_message_end) as usize;
+    let Some(message_len) = message_end.checked_sub(message_start) else {
+        return EFAULT;
+    };
+    if ptr != message_start || len != message_len {
+        return EFAULT;
+    }
+    let bytes = unsafe {
+        // SAFETY: `ptr` and `len` were checked against the exact static probe
+        // message bounds. This is not a general user-pointer copy path.
+        core::slice::from_raw_parts(ptr as *const u8, len)
+    };
+    for byte in bytes {
+        platform::console_putchar(*byte);
+    }
+    len as isize
+}
+
+fn previous_plv(prmd: usize) -> usize {
+    prmd & PRMD_PPLV_MASK
+}
+
+fn user_probe_active() -> bool {
+    unsafe {
+        // SAFETY: The flag is mutated only in the single-core early probe
+        // path before interrupts and scheduling are enabled.
+        USER_PROBE_ACTIVE
+    }
 }
 
 fn fatal_trap(estat: usize, era: usize, badv: usize) -> ! {
