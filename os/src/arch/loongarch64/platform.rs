@@ -16,6 +16,9 @@ pub const UART_SIZE: usize = 0x100;
 /// UART clock frequency reported by QEMU `virt` DTB.
 pub const UART_CLOCK_FREQ: usize = 100_000_000;
 
+/// Timer frequency used by generic timer code on QEMU `virt`.
+pub const CLOCK_FREQ: usize = 100_000_000;
+
 /// Low memory window reported by QEMU `virt` DTB.
 pub const LOW_MEMORY_BASE: usize = 0;
 
@@ -30,6 +33,14 @@ pub const HIGH_MEMORY_SIZE: usize = 0x3000_0000;
 
 /// End of physical memory used by the planned LoongArch64 frame allocator.
 pub const MEMORY_END: usize = HIGH_MEMORY_BASE + HIGH_MEMORY_SIZE;
+
+/// Memory-mapped I/O ranges required by the LoongArch64 QEMU `virt` platform.
+pub const MMIO: &[(usize, usize)] = &[
+    (UART_BASE, UART_SIZE),
+    (0x1800_4000, 0x0000_c000),
+    (0x2000_0000, 0x0800_0000),
+    (0x4000_0000, 0x4000_0000),
+];
 
 const UART_THR: usize = 0;
 const UART_LSR: usize = 5;

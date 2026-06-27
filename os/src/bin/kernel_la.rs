@@ -38,6 +38,8 @@ pub extern "C" fn rust_main_la() -> ! {
         platform::UART_BASE,
         platform::UART_SIZE,
         platform::UART_CLOCK_FREQ,
+        platform::CLOCK_FREQ,
+        platform::MMIO.len(),
         platform::LOW_MEMORY_BASE,
         platform::LOW_MEMORY_SIZE,
         platform::HIGH_MEMORY_BASE,
@@ -54,6 +56,7 @@ pub extern "C" fn rust_main_la() -> ! {
     init_heap();
     platform::console_write_str("[kernel-la] heap init done\n");
     heap_smoke_test();
+    report_platform_plan();
     report_frame_allocator_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
     trap::init();
@@ -100,6 +103,16 @@ fn init_heap() {
 fn heap_smoke_test() {
     let value = Box::new(0x4c41usize);
     platform::console_write_fmt(format_args!("[kernel-la] heap smoke value={:#x}\n", *value));
+}
+
+fn report_platform_plan() {
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] platform plan clock_freq={} mmio_ranges={} uart={:#x}+{:#x}\n",
+        platform::CLOCK_FREQ,
+        platform::MMIO.len(),
+        platform::UART_BASE,
+        platform::UART_SIZE
+    ));
 }
 
 fn report_frame_allocator_plan() {
