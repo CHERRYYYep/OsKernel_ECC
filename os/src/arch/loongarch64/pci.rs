@@ -49,8 +49,19 @@ const VIRTIO_PCI_CAP_PCI_CFG: u8 = 5;
 const EARLY_VIRTIO_BLK_BAR4_BASE: usize = PCI_MMIO_BASE;
 const VIRTIO_COMMON_DEVICE_FEATURE_SELECT: usize = 0x00;
 const VIRTIO_COMMON_DEVICE_FEATURE: usize = 0x04;
+const VIRTIO_COMMON_DRIVER_FEATURE_SELECT: usize = 0x08;
+const VIRTIO_COMMON_DRIVER_FEATURE: usize = 0x0c;
+const VIRTIO_COMMON_QUEUE_SELECT: usize = 0x16;
+const VIRTIO_COMMON_QUEUE_SIZE: usize = 0x18;
+const VIRTIO_COMMON_QUEUE_ENABLE: usize = 0x1c;
 const VIRTIO_COMMON_NUM_QUEUES: usize = 0x12;
 const VIRTIO_COMMON_DEVICE_STATUS: usize = 0x14;
+const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
+const VIRTIO_STATUS_DRIVER: u8 = 2;
+const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_FEATURE_VERSION_1_LOW: u32 = 0;
+const VIRTIO_FEATURE_VERSION_1_HIGH: u32 = 1;
+const VIRTIO_BLK_CONFIG_CAPACITY: usize = 0x00;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -290,12 +301,67 @@ fn report_virtio_common_cfg(device: PciDevice) {
     }
     let cfg_base = base + common.bar_offset as usize;
     write_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 0);
-    let features = read_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE);
+    let features0 = read_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE);
+    write_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 1);
+    let features1 = read_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE);
     let num_queues = read_mmio_u16(cfg_base + VIRTIO_COMMON_NUM_QUEUES);
     let status = read_mmio_u8(cfg_base + VIRTIO_COMMON_DEVICE_STATUS);
+    write_mmio_u16(cfg_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+    let queue0_size = read_mmio_u16(cfg_base + VIRTIO_COMMON_QUEUE_SIZE);
+    let queue0_enable = read_mmio_u16(cfg_base + VIRTIO_COMMON_QUEUE_ENABLE);
     platform::console_write_fmt(format_args!(
-        "[kernel-la] virtio-blk common base={:#x} device_features0={:#010x} num_queues={} status={:#04x}\n",
-        cfg_base, features, num_queues, status
+        "[kernel-la] virtio-blk common base={:#x} features=({:#010x},{:#010x}) num_queues={} queue0_size={} queue0_enable={} status={:#04x}\n",
+        cfg_base, features0, features1, num_queues, queue0_size, queue0_enable, status
+    ));
+    report_virtio_block_config(device);
+    probe_virtio_feature_status(cfg_base);
+}
+
+fn report_virtio_block_config(device: PciDevice) {
+    let Some(config) = find_virtio_capability(device, VIRTIO_PCI_CAP_DEVICE_CFG) else {
+        platform::console_write_str("[kernel-la] virtio-blk device cfg missing\n");
+        return;
+    };
+    let base = bar_base(device, config.bar);
+    if base == 0 {
+        platform::console_write_str("[kernel-la] virtio-blk device cfg base unavailable\n");
+        return;
+    }
+    let cfg_base = base + config.bar_offset as usize;
+    let capacity = read_mmio_u64(cfg_base + VIRTIO_BLK_CONFIG_CAPACITY);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] virtio-blk device cfg base={:#x} capacity_sectors={} capacity_bytes={}\n",
+        cfg_base,
+        capacity,
+        capacity.saturating_mul(512)
+    ));
+}
+
+fn probe_virtio_feature_status(common_base: usize) {
+    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+    let reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
+    write_mmio_u8(
+        common_base + VIRTIO_COMMON_DEVICE_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+    );
+    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
+    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE, VIRTIO_FEATURE_VERSION_1_LOW);
+    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
+    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE, VIRTIO_FEATURE_VERSION_1_HIGH);
+    write_mmio_u8(
+        common_base + VIRTIO_COMMON_DEVICE_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+    );
+    let features_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+    let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} final_reset={:#04x}\n",
+        reset_status,
+        features_ok_status,
+        features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0,
+        final_reset_status
     ));
 }
 
@@ -498,6 +564,30 @@ fn read_mmio_u32(addr: usize) -> u32 {
         // SAFETY: The address comes from a probed PCI BAR and virtio-pci
         // capability offset, and MMIO requires volatile accesses.
         read_volatile(addr as *const u32)
+    }
+}
+
+fn read_mmio_u64(addr: usize) -> u64 {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        read_volatile(addr as *const u64)
+    }
+}
+
+fn write_mmio_u8(addr: usize, value: u8) {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        write_volatile(addr as *mut u8, value);
+    }
+}
+
+fn write_mmio_u16(addr: usize, value: u16) {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        write_volatile(addr as *mut u16, value);
     }
 }
 
