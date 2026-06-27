@@ -167,6 +167,10 @@ LoongArch64 early binary 还会通过通用 `mm/address.rs` 的 `VirtAddr`、`Ph
 `VirtPageNum::indexes()` 做地址换算探针，验证 kernel base、UART physical address 和 early
 用户栈样本地址在 LoongArch paging constants 下的页号、页内偏移和 VPN index。该探针只使用地址
 类型和纯换算接口，不解引用 physical page，也不初始化 `PageTable`、`MemorySet` 或 frame allocator。
+`PageTableEntry` 与 `PTEFlags` 的纯值编解码已拆到 `mm/pte.rs`，RISC-V 完整页表实现和
+LoongArch64 early binary 共同使用这组通用类型。LoongArch64 探针只构造一个内核页样本 PTE，
+检查 PPN、generic flags、valid/readable/writable/executable 和 empty entry roundtrip；它不分配
+页表页、不解引用 physical page，也不安装或激活 `PageTable`。
 
 该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
 `CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于

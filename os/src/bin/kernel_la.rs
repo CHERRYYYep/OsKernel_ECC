@@ -16,13 +16,16 @@ use core::panic::PanicInfo;
 
 #[path = "../mm/address.rs"]
 pub mod address;
+#[path = "../mm/pte.rs"]
+pub mod pte;
 #[path = "../arch/mod.rs"]
 mod arch;
 #[path = "../timer.rs"]
 mod timer;
 
-use address::{PhysAddr, VirtAddr};
+use address::{PhysAddr, PhysPageNum, VirtAddr};
 use arch::{context, paging, pci, platform, switch, trap, trap_context};
+use pte::{PTEFlags, PageTableEntry};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
@@ -33,14 +36,6 @@ static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[link_section = ".bss.heap"]
 static mut EARLY_HEAP: [u8; EARLY_HEAP_SIZE] = [0; EARLY_HEAP_SIZE];
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-/// Minimal page table entry shape used by the LoongArch64 early address probe.
-pub struct PageTableEntry {
-    /// Raw page-table entry bits.
-    pub bits: usize,
-}
 
 /// Early LoongArch64 Rust entry.
 #[no_mangle]
@@ -72,6 +67,7 @@ pub extern "C" fn rust_main_la() -> ! {
     report_platform_plan();
     report_frame_allocator_plan();
     report_address_plan();
+    report_pte_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
     trap::init();
     let _trap_smoke_entry: fn() -> ! = trap::trigger_test_exception;
@@ -173,6 +169,24 @@ fn report_address_plan() {
         user_stack_va.page_offset(),
         user_stack_indexes,
         roundtrip_va
+    ));
+}
+
+fn report_pte_plan() {
+    let ppn = PhysPageNum::from(platform::KERNEL_BASE >> paging::PAGE_SIZE_BITS);
+    let flags = PTEFlags::V | PTEFlags::R | PTEFlags::W | PTEFlags::X;
+    let pte = PageTableEntry::new(ppn, flags);
+    let empty = PageTableEntry::empty();
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] pte plan ppn={:#x} bits={:#x} flags={:#x} valid={} readable={} writable={} executable={} empty_valid={}\n",
+        usize::from(pte.ppn()),
+        pte.bits,
+        pte.flags().bits(),
+        pte.is_valid(),
+        pte.readable(),
+        pte.writable(),
+        pte.executable(),
+        empty.is_valid()
     ));
 }
 

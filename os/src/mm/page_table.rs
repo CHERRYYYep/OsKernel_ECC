@@ -1,69 +1,12 @@
 //! Implementation of [`PageTableEntry`] and [`PageTable`].
-use super::{frame_alloc, FrameTracker, PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
+use super::{
+    frame_alloc, FrameTracker, PTEFlags, PageTableEntry, PhysAddr, PhysPageNum, StepByOne,
+    VirtAddr, VirtPageNum,
+};
 use crate::arch::paging;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use bitflags::*;
-
-bitflags! {
-    /// page table entry flags
-    pub struct PTEFlags: u8 {
-        const V = 1 << 0;
-        const R = 1 << 1;
-        const W = 1 << 2;
-        const X = 1 << 3;
-        const U = 1 << 4;
-        const G = 1 << 5;
-        const A = 1 << 6;
-        const D = 1 << 7;
-    }
-}
-
-#[derive(Copy, Clone)]
-#[repr(C)]
-/// page table entry structure
-pub struct PageTableEntry {
-    /// bits of page table entry
-    pub bits: usize,
-}
-
-impl PageTableEntry {
-    /// Create a new page table entry
-    pub fn new(ppn: PhysPageNum, flags: PTEFlags) -> Self {
-        PageTableEntry {
-            bits: paging::pte_bits(ppn.0, flags.bits as usize),
-        }
-    }
-    /// Create an empty page table entry
-    pub fn empty() -> Self {
-        PageTableEntry { bits: 0 }
-    }
-    /// Get the physical page number from the page table entry
-    pub fn ppn(&self) -> PhysPageNum {
-        paging::pte_ppn(self.bits).into()
-    }
-    /// Get the flags from the page table entry
-    pub fn flags(&self) -> PTEFlags {
-        PTEFlags::from_bits(paging::pte_flags(self.bits)).unwrap()
-    }
-    /// The page pointered by page table entry is valid?
-    pub fn is_valid(&self) -> bool {
-        (self.flags() & PTEFlags::V) != PTEFlags::empty()
-    }
-    /// The page pointered by page table entry is readable?
-    pub fn readable(&self) -> bool {
-        (self.flags() & PTEFlags::R) != PTEFlags::empty()
-    }
-    /// The page pointered by page table entry is writable?
-    pub fn writable(&self) -> bool {
-        (self.flags() & PTEFlags::W) != PTEFlags::empty()
-    }
-    /// The page pointered by page table entry is executable?
-    pub fn executable(&self) -> bool {
-        (self.flags() & PTEFlags::X) != PTEFlags::empty()
-    }
-}
 
 /// page table structure
 pub struct PageTable {
