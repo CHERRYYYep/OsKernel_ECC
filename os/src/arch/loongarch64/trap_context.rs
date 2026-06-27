@@ -17,11 +17,15 @@ pub const SYSCALL_RET_REG: usize = 4;
 /// Register index of the LoongArch64 user stack pointer.
 pub const USER_SP_REG: usize = 3;
 
+/// Size reserved by the LoongArch64 trap assembly for one trap frame.
+pub const TRAP_FRAME_SIZE: usize = 320;
+
 /// LoongArch64 user trap context.
 ///
 /// The layout is intentionally separate from the RISC-V `TrapContext`. Future
-/// LoongArch64 trap assembly will save general registers in `r[0..32]`, then
-/// the exception return address and kernel re-entry metadata.
+/// LoongArch64 trap assembly saves general registers in `r[0..32]`, then the
+/// exception return address, exception status, bad virtual address, and kernel
+/// re-entry metadata.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TrapContext {
@@ -31,6 +35,10 @@ pub struct TrapContext {
     pub era: usize,
     /// Previous mode state, `CSR.PRMD`.
     pub prmd: usize,
+    /// Exception status, `CSR.ESTAT`.
+    pub estat: usize,
+    /// Bad virtual address, `CSR.BADV`.
+    pub badv: usize,
     /// Kernel address-space token used while handling the trap.
     pub kernel_token: usize,
     /// Kernel stack pointer for the current task.
@@ -52,6 +60,8 @@ impl TrapContext {
             r: [0; GENERAL_REG_COUNT],
             era: entry,
             prmd: 0,
+            estat: 0,
+            badv: 0,
             kernel_token,
             kernel_sp,
             trap_handler,
@@ -91,11 +101,14 @@ pub fn report_status() {
     let sample_arg0 = sample.syscall_args()[0];
     sample.set_syscall_ret(-1);
     super::platform::console_write_fmt(format_args!(
-        "[kernel-la] trap-context size={} regs={} era_off={} prmd_off={} kernel_token_off={} kernel_sp_off={} handler_off={} syscall_id_reg={} arg_regs={:?} ret_reg={} sp_reg={} sample_sp={:#x} sample_syscall_id={:#x} sample_arg0={:#x} sample_ret={:#x}\n",
+        "[kernel-la] trap-context size={} frame_size={} regs={} era_off={} prmd_off={} estat_off={} badv_off={} kernel_token_off={} kernel_sp_off={} handler_off={} syscall_id_reg={} arg_regs={:?} ret_reg={} sp_reg={} sample_sp={:#x} sample_syscall_id={:#x} sample_arg0={:#x} sample_ret={:#x}\n",
         core::mem::size_of::<TrapContext>(),
+        TRAP_FRAME_SIZE,
         GENERAL_REG_COUNT,
         offset_of!(TrapContext, era),
         offset_of!(TrapContext, prmd),
+        offset_of!(TrapContext, estat),
+        offset_of!(TrapContext, badv),
         offset_of!(TrapContext, kernel_token),
         offset_of!(TrapContext, kernel_sp),
         offset_of!(TrapContext, trap_handler),

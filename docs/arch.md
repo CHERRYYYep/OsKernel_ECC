@@ -184,18 +184,23 @@ os/src/task/context.rs
 4. trap return 通过 `__restore` 切回用户页表并执行 `sret`。
 5. `__switch` 遵循 RISC-V calling convention，只保存和恢复 callee-saved 寄存器、`ra` 与 `sp`。
 
-LoongArch64 当前只有最小 early trap 框架：
+LoongArch64 当前只有 early trap 框架：
 
 1. `os/src/arch/loongarch64/trap.rs` 设置 `CSR.EENTRY`。
-2. `os/src/arch/loongarch64/trap.S` 读取 `ESTAT`、`ERA` 和 `BADV` 后调用 Rust handler。
-3. Rust handler 通过 early UART 打印 `ESTAT` 的 `ecode`/`esubcode`、`ERA`、`BADV`、`EENTRY`、
-   `PRMD`、`BADI`、`PGD`、`ASID` 和 TLB 相关 CSR，然后 halt。
+2. `os/src/arch/loongarch64/trap.S` 在固定 320 字节栈帧中保存 `$r0..$r31`、`CSR.ERA`、
+   `CSR.PRMD`、`CSR.ESTAT` 和 `CSR.BADV`，调用 Rust handler 后恢复寄存器、写回 `PRMD/ERA`
+   并执行 `ertn`。
+3. Rust handler 当前只对 kernel-mode probe 的 breakpoint (`ecode=0xc`) 和 syscall
+   (`ecode=0xb`) 做可恢复处理：breakpoint 跳过 `break 0` 指令，syscall 按 LoongArch
+   ABI 读取 `$a7` 和 `$a0..$a5` 后返回 `-ENOSYS`。其他异常仍通过 early UART 打印
+   `ESTAT` 的 `ecode`/`esubcode`、`ERA`、`BADV`、`EENTRY`、`PRMD`、`BADI`、`PGD`、
+   `ASID` 和 TLB 相关 CSR，然后 halt。
 4. `os/src/arch/loongarch64/trap_context.rs` 已定义独立的 `TrapContext`，保存 `$r0..$r31`、
-   `CSR.ERA`、`CSR.PRMD`、kernel token、kernel stack 和 trap handler 地址；启动日志会报告结构大小、
-   关键字段偏移和 syscall ABI 寄存器。
+   `CSR.ERA`、`CSR.PRMD`、`CSR.ESTAT`、`CSR.BADV`、kernel token、kernel stack 和 trap
+   handler 地址；启动日志会报告结构大小、关键字段偏移和 syscall ABI 寄存器。
 5. LoongArch Linux syscall ABI 当前记录为 `$a7`/`$r11` 传 syscall number，`$a0..$a5`/`$r4..$r9`
    传参数，`$a0`/`$r4` 返回结果。该 ABI 边界尚未接入通用 syscall dispatch。
-6. 当前仍只通过主动 `break` 验证 fatal trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
+6. 当前仍不支持用户态 syscall、用户态 trap return、定时器中断 dispatch 或进程异常恢复。
 
 LoongArch64 context switch 当前只有链接级骨架：
 

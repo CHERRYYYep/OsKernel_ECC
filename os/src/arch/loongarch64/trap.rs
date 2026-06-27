@@ -3,6 +3,7 @@
 use core::arch::{asm, global_asm};
 
 use super::platform;
+use super::trap_context::{TrapContext, TRAP_FRAME_SIZE};
 
 global_asm!(include_str!("trap.S"));
 
@@ -27,10 +28,17 @@ const ESTAT_ECODE_SHIFT: usize = 16;
 const ESTAT_ECODE_MASK: usize = 0x3f;
 const ESTAT_ESUBCODE_SHIFT: usize = 22;
 const ESTAT_ESUBCODE_MASK: usize = 0x1ff;
+const ECODE_SYS: usize = 0xb;
+const ECODE_BRK: usize = 0xc;
+const SYSCALL_INSN_SIZE: usize = 4;
+const BREAK_INSN_SIZE: usize = 4;
+const ENOSYS: isize = -38;
 
 extern "C" {
     fn loongarch_trap_entry();
     fn loongarch_tlb_refill_entry();
+    fn loongarch_break_probe();
+    fn loongarch_syscall_probe() -> isize;
 }
 
 /// Install the LoongArch64 exception entry.
@@ -61,7 +69,57 @@ pub fn trigger_test_exception() -> ! {
 }
 
 #[no_mangle]
-extern "C" fn loongarch_trap_handler(estat: usize, era: usize, badv: usize) -> ! {
+extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
+    let estat = context.estat;
+    let era = context.era;
+    let badv = context.badv;
+    let ecode = estat_field(estat, ESTAT_ECODE_SHIFT, ESTAT_ECODE_MASK);
+    match ecode {
+        ECODE_BRK => {
+            context.era = era.wrapping_add(BREAK_INSN_SIZE);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] trap recover breakpoint era={era:#x} next={:#x}\n",
+                context.era
+            ));
+        }
+        ECODE_SYS => {
+            let syscall_id = context.syscall_id();
+            let args = context.syscall_args();
+            context.era = era.wrapping_add(SYSCALL_INSN_SIZE);
+            context.set_syscall_ret(ENOSYS);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] trap recover syscall id={syscall_id} args={args:?} ret={ENOSYS}\n"
+            ));
+        }
+        _ => fatal_trap(estat, era, badv),
+    }
+}
+
+/// Run recoverable kernel-mode trap probes for the LoongArch64 trap frame.
+pub fn run_recoverable_probe() {
+    assert_eq!(core::mem::size_of::<TrapContext>(), 312);
+    assert_eq!(TRAP_FRAME_SIZE, 320);
+    unsafe {
+        // SAFETY: `loongarch_break_probe` intentionally executes `break 0`
+        // after `init()` has installed `loongarch_trap_entry`. The handler
+        // recognizes the breakpoint ecode, advances `CSR.ERA`, restores the
+        // saved kernel register frame, and returns with `ertn`.
+        loongarch_break_probe();
+    }
+    let syscall_ret = unsafe {
+        // SAFETY: This probe executes `syscall 0` in kernel privilege only to
+        // verify trap-frame save/restore and LoongArch syscall ABI extraction.
+        // The handler does not dispatch it as a real syscall; it returns
+        // `-ENOSYS` and advances `CSR.ERA`.
+        loongarch_syscall_probe()
+    };
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] trap recover probe syscall_ret={syscall_ret}\n"
+    ));
+    assert_eq!(syscall_ret, ENOSYS);
+}
+
+fn fatal_trap(estat: usize, era: usize, badv: usize) -> ! {
     let snapshot = TrapSnapshot::read();
     let ecode = estat_field(estat, ESTAT_ECODE_SHIFT, ESTAT_ECODE_MASK);
     let esubcode = estat_field(estat, ESTAT_ESUBCODE_SHIFT, ESTAT_ESUBCODE_MASK);
