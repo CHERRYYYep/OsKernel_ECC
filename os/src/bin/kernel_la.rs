@@ -17,7 +17,7 @@ use core::panic::PanicInfo;
 #[path = "../arch/mod.rs"]
 mod arch;
 
-use arch::{context, paging, platform, switch, trap, trap_context};
+use arch::{context, paging, pci, platform, switch, trap, trap_context};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
@@ -61,6 +61,7 @@ pub extern "C" fn rust_main_la() -> ! {
     trap::run_recoverable_probe();
     trap::run_user_probe();
     paging::report_status();
+    pci::report_status();
     switch::report_status();
     switch::run_switch_probe();
     switch::run_scheduler_probe();

@@ -5,6 +5,7 @@
 
 pub mod platform;
 pub mod context;
+pub mod pci;
 pub mod paging;
 pub mod switch;
 pub mod trap;

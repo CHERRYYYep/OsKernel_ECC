@@ -34,11 +34,12 @@ context switch 链接骨架和 early halt 入口；分页、用户态和评测�
 根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。`kernel-rv` 是完整 RISC-V 64
 评测内核；`kernel-la` 走独立 `loongarch64-unknown-none` 构建路径，是真实 LoongArch64
 ELF。当前 `kernel-la` 可在 QEMU `virt` 上启动到 `rust_main_la()` 的早期初始化稳定点，
-打印 heap、trap、paging、switch 和 halt 日志；不表示已经支持 LoongArch 用户态或 LTP。
+打印 heap、trap、paging、PCI、switch 和 halt 日志；不表示已经支持 LoongArch 用户态或 LTP。
 
 `make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
-`virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核尚未实现 PCI/virtio-blk 驱动、
-VFS 接入或用户 ELF 加载，所以该镜像只作为后续阶段的运行入口固化，不会被内核读取。
+`virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核已有 early PCI ECAM config-space
+扫描，可在 bus 0 发现 QEMU virtio-blk PCI function；但尚未初始化 virtio queue、未接入
+VFS 或用户 ELF 加载，所以该镜像只作为后续阶段的运行入口固化，不会被内核读取。
 
 ## 地址空间
 

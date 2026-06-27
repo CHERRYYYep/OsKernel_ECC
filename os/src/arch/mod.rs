@@ -22,6 +22,9 @@ pub use riscv64::platform;
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::platform;
 
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::pci;
+
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::paging;
 
