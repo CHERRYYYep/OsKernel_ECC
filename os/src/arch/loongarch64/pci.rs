@@ -915,6 +915,58 @@ where
     Some(bytes)
 }
 
+fn copy_user_stack_image_to_memory_set(
+    memory_set: &MemorySet,
+    stack: &EarlyStackPlan,
+    image: &[u8],
+) -> bool {
+    let Some(mut current) = usize::try_from(stack.ustack_base).ok() else {
+        return false;
+    };
+    let Some(end) = usize::try_from(stack.ustack_top).ok() else {
+        return false;
+    };
+    let base = current;
+    while current < end {
+        let page_offset = current & (PAGE_SIZE - 1);
+        let copy_len = (end - current).min(PAGE_SIZE - page_offset);
+        let image_offset = current - base;
+        let Some(src) = image.get(image_offset..image_offset + copy_len) else {
+            return false;
+        };
+        let Some(pte) = memory_set.translate(crate::address::VirtAddr::from(current).floor())
+        else {
+            return false;
+        };
+        let dst = &mut pte.ppn().get_bytes_array()[page_offset..page_offset + copy_len];
+        dst.copy_from_slice(src);
+        current += copy_len;
+    }
+    true
+}
+
+fn read_user_stack_word(memory_set: &MemorySet, addr: u64) -> Option<u64> {
+    let bytes = read_user_stack_bytes(memory_set, addr, EARLY_STACK_WORD_SIZE as usize)?;
+    Some(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn read_user_stack_bytes(memory_set: &MemorySet, addr: u64, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut copied = 0usize;
+    let mut current = usize::try_from(addr).ok()?;
+    while copied < len {
+        let page_offset = current & (PAGE_SIZE - 1);
+        let copy_len = (len - copied).min(PAGE_SIZE - page_offset);
+        let pte = memory_set.translate(crate::address::VirtAddr::from(current).floor())?;
+        out.extend_from_slice(&pte.ppn().get_bytes_array()[page_offset..page_offset + copy_len]);
+        copied += copy_len;
+        current += copy_len;
+    }
+    Some(out)
+}
+
 fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
     let (memory_set, ustack_base, elf_info) =
         MemorySet::from_elf_with_interp(&probe.app_bytes, &probe.interp_bytes);
@@ -924,7 +976,7 @@ fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
     let stack_matches = compute_stack_plan(probe)
         .and_then(|stack| usize::try_from(stack.ustack_base).ok())
         == Some(ustack_base);
-    let task_probe = report_user_task_memory_probe(memory_set, ustack_base, elf_info);
+    let task_probe = report_user_task_memory_probe(probe, memory_set, ustack_base, elf_info);
     platform::console_write_fmt(format_args!(
         "[kernel-la] user memory set probe token={token:#x} areas={area_count} ustack_plan_base={ustack_base:#x} entry={:#x} at_entry={:#x} at_base={:#x} phdr={:#x} phent={} phnum={} heap_bottom={:#x} tls_vaddr={:#x} tls_filesz={:#x} tls_memsz={:#x} tls_align={:#x} tls_base={:#x} mapped={} stack_plan_matches={} task_memory={}\n",
         elf_info.entry,
@@ -946,6 +998,7 @@ fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
 }
 
 fn report_user_task_memory_probe(
+    probe: &EarlyExt4FileProbe,
     mut memory_set: MemorySet,
     ustack_base: usize,
     elf_info: ElfInfo,
@@ -973,14 +1026,56 @@ fn report_user_task_memory_probe(
         .is_some();
     let trap_cx_pte = memory_set.translate(crate::address::VirtAddr::from(trap_cx_bottom).floor());
     let trap_cx_mapped = trap_cx_pte.is_some();
+    let stack_plan = compute_stack_plan(probe);
+    let stack_image = compute_stack_image_plan(probe);
+    let stack_bytes = compute_stack_bytes_plan(probe);
+    let mut stack_sp = ustack_top;
+    let mut stack_image_written = false;
+    let mut stack_argc_ok = false;
+    let mut stack_argv0_ok = false;
+    let mut stack_auxv_ok = false;
+    if let (Some(stack), Some(image), Some(bytes_plan)) = (stack_plan, stack_image, stack_bytes) {
+        stack_sp = usize::try_from(stack.sp).unwrap_or(ustack_top);
+        let buffer = early_user_stack_bytes_mut();
+        buffer.fill(0);
+        if write_stack_bytes(buffer, &stack, &image).is_some()
+            && copy_user_stack_image_to_memory_set(&memory_set, &stack, buffer)
+        {
+            stack_image_written = true;
+            stack_argc_ok = read_user_stack_word(&memory_set, stack.sp) == Some(stack.argc);
+            stack_argv0_ok = read_user_stack_bytes(
+                &memory_set,
+                stack.argv0,
+                EARLY_STACK_ARG0.len(),
+            )
+            .as_deref()
+                == Some(EARLY_STACK_ARG0);
+            stack_auxv_ok = read_user_stack_word(
+                &memory_set,
+                image
+                    .at_random_slot
+                    .checked_add(EARLY_STACK_WORD_SIZE)
+                    .unwrap_or(0),
+            ) == Some(stack.random_addr)
+                && read_user_stack_word(&memory_set, image.at_null_slot) == Some(EARLY_AT_NULL)
+                && read_user_stack_word(
+                    &memory_set,
+                    image.at_null_slot.checked_add(EARLY_STACK_WORD_SIZE).unwrap_or(0),
+                ) == Some(0)
+                && bytes_plan.strings_ok
+                && bytes_plan.words_ok
+                && bytes_plan.random_ok
+                && bytes_plan.bounds_ok;
+        }
+    }
     let mut trap_context_matches = false;
     if let Some(pte) = trap_cx_pte {
         let context =
-            trap_context::TrapContext::app_init_context(elf_info.entry, ustack_top, 0, 0, 0);
+            trap_context::TrapContext::app_init_context(elf_info.entry, stack_sp, 0, 0, 0);
         *pte.ppn().get_mut::<trap_context::TrapContext>() = context;
         let saved = *pte.ppn().get_mut::<trap_context::TrapContext>();
         trap_context_matches = saved.era == elf_info.entry
-            && saved.r[trap_context::USER_SP_REG] == ustack_top
+            && saved.r[trap_context::USER_SP_REG] == stack_sp
             && saved.prmd == context.prmd
             && saved.kernel_token == 0
             && saved.kernel_sp == 0
@@ -994,6 +1089,10 @@ fn report_user_task_memory_probe(
         stack_bottom_mapped,
         stack_top_mapped,
         trap_cx_mapped,
+        stack_image_written,
+        stack_argc_ok,
+        stack_argv0_ok,
+        stack_auxv_ok,
         trap_context_matches,
     }
 }
@@ -1717,6 +1816,10 @@ struct UserTaskMemoryProbe {
     stack_bottom_mapped: bool,
     stack_top_mapped: bool,
     trap_cx_mapped: bool,
+    stack_image_written: bool,
+    stack_argc_ok: bool,
+    stack_argv0_ok: bool,
+    stack_auxv_ok: bool,
     trap_context_matches: bool,
 }
 
@@ -1959,7 +2062,7 @@ impl core::fmt::Display for UserTaskMemoryProbe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "areas={},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},context={}",
+            "areas={},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},stack_image={},argc={},argv0={},auxv={},context={}",
             self.areas,
             self.ustack_bottom,
             self.ustack_top,
@@ -1967,6 +2070,10 @@ impl core::fmt::Display for UserTaskMemoryProbe {
             self.stack_bottom_mapped,
             self.stack_top_mapped,
             self.trap_cx_mapped,
+            self.stack_image_written,
+            self.stack_argc_ok,
+            self.stack_argv0_ok,
+            self.stack_auxv_ok,
             self.trap_context_matches
         )
     }
