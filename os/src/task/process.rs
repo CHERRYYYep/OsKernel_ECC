@@ -5,6 +5,7 @@ use super::manager::insert_into_pid2process;
 use super::TaskControlBlock;
 use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
+use crate::arch::trap_context::TLS_TP_OFFSET;
 use crate::fs::{File, Stdin, Stdout};
 use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
@@ -32,7 +33,6 @@ const AT_EGID: usize = 14;
 const AT_CLKTCK: usize = 17;
 const AT_SECURE: usize = 23;
 const AT_RANDOM: usize = 25;
-const RISCV_TLS_TP_OFFSET: usize = 0x800;
 const USER_PAGE_SIZE: usize = 4096;
 /// Per-process file descriptor limit used for Linux EMFILE compatibility.
 pub const MAX_FD: usize = 128;
@@ -213,7 +213,7 @@ impl ProcessControlBlock {
             kstack_top,
             trap_handler as *const () as usize,
         );
-        cx.x[4] = tp;
+        cx.set_thread_pointer(tp);
         *trap_cx = cx;
         let mut process_inner = process.inner_exclusive_access();
         process_inner.tasks.push(Some(Arc::clone(&task)));
@@ -234,8 +234,8 @@ impl ProcessControlBlock {
         let mut tp = 0usize;
 
         if elf_info.tls_memsz != 0 {
-            tp = elf_info.tls_base + RISCV_TLS_TP_OFFSET;
-            let tls_data = tp - RISCV_TLS_TP_OFFSET;
+            tp = elf_info.tls_base + TLS_TP_OFFSET;
+            let tls_data = tp - TLS_TP_OFFSET;
             for i in 0..elf_info.tls_memsz {
                 *translated_refmut(token, (tls_data + i) as *mut u8) = 0;
             }
@@ -576,7 +576,7 @@ impl ProcessControlBlock {
             task.kstack.get_top(),
             trap_handler as *const () as usize,
         );
-        trap_cx.x[4] = tp;
+        trap_cx.set_thread_pointer(tp);
         *task_inner.get_trap_cx() = trap_cx;
     }
 
@@ -667,7 +667,7 @@ impl ProcessControlBlock {
         // modify kstack_top in trap_cx of this thread
         let task_inner = task.inner_exclusive_access();
         let trap_cx = task_inner.get_trap_cx();
-        trap_cx.kernel_sp = task.kstack.get_top();
+        trap_cx.set_kernel_sp(task.kstack.get_top());
         drop(task_inner);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         // add this thread to scheduler

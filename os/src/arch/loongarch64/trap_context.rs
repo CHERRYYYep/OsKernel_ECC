@@ -17,6 +17,12 @@ pub const SYSCALL_RET_REG: usize = 4;
 /// Register index of the LoongArch64 user stack pointer.
 pub const USER_SP_REG: usize = 3;
 
+/// Register index of the LoongArch64 thread pointer.
+pub const THREAD_POINTER_REG: usize = 2;
+
+/// Offset from the LoongArch64 thread pointer to the static TLS block base.
+pub const TLS_TP_OFFSET: usize = 0;
+
 /// Size reserved by the LoongArch64 trap assembly for one trap frame.
 pub const TRAP_FRAME_SIZE: usize = 320;
 
@@ -70,6 +76,26 @@ impl TrapContext {
         context
     }
 
+    /// Store the userspace stack pointer.
+    pub fn set_sp(&mut self, sp: usize) {
+        self.r[USER_SP_REG] = sp;
+    }
+
+    /// Store the userspace thread pointer.
+    pub fn set_thread_pointer(&mut self, tp: usize) {
+        self.r[THREAD_POINTER_REG] = tp;
+    }
+
+    /// Store the userspace return value.
+    pub fn set_return_value(&mut self, value: usize) {
+        self.r[SYSCALL_RET_REG] = value;
+    }
+
+    /// Store the kernel stack pointer used after trapping into the kernel.
+    pub fn set_kernel_sp(&mut self, sp: usize) {
+        self.kernel_sp = sp;
+    }
+
     /// Return the syscall number stored in `$a7`.
     pub fn syscall_id(&self) -> usize {
         self.r[SYSCALL_ID_REG]
@@ -96,12 +122,16 @@ impl TrapContext {
 /// Report the LoongArch64 trap context layout through the early console.
 pub fn report_status() {
     let mut sample = TrapContext::app_init_context(0x1000, 0x2000, 0x3000, 0x4000, 0x5000);
+    sample.set_sp(0x2008);
+    sample.set_thread_pointer(0x6000);
     sample.r[SYSCALL_ID_REG] = 0x5d;
     sample.r[SYSCALL_ARG_REGS[0]] = 0x11;
     let sample_arg0 = sample.syscall_args()[0];
+    sample.set_return_value(0x22);
     sample.set_syscall_ret(-1);
+    sample.set_kernel_sp(0x7000);
     super::platform::console_write_fmt(format_args!(
-        "[kernel-la] trap-context size={} frame_size={} regs={} era_off={} prmd_off={} estat_off={} badv_off={} kernel_token_off={} kernel_sp_off={} handler_off={} syscall_id_reg={} arg_regs={:?} ret_reg={} sp_reg={} sample_sp={:#x} sample_syscall_id={:#x} sample_arg0={:#x} sample_ret={:#x}\n",
+        "[kernel-la] trap-context size={} frame_size={} regs={} era_off={} prmd_off={} estat_off={} badv_off={} kernel_token_off={} kernel_sp_off={} handler_off={} syscall_id_reg={} arg_regs={:?} ret_reg={} sp_reg={} tp_reg={} tls_tp_offset={} sample_sp={:#x} sample_tp={:#x} sample_kernel_sp={:#x} sample_syscall_id={:#x} sample_arg0={:#x} sample_ret={:#x}\n",
         core::mem::size_of::<TrapContext>(),
         TRAP_FRAME_SIZE,
         GENERAL_REG_COUNT,
@@ -116,7 +146,11 @@ pub fn report_status() {
         SYSCALL_ARG_REGS,
         SYSCALL_RET_REG,
         USER_SP_REG,
+        THREAD_POINTER_REG,
+        TLS_TP_OFFSET,
         sample.r[USER_SP_REG],
+        sample.r[THREAD_POINTER_REG],
+        sample.kernel_sp,
         sample.syscall_id(),
         sample_arg0,
         sample.r[SYSCALL_RET_REG],

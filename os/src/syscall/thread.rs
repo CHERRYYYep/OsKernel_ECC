@@ -50,7 +50,7 @@ pub fn sys_thread_create(entry: usize, arg: usize) -> isize {
         new_task.kstack.get_top(),
         trap_handler as *const () as usize,
     );
-    (*new_task_trap_cx).x[10] = arg;
+    new_task_trap_cx.set_return_value(arg);
     new_task_res.linux_tid as isize
 }
 /// get current thread id syscall

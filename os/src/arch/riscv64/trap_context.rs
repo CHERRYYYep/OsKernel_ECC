@@ -2,6 +2,9 @@
 
 use riscv::register::sstatus::{self, Sstatus, SPP};
 
+/// Offset from the RISC-V thread pointer to the static TLS block base.
+pub const TLS_TP_OFFSET: usize = 0x800;
+
 /// Trap context structure containing `sstatus`, `sepc`, and registers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +31,21 @@ impl TrapContext {
     /// put the sp(stack pointer) into x\[2\] field of TrapContext
     pub fn set_sp(&mut self, sp: usize) {
         self.x[2] = sp;
+    }
+
+    /// Store the userspace thread pointer.
+    pub fn set_thread_pointer(&mut self, tp: usize) {
+        self.x[4] = tp;
+    }
+
+    /// Store the userspace return value.
+    pub fn set_return_value(&mut self, value: usize) {
+        self.x[10] = value;
+    }
+
+    /// Store the kernel stack pointer used after trapping into the kernel.
+    pub fn set_kernel_sp(&mut self, sp: usize) {
+        self.kernel_sp = sp;
     }
 
     /// init the trap context of an application

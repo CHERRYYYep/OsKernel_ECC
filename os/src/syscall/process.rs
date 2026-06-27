@@ -504,7 +504,7 @@ pub fn sys_fork() -> isize {
     let trap_cx = task.inner_exclusive_access().get_trap_cx();
     // we do not have to move to next instruction since we have done it before
     // for child process, fork returns 0
-    trap_cx.x[10] = 0;
+    trap_cx.set_return_value(0);
     new_pid as isize
 }
 
@@ -550,15 +550,15 @@ pub fn sys_clone(
             let new_task_res = new_task_inner.res.as_ref().unwrap();
             let new_trap_cx = new_task_inner.get_trap_cx();
             *new_trap_cx = *current_trap_cx();
-            new_trap_cx.x[10] = 0;
+            new_trap_cx.set_return_value(0);
             if user_stack != 0 {
-                new_trap_cx.x[2] = user_stack;
+                new_trap_cx.set_sp(user_stack);
             }
             if tls != 0 {
-                new_trap_cx.x[4] = tls;
+                new_trap_cx.set_thread_pointer(tls);
             }
-            new_trap_cx.kernel_sp = new_task.kstack.get_top();
-            new_trap_cx.x[10] = 0;
+            new_trap_cx.set_kernel_sp(new_task.kstack.get_top());
+            new_trap_cx.set_return_value(0);
             if (flags & CLONE_CHILD_SETTID) != 0 && child_tid != 0 {
                 *translated_refmut(current_user_token(), child_tid as *mut i32) = linux_tid as i32;
             }
@@ -583,9 +583,9 @@ pub fn sys_clone(
     let new_process_inner = new_process.inner_exclusive_access();
     let task = new_process_inner.tasks[0].as_ref().unwrap();
     let trap_cx = task.inner_exclusive_access().get_trap_cx();
-    trap_cx.x[10] = 0;
+    trap_cx.set_return_value(0);
     if user_stack != 0 {
-        trap_cx.x[2] = user_stack;
+        trap_cx.set_sp(user_stack);
     }
     new_pid as isize
 }
