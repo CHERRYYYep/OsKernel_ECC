@@ -5,7 +5,7 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
 
-use super::{paging, platform};
+use super::{paging, platform, trap_context};
 
 /// PCI ECAM base reported by the QEMU `virt` device tree.
 pub const PCI_ECAM_BASE: usize = 0x2000_0000;
@@ -528,7 +528,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} layout_check={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} trap_context_plan={} layout_check={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -581,6 +581,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             ElfLoadData(&probe.interp_load_data),
             ElfCombinedPlan(&probe),
             ElfStackPlan(&probe),
+            ElfTrapContextPlan(&probe),
             ElfLayoutCheck(&probe)
         )),
         None => platform::console_write_fmt(format_args!(
@@ -1384,6 +1385,8 @@ struct ElfCombinedPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfStackPlan<'a>(&'a EarlyExt4FileProbe);
 
+struct ElfTrapContextPlan<'a>(&'a EarlyExt4FileProbe);
+
 struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
 
 struct EarlyStackPlan {
@@ -1413,10 +1416,25 @@ struct EarlyLayoutCheck {
     at_entry_in_app: bool,
     phdr_in_app: bool,
     stack_ok: bool,
+    trap_context_ok: bool,
     data_verified: bool,
     pte_roundtrip: bool,
     app_pages: u64,
     interp_pages: u64,
+}
+
+struct EarlyTrapContextPlan {
+    pc: usize,
+    sp: usize,
+    tp: usize,
+    prmd: usize,
+    sp_reg: usize,
+    tp_reg: usize,
+    entry_ok: bool,
+    sp_ok: bool,
+    tp_ok: bool,
+    kernel_meta_zero: bool,
+    return_zero: bool,
 }
 
 impl core::fmt::Display for ElfStackPlan<'_> {
@@ -1464,16 +1482,40 @@ impl core::fmt::Display for ElfLayoutCheck<'_> {
         };
         write!(
             f,
-            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
+            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},trap_context={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
             check.ok,
             check.entry_in_interp,
             check.at_entry_in_app,
             check.phdr_in_app,
             check.stack_ok,
+            check.trap_context_ok,
             check.data_verified,
             check.pte_roundtrip,
             check.app_pages,
             check.interp_pages
+        )
+    }
+}
+
+impl core::fmt::Display for ElfTrapContextPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(plan) = compute_trap_context_plan(self.0) else {
+            return f.write_str("unavailable");
+        };
+        write!(
+            f,
+            "pc={:#x},sp={:#x},tp={:#x},prmd={:#x},sp_reg={},tp_reg={},entry_ok={},sp_ok={},tp_ok={},kernel_meta_zero={},return_zero={}",
+            plan.pc,
+            plan.sp,
+            plan.tp,
+            plan.prmd,
+            plan.sp_reg,
+            plan.tp_reg,
+            plan.entry_ok,
+            plan.sp_ok,
+            plan.tp_ok,
+            plan.kernel_meta_zero,
+            plan.return_zero
         )
     }
 }
@@ -1512,6 +1554,31 @@ impl core::fmt::Display for ElfCombinedPlan<'_> {
             heap_bottom
         )
     }
+}
+
+fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapContextPlan> {
+    let stack = compute_stack_plan(probe)?;
+    let entry =
+        usize::try_from(probe.interp_elf.entry.checked_add(EARLY_INTERP_LOAD_BASE)?).ok()?;
+    let sp = usize::try_from(stack.sp).ok()?;
+    let tp = usize::try_from(stack.tp).ok()?;
+    let mut context = trap_context::TrapContext::app_init_context(entry, sp, 0, 0, 0);
+    context.set_thread_pointer(tp);
+    Some(EarlyTrapContextPlan {
+        pc: context.pc(),
+        sp: context.r[trap_context::USER_SP_REG],
+        tp: context.r[trap_context::THREAD_POINTER_REG],
+        prmd: context.prmd,
+        sp_reg: trap_context::USER_SP_REG,
+        tp_reg: trap_context::THREAD_POINTER_REG,
+        entry_ok: context.pc() == entry,
+        sp_ok: context.r[trap_context::USER_SP_REG] == sp,
+        tp_ok: context.r[trap_context::THREAD_POINTER_REG] == tp,
+        kernel_meta_zero: context.kernel_token == 0
+            && context.kernel_sp == 0
+            && context.trap_handler == 0,
+        return_zero: context.return_value() == 0,
+    })
 }
 
 fn compute_stack_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackPlan> {
@@ -1613,6 +1680,12 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && stack.argv0 < stack.ustack_top
         && stack.env0 >= stack.string_start
         && stack.env0 < stack.ustack_top;
+    let trap_context = compute_trap_context_plan(probe)?;
+    let trap_context_ok = trap_context.entry_ok
+        && trap_context.sp_ok
+        && trap_context.tp_ok
+        && trap_context.kernel_meta_zero
+        && trap_context.return_zero;
     let data_verified = probe.load_data.verified_bytes == probe.load_data.file_bytes
         && probe.interp_load_data.verified_bytes == probe.interp_load_data.file_bytes;
     let pte_roundtrip = load_pte_roundtrip_ok(&probe.elf, 0)?
@@ -1623,6 +1696,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && at_entry_in_app
         && phdr_in_app
         && stack_ok
+        && trap_context_ok
         && data_verified
         && pte_roundtrip;
     Some(EarlyLayoutCheck {
@@ -1631,6 +1705,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         at_entry_in_app,
         phdr_in_app,
         stack_ok,
+        trap_context_ok,
         data_verified,
         pte_roundtrip,
         app_pages,

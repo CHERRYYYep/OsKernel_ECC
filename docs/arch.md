@@ -70,8 +70,11 @@ loader 的 segment copy 输入范围。`load_pages` 和
 `interp_pages` 则按 4 KiB 用户页计算每个 load segment 的映射范围、页数、copy offset、
 zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址空间提供页级计划。`stack_plan`
 按照当前通用 `ProcessControlBlock::push_args` 栈布局计算用户栈范围、最终 `sp`、`argv`/`envp`
-字符串位置、`AT_RANDOM` 和关键 auxv 项，供后续 LoongArch ABI 用户栈写入路径对照。`layout_check`
-会统一校验 interpreter entry、app entry、`AT_PHDR`、用户栈范围、LoongArch 用户 PTE flag
+字符串位置、`AT_RANDOM` 和关键 auxv 项，供后续 LoongArch ABI 用户栈写入路径对照。`trap_context_plan`
+会用当前 LoongArch64 `TrapContext::app_init_context` 预览初始用户现场，检查 interpreter
+入口写入 `ERA`、用户栈写入 `$sp`、TLS thread pointer 写入 `$tp`，并确认早期占位的
+kernel token、kernel stack 和 trap handler metadata 仍为 0。`layout_check`
+会统一校验 interpreter entry、app entry、`AT_PHDR`、用户栈范围、trap context、LoongArch 用户 PTE flag
 roundtrip 和完整 segment 读取结果是否与
 后续真实用户页表布局一致。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
