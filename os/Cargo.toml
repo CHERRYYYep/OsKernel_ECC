@@ -23,4 +23,4 @@ bitflags = "1.2.1"
 xmas-elf = "0.7.0"
 virtio-drivers = { path = "../third_party/virtio-drivers" }
 easy-fs = { path = "../easy-fs" }
-ext4-view = { version = "0.4.2", default-features = false }
+ext4-view = { path = "../third_party/ext4-view", default-features = false }

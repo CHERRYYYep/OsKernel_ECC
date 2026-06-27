@@ -190,8 +190,9 @@ timeout 8s qemu-system-loongarch64 \
 LoongArch64 PIE ELF，early 探针还会按该文件当前 ext4 extent 读取首个 sector 并检查 ELF
 magic 与 `e_machine=0x0102`。这部分已经使用 LoongArch early 只读 virtio-blk 设备上下文，
 能在同一队列上连续发起同步 sector read，并通过 `ext4_view` 按路径读取 `/musl/basic/exit`
-来验证文件长度、类型和 ELF 头，并解析 entry、program header、`PT_INTERP` 和 load segment
+来验证文件长度、类型和 ELF 头，并通过本地 `ext4_view::Ext4::read_at` 只读取 ELF 元数据范围，
+解析 entry、program header、`PT_INTERP` 和 load segment
 边界。当前 musl interpreter 会映射到镜像内的 `/musl/lib/libc.so` 并解析其 ELF header 和 load
-segments。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，这仍只是过渡探针。探针结束后会把
+segments。这仍只是过渡探针。探针结束后会把
 device status 复位回 0；尚未把 virtio-blk 接入通用块设备、VFS、用户 ELF 加载或通用 syscall
 dispatch，因此不会运行用户程序或进入 LTP。

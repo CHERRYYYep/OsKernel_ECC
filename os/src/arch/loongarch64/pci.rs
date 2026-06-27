@@ -4,7 +4,6 @@ use alloc::boxed::Box;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
-use xmas_elf::ElfFile;
 
 use super::platform;
 
@@ -79,8 +78,24 @@ const EXT4_BLOCK_SECTORS: u64 = 8;
 const MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK: u64 = 652_047;
 const MUSL_BASIC_EXIT_FIRST_SECTOR: u64 = MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK * EXT4_BLOCK_SECTORS;
 const MUSL_BASIC_EXIT_PATH: &str = "/musl/basic/exit";
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELF_CLASS_64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF_HEADER_SIZE: usize = 64;
 const ELF_MACHINE_LOONGARCH: u16 = 0x0102;
 const ELF_MACHINE_OFFSET: usize = 0x12;
+const ELF_ENTRY_OFFSET: usize = 0x18;
+const ELF_PHOFF_OFFSET: usize = 0x20;
+const ELF_PHENTSIZE_OFFSET: usize = 0x36;
+const ELF_PHNUM_OFFSET: usize = 0x38;
+const ELF_PHDR_SIZE: usize = 56;
+const ELF_PHDR_TYPE_OFFSET: usize = 0x00;
+const ELF_PHDR_OFFSET_OFFSET: usize = 0x08;
+const ELF_PHDR_VADDR_OFFSET: usize = 0x10;
+const ELF_PHDR_FILESZ_OFFSET: usize = 0x20;
+const ELF_PHDR_MEMSZ_OFFSET: usize = 0x28;
+const ELF_PT_LOAD: u32 = 1;
+const ELF_PT_INTERP: u32 = 3;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
@@ -668,24 +683,18 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     if !meta.is_regular || meta.is_dir {
         return None;
     }
-    let file = fs.read(MUSL_BASIC_EXIT_PATH).ok()?;
-    if file.len() < 16 || file.len() as u64 != meta.len {
-        return None;
-    }
+    let mut header = [0u8; ELF_HEADER_SIZE];
+    fs.read_at(MUSL_BASIC_EXIT_PATH, 0, &mut header).ok()?;
     let mut first16 = [0u8; 16];
-    first16.copy_from_slice(&file[..16]);
-    let elf_machine = read_le_u16_from_bytes(&file, ELF_MACHINE_OFFSET)?;
-    let elf = probe_elf(&file)?;
+    first16.copy_from_slice(&header[..16]);
+    let elf_machine = read_le_u16_from_bytes(&header, ELF_MACHINE_OFFSET)?;
+    let elf = probe_elf_path(&fs, MUSL_BASIC_EXIT_PATH)?;
     let interp_path = map_interp_path(elf.interp?)?;
     let interp_metadata = fs.metadata(interp_path.as_bytes()).ok()?;
     if !interp_metadata.file_type().is_regular_file() || interp_metadata.is_dir() {
         return None;
     }
-    let interp_file = fs.read(interp_path.as_bytes()).ok()?;
-    if interp_file.len() < 16 || interp_file.len() as u64 != interp_metadata.len() {
-        return None;
-    }
-    let interp_elf = probe_elf(&interp_file)?;
+    let interp_elf = probe_elf_path(&fs, interp_path.as_bytes())?;
     Some(EarlyExt4FileProbe {
         meta,
         elf_machine,
@@ -697,36 +706,59 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     })
 }
 
-fn probe_elf(file: &[u8]) -> Option<EarlyElfProbe> {
-    let elf = ElfFile::new(file).ok()?;
-    if elf.header.pt1.magic != [0x7f, b'E', b'L', b'F'] {
+fn probe_elf_path<'p, P>(fs: &Ext4, path: P) -> Option<EarlyElfProbe>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let mut header = [0u8; ELF_HEADER_SIZE];
+    fs.read_at(path, 0, &mut header).ok()?;
+    if header[0..4] != ELF_MAGIC
+        || header[4] != ELF_CLASS_64
+        || header[5] != ELF_DATA_LSB
+        || read_le_u16_from_bytes(&header, ELF_MACHINE_OFFSET)? != ELF_MACHINE_LOONGARCH
+    {
         return None;
     }
-    if read_le_u16_from_bytes(file, ELF_MACHINE_OFFSET)? != ELF_MACHINE_LOONGARCH {
+    let entry = read_le_u64_from_bytes(&header, ELF_ENTRY_OFFSET)?;
+    let phoff = read_le_u64_from_bytes(&header, ELF_PHOFF_OFFSET)?;
+    let phentsize = read_le_u16_from_bytes(&header, ELF_PHENTSIZE_OFFSET)? as usize;
+    let ph_count = read_le_u16_from_bytes(&header, ELF_PHNUM_OFFSET)?;
+    if phentsize < ELF_PHDR_SIZE || ph_count == 0 {
         return None;
     }
-    let ph_count = elf.header.pt2.ph_count();
+    let phdr_len = phentsize.checked_mul(ph_count as usize)?;
+    let mut phdrs = alloc::vec![0u8; phdr_len];
+    fs.read_at(path, phoff, &mut phdrs).ok()?;
     let mut load_count = 0u16;
     let mut max_load_end = 0u64;
     let mut interp = None;
-    for index in 0..ph_count {
-        let ph = elf.program_header(index).ok()?;
-        match ph.get_type().ok()? {
-            xmas_elf::program::Type::Load => {
+    for index in 0..ph_count as usize {
+        let start = index.checked_mul(phentsize)?;
+        let ph = phdrs.get(start..start.checked_add(ELF_PHDR_SIZE)?)?;
+        match read_le_u32_from_bytes(ph, ELF_PHDR_TYPE_OFFSET)? {
+            ELF_PT_LOAD => {
                 load_count = load_count.saturating_add(1);
-                let end = ph.virtual_addr().checked_add(ph.mem_size())?;
+                let end = read_le_u64_from_bytes(ph, ELF_PHDR_VADDR_OFFSET)?
+                    .checked_add(read_le_u64_from_bytes(ph, ELF_PHDR_MEMSZ_OFFSET)?)?;
                 max_load_end = max_load_end.max(end);
             }
-            xmas_elf::program::Type::Interp => {
-                let start = ph.offset() as usize;
-                let end = start.checked_add(ph.file_size() as usize)?;
-                interp = Some(read_interp_path(file.get(start..end)?)?);
+            ELF_PT_INTERP => {
+                let interp_offset = read_le_u64_from_bytes(ph, ELF_PHDR_OFFSET_OFFSET)?;
+                let interp_len =
+                    usize::try_from(read_le_u64_from_bytes(ph, ELF_PHDR_FILESZ_OFFSET)?).ok()?;
+                if interp_len == 0 || interp_len > EARLY_INTERP_PATH_MAX {
+                    return None;
+                }
+                let mut bytes = [0u8; EARLY_INTERP_PATH_MAX];
+                fs.read_at(path, interp_offset, &mut bytes[..interp_len])
+                    .ok()?;
+                interp = Some(read_interp_path(&bytes[..interp_len])?);
             }
             _ => {}
         }
     }
     Some(EarlyElfProbe {
-        entry: elf.header.pt2.entry_point(),
+        entry,
         ph_count,
         load_count,
         max_load_end,
@@ -1282,8 +1314,20 @@ fn read_le_u16(addr: usize) -> u16 {
 }
 
 fn read_le_u16_from_bytes(bytes: &[u8], offset: usize) -> Option<u16> {
-    let data = bytes.get(offset..offset + 2)?;
+    let data = bytes.get(offset..offset.checked_add(2)?)?;
     Some(u16::from_le_bytes([data[0], data[1]]))
+}
+
+fn read_le_u32_from_bytes(bytes: &[u8], offset: usize) -> Option<u32> {
+    let data = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+}
+
+fn read_le_u64_from_bytes(bytes: &[u8], offset: usize) -> Option<u64> {
+    let data = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+    ]))
 }
 
 fn read_le_u32(addr: usize) -> u32 {
