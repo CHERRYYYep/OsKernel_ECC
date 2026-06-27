@@ -236,6 +236,7 @@ loongarch_tlb_refill_entry:
     st.d $t5, $sp, 48
     st.d $t7, $sp, 56
     st.d $t8, $sp, 64
+    st.d $t6, $sp, 72
 
     csrrd $t0, 0x89
     la.local $t1, LOONGARCH_TLB_REFILL_COUNT
@@ -245,10 +246,17 @@ loongarch_tlb_refill_entry:
     la.local $t1, LOONGARCH_TLB_REFILL_BADV
     st.d $t0, $t1, 0
 
-    /* Early software walk of the private 4-level root table. */
+    /* Software walk of the currently installed 4-level root table. */
     bstrins.d $t0, $zero, 12, 0
-    la.local $t8, EARLY_PAGE_TABLES
-    bstrpick.d $t7, $t8, 47, 12
+    csrrd $t6, 0x19
+    bstrpick.d $t5, $t0, 47, 47
+    beqz $t5, 3f
+    csrrd $t6, 0x1a
+3:
+    csrrd $t8, 0x88
+    bstrins.d $t8, $zero, 47, 0
+    add.d $t8, $t8, $t6
+    srli.d $t7, $t6, 12
 
     move $t1, $t0
     bl 1f
@@ -276,6 +284,7 @@ loongarch_tlb_refill_entry:
     ld.d $t5, $sp, 48
     ld.d $t7, $sp, 56
     ld.d $t8, $sp, 64
+    ld.d $t6, $sp, 72
     addi.d $sp, $sp, 128
     ertn
 
