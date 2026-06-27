@@ -82,6 +82,11 @@ const MUSL_BASIC_EXIT_PATH: &str = "/musl/basic/exit";
 const ELF_MACHINE_LOONGARCH: u16 = 0x0102;
 const ELF_MACHINE_OFFSET: usize = 0x12;
 const EARLY_INTERP_PATH_MAX: usize = 128;
+const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
+const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
+const LIB64_PREFIX: &[u8] = b"/lib64/";
+const LIB_PREFIX: &[u8] = b"/lib/";
+const LOONGARCH_LD_NAME: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const EARLY_VIRTQ_SIZE: u16 = 8;
@@ -474,7 +479,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -486,7 +491,13 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             probe.elf.ph_count,
             probe.elf.load_count,
             InterpPath(probe.elf.interp),
-            probe.elf.max_load_end
+            probe.elf.max_load_end,
+            InterpPath(probe.interp_path),
+            probe.interp_len,
+            probe.interp_elf.entry,
+            probe.interp_elf.ph_count,
+            probe.interp_elf.load_count,
+            probe.interp_elf.max_load_end
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -620,6 +631,9 @@ struct EarlyExt4FileProbe {
     elf_machine: u16,
     first16: [u8; 16],
     elf: EarlyElfProbe,
+    interp_path: Option<EarlyInterpPath>,
+    interp_len: u64,
+    interp_elf: EarlyElfProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -635,6 +649,12 @@ struct EarlyElfProbe {
 struct EarlyInterpPath {
     bytes: [u8; EARLY_INTERP_PATH_MAX],
     len: usize,
+}
+
+impl EarlyInterpPath {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> {
@@ -656,11 +676,24 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     first16.copy_from_slice(&file[..16]);
     let elf_machine = read_le_u16_from_bytes(&file, ELF_MACHINE_OFFSET)?;
     let elf = probe_elf(&file)?;
+    let interp_path = map_interp_path(elf.interp?)?;
+    let interp_metadata = fs.metadata(interp_path.as_bytes()).ok()?;
+    if !interp_metadata.file_type().is_regular_file() || interp_metadata.is_dir() {
+        return None;
+    }
+    let interp_file = fs.read(interp_path.as_bytes()).ok()?;
+    if interp_file.len() < 16 || interp_file.len() as u64 != interp_metadata.len() {
+        return None;
+    }
+    let interp_elf = probe_elf(&interp_file)?;
     Some(EarlyExt4FileProbe {
         meta,
         elf_machine,
         first16,
         elf,
+        interp_path: Some(interp_path),
+        interp_len: interp_metadata.len(),
+        interp_elf,
     })
 }
 
@@ -714,6 +747,49 @@ fn read_interp_path(bytes: &[u8]) -> Option<EarlyInterpPath> {
         len,
     };
     out.bytes[..len].copy_from_slice(&bytes[..len]);
+    Some(out)
+}
+
+fn map_interp_path(path: EarlyInterpPath) -> Option<EarlyInterpPath> {
+    let src = path.as_bytes();
+    if let Some(name) = src.strip_prefix(LIB64_PREFIX) {
+        if name == LOONGARCH_LD_NAME {
+            return interp_path_from_bytes(MUSL_LIBC_PATH);
+        }
+        return prefixed_interp_path(MUSL_LIB_PREFIX, name);
+    }
+    if let Some(name) = src.strip_prefix(LIB_PREFIX) {
+        if name == LOONGARCH_LD_NAME {
+            return interp_path_from_bytes(MUSL_LIBC_PATH);
+        }
+        return prefixed_interp_path(MUSL_LIB_PREFIX, name);
+    }
+    Some(path)
+}
+
+fn interp_path_from_bytes(bytes: &[u8]) -> Option<EarlyInterpPath> {
+    if bytes.is_empty() || bytes.len() > EARLY_INTERP_PATH_MAX {
+        return None;
+    }
+    let mut out = EarlyInterpPath {
+        bytes: [0; EARLY_INTERP_PATH_MAX],
+        len: bytes.len(),
+    };
+    out.bytes[..bytes.len()].copy_from_slice(bytes);
+    Some(out)
+}
+
+fn prefixed_interp_path(prefix: &[u8], name: &[u8]) -> Option<EarlyInterpPath> {
+    let len = prefix.len().checked_add(name.len())?;
+    if len == 0 || len > EARLY_INTERP_PATH_MAX {
+        return None;
+    }
+    let mut out = EarlyInterpPath {
+        bytes: [0; EARLY_INTERP_PATH_MAX],
+        len,
+    };
+    out.bytes[..prefix.len()].copy_from_slice(prefix);
+    out.bytes[prefix.len()..len].copy_from_slice(name);
     Some(out)
 }
 

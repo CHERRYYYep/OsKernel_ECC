@@ -154,13 +154,14 @@ const PWCTL1_PTW_SHIFT: usize = 24;
 const PAGE_WALK_WIDTH: usize = 9;
 const PAGE_WALK_PTEW_64BIT: usize = 1;
 const PAGE_WALK_PTW_64BIT: usize = 1;
-const EARLY_TABLE_COUNT: usize = 6;
+const EARLY_TABLE_COUNT: usize = 7;
 const EARLY_TABLE_ROOT: usize = 0;
 const EARLY_SHARED_L1: usize = 1;
 const EARLY_KERNEL_L2: usize = 2;
 const EARLY_KERNEL_L3: usize = 3;
-const EARLY_UART_L2: usize = 4;
-const EARLY_UART_L3: usize = 5;
+const EARLY_KERNEL_L3_NEXT: usize = 4;
+const EARLY_UART_L2: usize = 5;
+const EARLY_UART_L3: usize = 6;
 const GENERIC_FLAG_V: usize = 1 << 0;
 const GENERIC_FLAG_R: usize = 1 << 1;
 const GENERIC_FLAG_W: usize = 1 << 2;
@@ -507,11 +508,13 @@ pub fn build_early_root_table() -> EarlyRootTableReport {
             | PTE_MAT_WEAK_ORDERED_UNCACHED
             | PTE_FLAG_NO_EXECUTE,
     );
+    let first_leaf_pages = (PTE_COUNT - kernel_indexes[3]).min(kernel_pages);
+    let remaining_leaf_pages = kernel_pages.saturating_sub(first_leaf_pages);
     let kernel_complete = kernel_pages != 0
         && kernel_indexes[0] == kernel_last_indexes[0]
         && kernel_indexes[1] == kernel_last_indexes[1]
-        && kernel_indexes[2] == kernel_last_indexes[2]
-        && kernel_pages <= PTE_COUNT - kernel_indexes[3];
+        && kernel_last_indexes[2] <= kernel_indexes[2] + 1
+        && remaining_leaf_pages <= PTE_COUNT;
     unsafe {
         // SAFETY: `EARLY_PAGE_TABLES` is private to the single-core early
         // LoongArch64 path. This function runs after `.bss` is cleared and
@@ -525,9 +528,19 @@ pub fn build_early_root_table() -> EarlyRootTableReport {
                 EARLY_KERNEL_L3,
                 kernel_indexes[3],
                 kernel_start_ppn,
-                kernel_pages,
+                first_leaf_pages,
                 kernel_flags,
             );
+            if remaining_leaf_pages != 0 {
+                link_table(EARLY_KERNEL_L2, kernel_indexes[2] + 1, EARLY_KERNEL_L3_NEXT);
+                map_leaf_range(
+                    EARLY_KERNEL_L3_NEXT,
+                    0,
+                    kernel_start_ppn + first_leaf_pages,
+                    remaining_leaf_pages,
+                    kernel_flags,
+                );
+            }
         }
         link_table(EARLY_SHARED_L1, uart_indexes[1], EARLY_UART_L2);
         link_table(EARLY_UART_L2, uart_indexes[2], EARLY_UART_L3);

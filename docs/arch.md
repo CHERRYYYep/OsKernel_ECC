@@ -53,9 +53,12 @@ DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry 
 匹配。该探针还会用 `xmas_elf` 解析入口地址、program header 数量、`PT_LOAD` 数量、
 `PT_INTERP` 路径和 load segment 最大结束地址，当前 `/musl/basic/exit` 观察到
 `entry=0x1000`、`phnum=5`、`load_count=1`、`interp=/lib64/ld-linux-loongarch-lp64d.so.1`
-和 `max_load_end=0x2818`。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，该探针当前只用于
-小文件 ELF 解析验证；固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer
-仍是 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
+和 `max_load_end=0x2818`。镜像中没有 `/musl/lib/ld-linux-loongarch-lp64d.so.1`，与 RISC-V
+路径相同，LoongArch early 探针会把该 musl interpreter 映射到 `/musl/lib/libc.so`，并观察到
+`interp_len=1021832`、`interp_entry=0x78af8`、`interp_phnum=6`、`interp_load_count=2`
+和 `interp_max_load_end=0xb6ee0`。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，该探针当前只用于
+ELF 解析验证；固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
+LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间
 
@@ -99,16 +102,16 @@ LoongArch64 当前只支持 QEMU `virt` 上的早期内核入口，不启用分�
 ```text
 kernel link/load base: 0x9000_0000
 boot stack:           .bss.stack, 64 KiB
-early heap:           .bss.heap, 128 KiB
+early heap:           .bss.heap, 2 MiB
 UART MMIO:            0x1fe0_01e0, ns16550a
 low memory window:    0x0000_0000..0x1000_0000
 high memory window:   0x9000_0000..0xc000_0000
 ```
 
 `rust_main_la()` 会先通过早期 UART 输出日志，然后清理 linker script 提供的 `sbss..ebss`，
-再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。early heap 当前为 128 KiB，
-用于容纳 `ext4_view` 加载元数据和读取 `/musl/basic/exit` 这类小型测试 ELF 的过渡探针；
-该路径尚未启用页表、TLB 管理或用户态。
+再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。early heap 当前为 2 MiB，
+用于容纳 `ext4_view` 加载元数据、读取 `/musl/basic/exit` 和读取 `/musl/lib/libc.so`
+这类解释器 ELF 的过渡探针；该路径尚未启用页表、TLB 管理或用户态。
 
 LoongArch64 paging 当前只建立准备边界，不启用硬件分页：
 
@@ -134,8 +137,9 @@ mapping 分开编码：table entry 只记录下级页表 PPN 和 `V`，leaf entr
 4 KiB、4 级页表的 page-walk 控制值。early 启动路径会在私有、页对齐的静态存储中构造一份
 可检查的 LoongArch 根页表样本，覆盖当前 linker script 的 `skernel..ekernel` 内核早期范围和
 UART MMIO 页面，用于验证 root token、VPN index、连续 leaf 映射和 PTE flag 编码边界。该构造
-会报告页数和是否完整覆盖当前固定 early leaf table；如果未来内核镜像跨出当前固定 leaf table，
-该自检会报告 `complete=false`，而不会把不完整映射安装给硬件。
+会报告页数和是否完整覆盖当前 early kernel leaf tables；当前样本允许 kernel 映射跨相邻两张
+L3 leaf table，以覆盖 2 MiB early heap 带来的较大 `skernel..ekernel` 范围。如果未来内核镜像跨出
+当前固定表容量，该自检会报告 `complete=false`，而不会把不完整映射安装给硬件。
 
 如果 early root table 完整覆盖当前 early kernel 范围，启动路径会把 root table 物理地址写入
 `CSR.PGDL`/`CSR.PGDH`，并写入 `CSR.PWCTL0`、`CSR.PWCTL1`、`CSR.STLBPGSIZE` 和
