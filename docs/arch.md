@@ -163,6 +163,10 @@ LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `
 默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。中间 page-table entry 与 leaf
 mapping 分开编码：table entry 只记录下级页表 PPN 和 `V`，leaf entry 才记录权限、缓存属性和
 `NR`/`NX`。
+LoongArch64 early binary 还会通过通用 `mm/address.rs` 的 `VirtAddr`、`PhysAddr` 和
+`VirtPageNum::indexes()` 做地址换算探针，验证 kernel base、UART physical address 和 early
+用户栈样本地址在 LoongArch paging constants 下的页号、页内偏移和 VPN index。该探针只使用地址
+类型和纯换算接口，不解引用 physical page，也不初始化 `PageTable`、`MemorySet` 或 frame allocator。
 
 该阶段会读取并报告 `CSR.CRMD`、`CSR.PGDL`、`CSR.PGDH`、`CSR.PWCTL0`、`CSR.PWCTL1`、
 `CSR.STLBPGSIZE`、`CSR.RVACFG` 和 direct mapped window CSR 的当前值，并计算计划用于

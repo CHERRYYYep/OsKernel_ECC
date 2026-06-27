@@ -2,7 +2,6 @@
 
 use super::PageTableEntry;
 use crate::arch::paging;
-use crate::config::PAGE_SIZE;
 use core::fmt::{self, Debug, Formatter};
 
 /// Physical Address
@@ -96,17 +95,17 @@ impl From<VirtPageNum> for usize {
 impl VirtAddr {
     /// Get the (floor) virtual page number
     pub fn floor(&self) -> VirtPageNum {
-        VirtPageNum(self.0 / PAGE_SIZE)
+        VirtPageNum(self.0 / paging::PAGE_SIZE)
     }
 
     /// Get the (ceil) virtual page number
     pub fn ceil(&self) -> VirtPageNum {
-        VirtPageNum((self.0 - 1 + PAGE_SIZE) / PAGE_SIZE)
+        VirtPageNum((self.0 - 1 + paging::PAGE_SIZE) / paging::PAGE_SIZE)
     }
 
     /// Get the page offset of virtual address
     pub fn page_offset(&self) -> usize {
-        self.0 & (PAGE_SIZE - 1)
+        self.0 & (paging::PAGE_SIZE - 1)
     }
 
     /// Check if the virtual address is aligned by page size
@@ -128,15 +127,15 @@ impl From<VirtPageNum> for VirtAddr {
 impl PhysAddr {
     /// Get the (floor) physical page number
     pub fn floor(&self) -> PhysPageNum {
-        PhysPageNum(self.0 / PAGE_SIZE)
+        PhysPageNum(self.0 / paging::PAGE_SIZE)
     }
     /// Get the (ceil) physical page number
     pub fn ceil(&self) -> PhysPageNum {
-        PhysPageNum((self.0 - 1 + PAGE_SIZE) / PAGE_SIZE)
+        PhysPageNum((self.0 - 1 + paging::PAGE_SIZE) / paging::PAGE_SIZE)
     }
     /// Get the page offset of physical address
     pub fn page_offset(&self) -> usize {
-        self.0 & (PAGE_SIZE - 1)
+        self.0 & (paging::PAGE_SIZE - 1)
     }
     /// Check if the physical address is aligned by page size
     pub fn aligned(&self) -> bool {
@@ -207,6 +206,7 @@ impl StepByOne for PhysPageNum {
 }
 
 #[derive(Copy, Clone)]
+/// Half-open range over page-number-like values.
 pub struct SimpleRange<T>
 where
     T: StepByOne + Copy + PartialEq + PartialOrd + Debug,
@@ -218,13 +218,16 @@ impl<T> SimpleRange<T>
 where
     T: StepByOne + Copy + PartialEq + PartialOrd + Debug,
 {
+    /// Create a new half-open range `[start, end)`.
     pub fn new(start: T, end: T) -> Self {
         assert!(start <= end, "start {:?} > end {:?}!", start, end);
         Self { l: start, r: end }
     }
+    /// Return the first value in the range.
     pub fn get_start(&self) -> T {
         self.l
     }
+    /// Return the exclusive end value of the range.
     pub fn get_end(&self) -> T {
         self.r
     }
@@ -239,6 +242,7 @@ where
         SimpleRangeIterator::new(self.l, self.r)
     }
 }
+/// Iterator over a [`SimpleRange`].
 pub struct SimpleRangeIterator<T>
 where
     T: StepByOne + Copy + PartialEq + PartialOrd + Debug,
@@ -250,6 +254,7 @@ impl<T> SimpleRangeIterator<T>
 where
     T: StepByOne + Copy + PartialEq + PartialOrd + Debug,
 {
+    /// Create an iterator over the half-open range `[l, r)`.
     pub fn new(l: T, r: T) -> Self {
         Self { current: l, end: r }
     }
@@ -269,4 +274,5 @@ where
         }
     }
 }
+/// Half-open virtual page-number range.
 pub type VPNRange = SimpleRange<VirtPageNum>;

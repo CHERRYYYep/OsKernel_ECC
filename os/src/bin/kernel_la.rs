@@ -14,11 +14,14 @@ use core::alloc::Layout;
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
+#[path = "../mm/address.rs"]
+pub mod address;
 #[path = "../arch/mod.rs"]
 mod arch;
 #[path = "../timer.rs"]
 mod timer;
 
+use address::{PhysAddr, VirtAddr};
 use arch::{context, paging, pci, platform, switch, trap, trap_context};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
@@ -30,6 +33,14 @@ static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 #[link_section = ".bss.heap"]
 static mut EARLY_HEAP: [u8; EARLY_HEAP_SIZE] = [0; EARLY_HEAP_SIZE];
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+/// Minimal page table entry shape used by the LoongArch64 early address probe.
+pub struct PageTableEntry {
+    /// Raw page-table entry bits.
+    pub bits: usize,
+}
 
 /// Early LoongArch64 Rust entry.
 #[no_mangle]
@@ -60,6 +71,7 @@ pub extern "C" fn rust_main_la() -> ! {
     heap_smoke_test();
     report_platform_plan();
     report_frame_allocator_plan();
+    report_address_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
     trap::init();
     let _trap_smoke_entry: fn() -> ! = trap::trigger_test_exception;
@@ -137,6 +149,31 @@ fn run_generic_timer_probe() {
         "[kernel-la] generic timer ticks={ticks} ms={millis} us={micros}\n"
     ));
     timer::set_next_trigger();
+}
+
+fn report_address_plan() {
+    let kernel_va = VirtAddr::from(platform::KERNEL_BASE);
+    let kernel_vpn = kernel_va.floor();
+    let kernel_indexes = kernel_vpn.indexes();
+    let uart_pa = PhysAddr::from(platform::UART_BASE);
+    let user_stack_va = VirtAddr::from(0x410f_6e40usize);
+    let user_stack_vpn = user_stack_va.floor();
+    let user_stack_indexes = user_stack_vpn.indexes();
+    let roundtrip_va = usize::from(VirtAddr::from(
+        usize::from(kernel_vpn) << paging::PAGE_SIZE_BITS,
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] address plan kernel_vpn={:#x} kernel_off={:#x} kernel_idx={:?} uart_ppn={:#x} uart_off={:#x} user_stack_vpn={:#x} user_stack_off={:#x} user_stack_idx={:?} roundtrip={:#x}\n",
+        usize::from(kernel_vpn),
+        kernel_va.page_offset(),
+        kernel_indexes,
+        usize::from(uart_pa.floor()),
+        uart_pa.page_offset(),
+        usize::from(user_stack_vpn),
+        user_stack_va.page_offset(),
+        user_stack_indexes,
+        roundtrip_va
+    ));
 }
 
 fn align_up(value: usize, align: usize) -> usize {
