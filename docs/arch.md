@@ -67,7 +67,9 @@ memory size、ELF flags 以及 `PT_TLS` 元数据。当前 `/musl/basic/exit` �
 `PT_LOAD` 的 file range 从 ext4 读取 segment 起始样本，并累计 file bytes、memory bytes 和
 zero-fill bss bytes，用于验证后续真实 loader 的 segment copy 输入范围。`load_pages` 和
 `interp_pages` 则按 4 KiB 用户页计算每个 load segment 的映射范围、页数、copy offset、
-zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址空间提供页级计划。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
+zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址空间提供页级计划。`stack_plan`
+按照当前通用 `ProcessControlBlock::push_args` 栈布局计算用户栈范围、最终 `sp`、`argv`/`envp`
+字符串位置、`AT_RANDOM` 和关键 auxv 项，供后续 LoongArch ABI 用户栈写入路径对照。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间

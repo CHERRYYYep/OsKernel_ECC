@@ -107,8 +107,29 @@ const EARLY_ELF_LOAD_SAMPLE_SIZE: usize = 16;
 const EARLY_INTERP_LOAD_BASE: u64 = 0x4000_0000;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const EARLY_USER_PAGE_SIZE: u64 = 4096;
+const EARLY_USER_STACK_GAP: u64 = 0x0100_0000;
+const EARLY_USER_STACK_SIZE: u64 = 256 * 1024;
+const EARLY_STACK_WORD_SIZE: u64 = 8;
+const EARLY_STACK_RANDOM_SIZE: u64 = 16;
+const EARLY_STACK_ALIGN: u64 = 16;
+const EARLY_AUXV_PAIR_COUNT: u64 = 15;
+const EARLY_AT_PHDR: u64 = 3;
+const EARLY_AT_PHENT: u64 = 4;
+const EARLY_AT_PHNUM: u64 = 5;
+const EARLY_AT_PAGESZ: u64 = 6;
+const EARLY_AT_BASE: u64 = 7;
+const EARLY_AT_ENTRY: u64 = 9;
+const EARLY_AT_RANDOM: u64 = 25;
+const EARLY_TLS_TP_OFFSET: u64 = 0;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
+const EARLY_STACK_ARG0: &[u8] = b"/musl/basic/exit";
+const EARLY_STACK_ENVS: [&[u8]; 4] = [
+    b"PATH=.:/:/bin:/sbin:/usr/bin:/usr/sbin",
+    b"HOME=/",
+    b"TERM=vt100",
+    b"LD_LIBRARY_PATH=/musl/lib:/glibc/lib:./lib:../lib",
+];
 const LIB64_PREFIX: &[u8] = b"/lib64/";
 const LIB_PREFIX: &[u8] = b"/lib/";
 const LOONGARCH_LD_NAME: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
@@ -504,7 +525,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_data={} combined_plan={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_data={} combined_plan={} stack_plan={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -547,7 +568,8 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
                 load_bias: EARLY_INTERP_LOAD_BASE,
             },
             ElfLoadData(&probe.interp_load_data),
-            ElfCombinedPlan(&probe)
+            ElfCombinedPlan(&probe),
+            ElfStackPlan(&probe)
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -1275,6 +1297,67 @@ struct ElfLoadPlan<'a> {
 
 struct ElfCombinedPlan<'a>(&'a EarlyExt4FileProbe);
 
+struct ElfStackPlan<'a>(&'a EarlyExt4FileProbe);
+
+struct EarlyStackPlan {
+    ustack_base: u64,
+    ustack_top: u64,
+    string_start: u64,
+    random_addr: u64,
+    auxv_start: u64,
+    sp: u64,
+    argc: u64,
+    envc: u64,
+    argv0: u64,
+    env0: u64,
+    aux_phdr: u64,
+    aux_phent: u64,
+    aux_phnum: u64,
+    aux_pagesz: u64,
+    aux_base: u64,
+    aux_entry: u64,
+    aux_random: u64,
+    tp: u64,
+}
+
+impl core::fmt::Display for ElfStackPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(plan) = compute_stack_plan(self.0) else {
+            return f.write_str("unavailable");
+        };
+        write!(
+            f,
+            "ustack={:#x}..{:#x},sp={:#x},argc={},envc={},argv0={:#x},env0={:#x},strings={:#x}..{:#x},random={:#x},auxv={:#x},aux={{{}:{:#x},{}:{},{}:{},{}:{},{}:{:#x},{}:{:#x},{}:{:#x}}},tp={:#x}",
+            plan.ustack_base,
+            plan.ustack_top,
+            plan.sp,
+            plan.argc,
+            plan.envc,
+            plan.argv0,
+            plan.env0,
+            plan.string_start,
+            plan.ustack_top,
+            plan.random_addr,
+            plan.auxv_start,
+            EARLY_AT_PHDR,
+            plan.aux_phdr,
+            EARLY_AT_PHENT,
+            plan.aux_phent,
+            EARLY_AT_PHNUM,
+            plan.aux_phnum,
+            EARLY_AT_PAGESZ,
+            plan.aux_pagesz,
+            EARLY_AT_BASE,
+            plan.aux_base,
+            EARLY_AT_ENTRY,
+            plan.aux_entry,
+            EARLY_AT_RANDOM,
+            plan.aux_random,
+            plan.tp
+        )
+    }
+}
+
 impl core::fmt::Display for ElfCombinedPlan<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let app_plan = ElfLoadPlan {
@@ -1309,6 +1392,76 @@ impl core::fmt::Display for ElfCombinedPlan<'_> {
             heap_bottom
         )
     }
+}
+
+fn compute_stack_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackPlan> {
+    let app_plan = ElfLoadPlan {
+        elf: &probe.elf,
+        load_bias: 0,
+        entry_bias: 0,
+    };
+    let phdr = app_plan.phdr_vaddr()?;
+    let interp_end = probe
+        .interp_elf
+        .max_load_end
+        .checked_add(EARLY_INTERP_LOAD_BASE)?;
+    let heap_bottom = probe.elf.max_load_end.max(interp_end);
+    let ustack_base = align_up(
+        heap_bottom.checked_add(EARLY_USER_STACK_GAP)?,
+        EARLY_USER_PAGE_SIZE,
+    )?;
+    let ustack_top = ustack_base.checked_add(EARLY_USER_STACK_SIZE)?;
+    let mut cursor = ustack_top;
+    cursor = cursor.checked_sub((EARLY_STACK_ARG0.len() as u64).checked_add(1)?)?;
+    let argv0 = cursor;
+    let mut env0 = 0;
+    for (index, env) in EARLY_STACK_ENVS.iter().rev().enumerate() {
+        cursor = cursor.checked_sub((env.len() as u64).checked_add(1)?)?;
+        if index + 1 == EARLY_STACK_ENVS.len() {
+            env0 = cursor;
+        }
+    }
+    let string_start = cursor;
+    cursor = cursor.checked_sub(EARLY_STACK_RANDOM_SIZE)?;
+    let random_addr = cursor;
+    cursor = align_down(cursor, EARLY_STACK_ALIGN);
+    let pointer_words = 1u64
+        .checked_add(1)?
+        .checked_add(1)?
+        .checked_add(EARLY_STACK_ENVS.len() as u64)?
+        .checked_add(1)?
+        .checked_add(EARLY_AUXV_PAIR_COUNT.checked_mul(2)?)?;
+    let stack_bytes = pointer_words.checked_mul(EARLY_STACK_WORD_SIZE)?;
+    let auxv_start = cursor.checked_sub(
+        EARLY_AUXV_PAIR_COUNT
+            .checked_mul(2)?
+            .checked_mul(EARLY_STACK_WORD_SIZE)?,
+    )?;
+    let sp = align_down(cursor.checked_sub(stack_bytes)?, EARLY_STACK_ALIGN);
+    let tp = match probe.elf.tls {
+        Some(tls) => tls.vaddr.checked_add(EARLY_TLS_TP_OFFSET)?,
+        None => 0,
+    };
+    Some(EarlyStackPlan {
+        ustack_base,
+        ustack_top,
+        string_start,
+        random_addr,
+        auxv_start,
+        sp,
+        argc: 1,
+        envc: EARLY_STACK_ENVS.len() as u64,
+        argv0,
+        env0,
+        aux_phdr: phdr,
+        aux_phent: probe.elf.ph_entry_size as u64,
+        aux_phnum: probe.elf.ph_count as u64,
+        aux_pagesz: EARLY_USER_PAGE_SIZE,
+        aux_base: EARLY_INTERP_LOAD_BASE,
+        aux_entry: probe.elf.entry,
+        aux_random: random_addr,
+        tp,
+    })
 }
 
 impl core::fmt::Display for ElfLoadPlan<'_> {
