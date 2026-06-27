@@ -402,82 +402,18 @@ fn report_virtio_block_config(device: PciDevice) {
 }
 
 fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u16) {
-    let Some(notify) = find_virtio_capability(device, VIRTIO_PCI_CAP_NOTIFY_CFG) else {
-        platform::console_write_str("[kernel-la] virtio-blk notify cfg missing\n");
+    let Some(mut block) = EarlyVirtioBlockDevice::start(device, common_base, queue0_size) else {
         return;
     };
-    let notify_base = bar_base(device, notify.bar);
-    let notify_multiplier = notify.notify_multiplier.unwrap_or(0) as usize;
-    if notify_base == 0 {
-        platform::console_write_str("[kernel-la] virtio-blk notify base unavailable\n");
-        return;
-    }
-    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
-    let reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
-    write_mmio_u8(
-        common_base + VIRTIO_COMMON_DEVICE_STATUS,
-        VIRTIO_STATUS_ACKNOWLEDGE,
-    );
-    write_mmio_u8(
-        common_base + VIRTIO_COMMON_DEVICE_STATUS,
-        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
-    );
-    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
-    write_mmio_u32(
-        common_base + VIRTIO_COMMON_DRIVER_FEATURE,
-        VIRTIO_FEATURE_VERSION_1_LOW,
-    );
-    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
-    write_mmio_u32(
-        common_base + VIRTIO_COMMON_DRIVER_FEATURE,
-        VIRTIO_FEATURE_VERSION_1_HIGH,
-    );
-    write_mmio_u8(
-        common_base + VIRTIO_COMMON_DEVICE_STATUS,
-        VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
-    );
-    let features_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
-    let accepted_version1 = features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0;
-    if !accepted_version1 || queue0_size < 3 {
-        write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
-        let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
-        platform::console_write_fmt(format_args!(
-            "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} final_reset={:#04x}\n",
-            reset_status, features_ok_status, accepted_version1, final_reset_status
-        ));
-        return;
-    }
-    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
-    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, EARLY_VIRTQ_SIZE);
-    let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
-    clear_early_virtq();
-    let desc_addr = early_virtq_desc_addr();
-    let avail_addr = early_virtq_avail_addr();
-    let used_addr = early_virtq_used_addr();
-    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DESC, desc_addr as u64);
-    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DRIVER, avail_addr as u64);
-    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DEVICE, used_addr as u64);
-    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_ENABLE, 1);
-    write_mmio_u8(
-        common_base + VIRTIO_COMMON_DEVICE_STATUS,
-        VIRTIO_STATUS_ACKNOWLEDGE
-            | VIRTIO_STATUS_DRIVER
-            | VIRTIO_STATUS_FEATURES_OK
-            | VIRTIO_STATUS_DRIVER_OK,
-    );
-    let driver_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
-    let notify_addr =
-        notify_base + notify.bar_offset as usize + queue_notify_off as usize * notify_multiplier;
-    let superblock_result = issue_virtio_block_read(notify_addr, EXT4_SUPERBLOCK_SECTOR);
-    let exit_elf_result = issue_virtio_block_read(notify_addr, MUSL_BASIC_EXIT_FIRST_SECTOR);
-    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
-    let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    let superblock_result = block.read_sector(EXT4_SUPERBLOCK_SECTOR);
+    let exit_elf_result = block.read_sector(MUSL_BASIC_EXIT_FIRST_SECTOR);
+    let final_reset_status = block.reset();
     platform::console_write_fmt(format_args!(
         "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} driver_ok={:#04x} final_reset={:#04x}\n",
-        reset_status,
-        features_ok_status,
-        accepted_version1,
-        driver_ok_status,
+        block.reset_status,
+        block.features_ok_status,
+        block.accepted_version1(),
+        block.driver_ok_status,
         final_reset_status
     ));
     match superblock_result {
@@ -525,6 +461,108 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             "[kernel-la] virtio-blk read /musl/basic/exit sector={} timeout\n",
             MUSL_BASIC_EXIT_FIRST_SECTOR
         )),
+    }
+}
+
+struct EarlyVirtioBlockDevice {
+    common_base: usize,
+    notify_addr: usize,
+    reset_status: u8,
+    features_ok_status: u8,
+    driver_ok_status: u8,
+}
+
+impl EarlyVirtioBlockDevice {
+    fn start(device: PciDevice, common_base: usize, queue0_size: u16) -> Option<Self> {
+        let Some(notify) = find_virtio_capability(device, VIRTIO_PCI_CAP_NOTIFY_CFG) else {
+            platform::console_write_str("[kernel-la] virtio-blk notify cfg missing\n");
+            return None;
+        };
+        let notify_base = bar_base(device, notify.bar);
+        let notify_multiplier = notify.notify_multiplier.unwrap_or(0) as usize;
+        if notify_base == 0 {
+            platform::console_write_str("[kernel-la] virtio-blk notify base unavailable\n");
+            return None;
+        }
+        write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        let reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE,
+        );
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+        );
+        write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
+        write_mmio_u32(
+            common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+            VIRTIO_FEATURE_VERSION_1_LOW,
+        );
+        write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
+        write_mmio_u32(
+            common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+            VIRTIO_FEATURE_VERSION_1_HIGH,
+        );
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+        );
+        let features_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+        if features_ok_status & VIRTIO_STATUS_FEATURES_OK == 0 || queue0_size < 3 {
+            write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+            let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} final_reset={:#04x}\n",
+                reset_status,
+                features_ok_status,
+                features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0,
+                final_reset_status
+            ));
+            return None;
+        }
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, EARLY_VIRTQ_SIZE);
+        let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
+        clear_early_virtq();
+        let desc_addr = early_virtq_desc_addr();
+        let avail_addr = early_virtq_avail_addr();
+        let used_addr = early_virtq_used_addr();
+        write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DESC, desc_addr as u64);
+        write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DRIVER, avail_addr as u64);
+        write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DEVICE, used_addr as u64);
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_ENABLE, 1);
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK,
+        );
+        let driver_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+        let notify_addr = notify_base
+            + notify.bar_offset as usize
+            + queue_notify_off as usize * notify_multiplier;
+        Some(Self {
+            common_base,
+            notify_addr,
+            reset_status,
+            features_ok_status,
+            driver_ok_status,
+        })
+    }
+
+    fn accepted_version1(&self) -> bool {
+        self.features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0
+    }
+
+    fn read_sector(&mut self, sector: u64) -> Option<EarlyBlockReadResult> {
+        issue_virtio_block_read(self.notify_addr, sector)
+    }
+
+    fn reset(&mut self) -> u8 {
+        write_mmio_u8(self.common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        read_mmio_u8(self.common_base + VIRTIO_COMMON_DEVICE_STATUS)
     }
 }
 

@@ -47,9 +47,10 @@ DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry 
 只读 virtio-blk 请求读取 sector 2，并在 `sdcard-la.img` 中验证 ext4 superblock magic
 `0xef53`。镜像根目录包含 `glibc/` 和 `musl/`，`/musl/basic/exit` 是 LoongArch64 PIE ELF，
 解释器为 `/lib64/ld-linux-loongarch-lp64d.so.1`；early 探针会按当前 ext4 extent 读取该文件
-首个 sector，验证 ELF magic 和 `e_machine=0x0102`。完成后会再次 reset 到 status 0。当前
-virtqueue 和请求 buffer 仍是 LoongArch early 静态探针，不是通用块设备驱动；尚未接入 VFS、
-用户 ELF 加载或正式测试调度。
+首个 sector，验证 ELF magic 和 `e_machine=0x0102`。这部分逻辑已经收敛为 LoongArch early
+只读 virtio-blk 设备上下文，能在同一队列上连续发起同步 sector read；完成后会再次 reset 到
+status 0。当前 virtqueue 和请求 buffer 仍是 LoongArch early 静态存储，不是通用
+`BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间
 

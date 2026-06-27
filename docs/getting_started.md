@@ -187,5 +187,6 @@ timeout 8s qemu-system-loongarch64 \
 `VERSION_1` feature/status 探针。探针会配置一个 early split virtqueue，读取 `sdcard-la.img`
 的 sector 2 并检查 ext4 superblock magic `0xef53`；当前镜像中 `/musl/basic/exit` 是
 LoongArch64 PIE ELF，early 探针还会按该文件当前 ext4 extent 读取首个 sector 并检查 ELF
-magic 与 `e_machine=0x0102`。随后把 device status 复位回 0；尚未把 virtio-blk 接入通用
-块设备、VFS、用户 ELF 加载或通用 syscall dispatch，因此不会运行用户程序或进入 LTP。
+magic 与 `e_machine=0x0102`。这部分已经使用 LoongArch early 只读 virtio-blk 设备上下文，
+能在同一队列上连续发起同步 sector read，随后把 device status 复位回 0；尚未把 virtio-blk
+接入通用块设备、VFS、用户 ELF 加载或通用 syscall dispatch，因此不会运行用户程序或进入 LTP。
