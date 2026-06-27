@@ -73,11 +73,13 @@ zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址�
 字符串位置、`AT_RANDOM` 和关键 auxv 项，供后续 LoongArch ABI 用户栈写入路径对照。`stack_image_plan`
 进一步按 word-level 预览初始用户栈内容，记录 `argc`、`argv`、`envp`、auxv key 顺序、
 `AT_RANDOM` 和 `AT_NULL` slot 地址，并检查这些地址与 `stack_plan` 中的字符串区、random
-区和 auxv 起点一致。`trap_context_plan`
+区和 auxv 起点一致。`stack_bytes_plan` 会把同一布局写入一块 LoongArch early 静态栈字节镜像，
+再读回 `argc`、`argv0`、`env0`、`AT_RANDOM`、`AT_NULL`、字符串样本和 random 字节，并记录
+digest，作为后续真实用户页写入路径的字节级对照。`trap_context_plan`
 会用当前 LoongArch64 `TrapContext::app_init_context` 预览初始用户现场，检查 interpreter
 入口写入 `ERA`、用户栈写入 `$sp`、TLS thread pointer 写入 `$tp`，并确认早期占位的
 kernel token、kernel stack 和 trap handler metadata 仍为 0。`layout_check`
-会统一校验 interpreter entry、app entry、`AT_PHDR`、用户栈范围、用户栈内容预览、trap context、LoongArch 用户 PTE flag
+会统一校验 interpreter entry、app entry、`AT_PHDR`、用户栈范围、用户栈内容预览、栈字节镜像、trap context、LoongArch 用户 PTE flag
 roundtrip 和完整 segment 读取结果是否与
 后续真实用户页表布局一致。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。

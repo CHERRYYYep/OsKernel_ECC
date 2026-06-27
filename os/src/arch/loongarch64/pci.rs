@@ -165,6 +165,9 @@ struct EarlyVirtioBlockHeader([u8; 16]);
 #[repr(C, align(512))]
 struct EarlyVirtioBlockData([u8; VIRTIO_BLK_SECTOR_SIZE]);
 
+#[repr(C, align(4096))]
+struct EarlyUserStackBytes([u8; EARLY_USER_STACK_SIZE as usize]);
+
 static mut EARLY_VIRTQ_DESC: EarlyVirtqDescTable =
     EarlyVirtqDescTable([0; 16 * EARLY_VIRTQ_SIZE as usize]);
 static mut EARLY_VIRTQ_AVAIL: EarlyVirtqAvail = EarlyVirtqAvail([0; 64]);
@@ -174,6 +177,8 @@ static mut EARLY_VIRTIO_BLK_DATA: EarlyVirtioBlockData =
     EarlyVirtioBlockData([0; VIRTIO_BLK_SECTOR_SIZE]);
 static mut EARLY_VIRTIO_BLK_STATUS: u8 = 0xff;
 static mut EARLY_VIRTQ_AVAIL_IDX: u16 = 0;
+static mut EARLY_USER_STACK_BYTES: EarlyUserStackBytes =
+    EarlyUserStackBytes([0; EARLY_USER_STACK_SIZE as usize]);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -537,7 +542,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} stack_image_plan={} trap_context_plan={} layout_check={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} stack_image_plan={} stack_bytes_plan={} trap_context_plan={} layout_check={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -591,6 +596,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             ElfCombinedPlan(&probe),
             ElfStackPlan(&probe),
             ElfStackImagePlan(&probe),
+            ElfStackBytesPlan(&probe),
             ElfTrapContextPlan(&probe),
             ElfLayoutCheck(&probe)
         )),
@@ -1397,6 +1403,8 @@ struct ElfStackPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfStackImagePlan<'a>(&'a EarlyExt4FileProbe);
 
+struct ElfStackBytesPlan<'a>(&'a EarlyExt4FileProbe);
+
 struct ElfTrapContextPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
@@ -1429,6 +1437,7 @@ struct EarlyLayoutCheck {
     phdr_in_app: bool,
     stack_ok: bool,
     stack_image_ok: bool,
+    stack_bytes_ok: bool,
     trap_context_ok: bool,
     data_verified: bool,
     pte_roundtrip: bool,
@@ -1455,6 +1464,24 @@ struct EarlyStackImagePlan {
     auxv_ok: bool,
     random_ok: bool,
     alignment_ok: bool,
+}
+
+struct EarlyStackBytesPlan {
+    written_bytes: u64,
+    digest: u64,
+    argc_value: u64,
+    argv0_value: u64,
+    env0_value: u64,
+    at_random_value: u64,
+    at_null_key: u64,
+    argv0_sample: [u8; EARLY_ELF_LOAD_SAMPLE_SIZE],
+    argv0_sample_len: usize,
+    env0_sample: [u8; EARLY_ELF_LOAD_SAMPLE_SIZE],
+    env0_sample_len: usize,
+    strings_ok: bool,
+    words_ok: bool,
+    random_ok: bool,
+    bounds_ok: bool,
 }
 
 struct EarlyTrapContextPlan {
@@ -1539,6 +1566,33 @@ impl core::fmt::Display for ElfStackImagePlan<'_> {
     }
 }
 
+impl core::fmt::Display for ElfStackBytesPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(plan) = compute_stack_bytes_plan(self.0) else {
+            return f.write_str("unavailable");
+        };
+        write!(
+            f,
+            "written={:#x},digest={:#x},argc={},argv0={:#x},env0={:#x},at_random={:#x},at_null={},argv0_sample=",
+            plan.written_bytes,
+            plan.digest,
+            plan.argc_value,
+            plan.argv0_value,
+            plan.env0_value,
+            plan.at_random_value,
+            plan.at_null_key
+        )?;
+        write_sample(f, &plan.argv0_sample[..plan.argv0_sample_len])?;
+        f.write_str(",env0_sample=")?;
+        write_sample(f, &plan.env0_sample[..plan.env0_sample_len])?;
+        write!(
+            f,
+            ",checks=strings:{},words:{},random:{},bounds:{}",
+            plan.strings_ok, plan.words_ok, plan.random_ok, plan.bounds_ok
+        )
+    }
+}
+
 impl core::fmt::Display for ElfLayoutCheck<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Some(check) = compute_layout_check(self.0) else {
@@ -1546,13 +1600,14 @@ impl core::fmt::Display for ElfLayoutCheck<'_> {
         };
         write!(
             f,
-            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},stack_image={},trap_context={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
+            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},stack_image={},stack_bytes={},trap_context={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
             check.ok,
             check.entry_in_interp,
             check.at_entry_in_app,
             check.phdr_in_app,
             check.stack_ok,
             check.stack_image_ok,
+            check.stack_bytes_ok,
             check.trap_context_ok,
             check.data_verified,
             check.pte_roundtrip,
@@ -1723,6 +1778,82 @@ fn compute_stack_image_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackImag
     })
 }
 
+fn compute_stack_bytes_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackBytesPlan> {
+    let stack = compute_stack_plan(probe)?;
+    let image = compute_stack_image_plan(probe)?;
+    if stack.ustack_top.checked_sub(stack.ustack_base)? != EARLY_USER_STACK_SIZE {
+        return None;
+    }
+    let buffer = early_user_stack_bytes_mut();
+    buffer.fill(0);
+    write_stack_bytes(buffer, &stack, &image)?;
+    let argc_value = read_stack_word(buffer, &stack, stack.sp)?;
+    let argv0_value = read_stack_word(buffer, &stack, image.argv_base)?;
+    let env0_value = read_stack_word(buffer, &stack, image.envp_base)?;
+    let at_random_value = read_stack_word(
+        buffer,
+        &stack,
+        image.at_random_slot.checked_add(EARLY_STACK_WORD_SIZE)?,
+    )?;
+    let at_null_key = read_stack_word(buffer, &stack, image.at_null_slot)?;
+    let mut argv0_sample = [0u8; EARLY_ELF_LOAD_SAMPLE_SIZE];
+    let argv0_sample_len = sample_stack_bytes(
+        buffer,
+        &stack,
+        stack.argv0,
+        EARLY_STACK_ARG0.len(),
+        &mut argv0_sample,
+    )?;
+    let mut env0_sample = [0u8; EARLY_ELF_LOAD_SAMPLE_SIZE];
+    let env0_sample_len = sample_stack_bytes(
+        buffer,
+        &stack,
+        stack.env0,
+        EARLY_STACK_ENVS[0].len(),
+        &mut env0_sample,
+    )?;
+    let written_start = stack.sp.min(stack.string_start);
+    let written_len = stack.ustack_top.checked_sub(written_start)?;
+    let digest = digest_stack_range(buffer, &stack, written_start, written_len)?;
+    Some(EarlyStackBytesPlan {
+        written_bytes: written_len,
+        digest,
+        argc_value,
+        argv0_value,
+        env0_value,
+        at_random_value,
+        at_null_key,
+        argv0_sample,
+        argv0_sample_len,
+        env0_sample,
+        env0_sample_len,
+        strings_ok: argc_value == stack.argc
+            && argv0_value == stack.argv0
+            && env0_value == stack.env0
+            && stack_bytes_eq(buffer, &stack, stack.argv0, EARLY_STACK_ARG0)?
+            && stack_cstr_terminated(buffer, &stack, stack.argv0, EARLY_STACK_ARG0.len())?
+            && stack_bytes_eq(buffer, &stack, stack.env0, EARLY_STACK_ENVS[0])?
+            && stack_cstr_terminated(buffer, &stack, stack.env0, EARLY_STACK_ENVS[0].len())?,
+        words_ok: at_random_value == stack.random_addr
+            && at_null_key == EARLY_AT_NULL
+            && read_stack_word(
+                buffer,
+                &stack,
+                image.at_null_slot.checked_add(EARLY_STACK_WORD_SIZE)?,
+            )? == 0,
+        random_ok: read_stack_byte(buffer, &stack, stack.random_addr)? == 0x5a
+            && read_stack_byte(
+                buffer,
+                &stack,
+                stack.random_addr.checked_add(EARLY_STACK_RANDOM_SIZE - 1)?,
+            )? == 0x69,
+        bounds_ok: image.words_end <= stack.random_addr
+            && stack.random_addr.checked_add(EARLY_STACK_RANDOM_SIZE)? <= stack.string_start
+            && stack.string_start <= stack.argv0
+            && stack.argv0 < stack.ustack_top,
+    })
+}
+
 fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapContextPlan> {
     let stack = compute_stack_plan(probe)?;
     let entry =
@@ -1746,6 +1877,188 @@ fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapCont
             && context.trap_handler == 0,
         return_zero: context.return_value() == 0,
     })
+}
+
+fn write_stack_bytes(
+    buffer: &mut [u8],
+    stack: &EarlyStackPlan,
+    image: &EarlyStackImagePlan,
+) -> Option<()> {
+    let mut cursor = stack.ustack_top;
+    cursor = cursor.checked_sub((EARLY_STACK_ARG0.len() as u64).checked_add(1)?)?;
+    write_stack_bytes_at(buffer, stack, cursor, EARLY_STACK_ARG0)?;
+    write_stack_byte(
+        buffer,
+        stack,
+        cursor.checked_add(EARLY_STACK_ARG0.len() as u64)?,
+        0,
+    )?;
+    let mut env_addrs = [0u64; EARLY_STACK_ENVS.len()];
+    for (reverse_index, env) in EARLY_STACK_ENVS.iter().rev().enumerate() {
+        cursor = cursor.checked_sub((env.len() as u64).checked_add(1)?)?;
+        let env_index = EARLY_STACK_ENVS.len().checked_sub(1 + reverse_index)?;
+        env_addrs[env_index] = cursor;
+        write_stack_bytes_at(buffer, stack, cursor, env)?;
+        write_stack_byte(buffer, stack, cursor.checked_add(env.len() as u64)?, 0)?;
+    }
+    for index in 0..EARLY_STACK_RANDOM_SIZE {
+        write_stack_byte(
+            buffer,
+            stack,
+            stack.random_addr.checked_add(index)?,
+            0x5au8.wrapping_add(index as u8),
+        )?;
+    }
+    write_stack_word(buffer, stack, stack.sp, stack.argc)?;
+    write_stack_word(buffer, stack, image.argv_base, stack.argv0)?;
+    write_stack_word(buffer, stack, image.argv_null, 0)?;
+    let mut envp_slot = image.envp_base;
+    for env_addr in env_addrs {
+        write_stack_word(buffer, stack, envp_slot, env_addr)?;
+        envp_slot = envp_slot.checked_add(EARLY_STACK_WORD_SIZE)?;
+    }
+    write_stack_word(buffer, stack, image.envp_null, 0)?;
+    let auxv = [
+        (EARLY_AT_PHDR, stack.aux_phdr),
+        (EARLY_AT_PHENT, stack.aux_phent),
+        (EARLY_AT_PHNUM, stack.aux_phnum),
+        (EARLY_AT_PAGESZ, stack.aux_pagesz),
+        (EARLY_AT_BASE, stack.aux_base),
+        (EARLY_AT_FLAGS, 0),
+        (EARLY_AT_ENTRY, stack.aux_entry),
+        (EARLY_AT_UID, 0),
+        (EARLY_AT_EUID, 0),
+        (EARLY_AT_GID, 0),
+        (EARLY_AT_EGID, 0),
+        (EARLY_AT_CLKTCK, EARLY_AUXV_CLKTCK),
+        (EARLY_AT_SECURE, 0),
+        (EARLY_AT_RANDOM, stack.aux_random),
+        (EARLY_AT_NULL, 0),
+    ];
+    let mut auxv_slot = image.auxv_start;
+    for (key, value) in auxv {
+        write_stack_word(buffer, stack, auxv_slot, key)?;
+        write_stack_word(
+            buffer,
+            stack,
+            auxv_slot.checked_add(EARLY_STACK_WORD_SIZE)?,
+            value,
+        )?;
+        auxv_slot = auxv_slot.checked_add(EARLY_STACK_WORD_SIZE * 2)?;
+    }
+    Some(())
+}
+
+fn early_user_stack_bytes_mut() -> &'static mut [u8] {
+    unsafe {
+        // SAFETY: This static byte image is private to the single-core
+        // LoongArch64 early ELF probe. It is cleared and rebuilt
+        // synchronously before each readback check.
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(EARLY_USER_STACK_BYTES.0) as *mut u8,
+            EARLY_USER_STACK_SIZE as usize,
+        )
+    }
+}
+
+fn stack_offset(stack: &EarlyStackPlan, addr: u64, len: usize) -> Option<usize> {
+    let len = len as u64;
+    let end = addr.checked_add(len)?;
+    if addr < stack.ustack_base || end > stack.ustack_top {
+        return None;
+    }
+    usize::try_from(addr.checked_sub(stack.ustack_base)?).ok()
+}
+
+fn write_stack_byte(buffer: &mut [u8], stack: &EarlyStackPlan, addr: u64, value: u8) -> Option<()> {
+    let offset = stack_offset(stack, addr, 1)?;
+    *buffer.get_mut(offset)? = value;
+    Some(())
+}
+
+fn read_stack_byte(buffer: &[u8], stack: &EarlyStackPlan, addr: u64) -> Option<u8> {
+    let offset = stack_offset(stack, addr, 1)?;
+    buffer.get(offset).copied()
+}
+
+fn write_stack_bytes_at(
+    buffer: &mut [u8],
+    stack: &EarlyStackPlan,
+    addr: u64,
+    bytes: &[u8],
+) -> Option<()> {
+    let offset = stack_offset(stack, addr, bytes.len())?;
+    buffer
+        .get_mut(offset..offset.checked_add(bytes.len())?)?
+        .copy_from_slice(bytes);
+    Some(())
+}
+
+fn write_stack_word(
+    buffer: &mut [u8],
+    stack: &EarlyStackPlan,
+    addr: u64,
+    value: u64,
+) -> Option<()> {
+    write_stack_bytes_at(buffer, stack, addr, &value.to_le_bytes())
+}
+
+fn read_stack_word(buffer: &[u8], stack: &EarlyStackPlan, addr: u64) -> Option<u64> {
+    let offset = stack_offset(stack, addr, EARLY_STACK_WORD_SIZE as usize)?;
+    let data = buffer.get(offset..offset.checked_add(EARLY_STACK_WORD_SIZE as usize)?)?;
+    Some(u64::from_le_bytes([
+        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+    ]))
+}
+
+fn stack_bytes_eq(
+    buffer: &[u8],
+    stack: &EarlyStackPlan,
+    addr: u64,
+    expected: &[u8],
+) -> Option<bool> {
+    let offset = stack_offset(stack, addr, expected.len())?;
+    Some(buffer.get(offset..offset.checked_add(expected.len())?)? == expected)
+}
+
+fn stack_cstr_terminated(
+    buffer: &[u8],
+    stack: &EarlyStackPlan,
+    addr: u64,
+    len: usize,
+) -> Option<bool> {
+    Some(read_stack_byte(buffer, stack, addr.checked_add(len as u64)?)? == 0)
+}
+
+fn sample_stack_bytes(
+    buffer: &[u8],
+    stack: &EarlyStackPlan,
+    addr: u64,
+    len: usize,
+    out: &mut [u8; EARLY_ELF_LOAD_SAMPLE_SIZE],
+) -> Option<usize> {
+    let sample_len = len.min(EARLY_ELF_LOAD_SAMPLE_SIZE);
+    let offset = stack_offset(stack, addr, sample_len)?;
+    out[..sample_len].copy_from_slice(buffer.get(offset..offset.checked_add(sample_len)?)?);
+    Some(sample_len)
+}
+
+fn digest_stack_range(buffer: &[u8], stack: &EarlyStackPlan, addr: u64, len: u64) -> Option<u64> {
+    let len = usize::try_from(len).ok()?;
+    let offset = stack_offset(stack, addr, len)?;
+    let mut digest = EARLY_ELF_LOAD_DIGEST_OFFSET;
+    for byte in buffer.get(offset..offset.checked_add(len)?)? {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(EARLY_ELF_LOAD_DIGEST_PRIME);
+    }
+    Some(digest)
+}
+
+fn write_sample(f: &mut core::fmt::Formatter<'_>, bytes: &[u8]) -> core::fmt::Result {
+    for byte in bytes {
+        write!(f, "{byte:02x}")?;
+    }
+    Ok(())
 }
 
 fn compute_stack_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackPlan> {
@@ -1854,6 +2167,11 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && stack_image.auxv_ok
         && stack_image.random_ok
         && stack_image.alignment_ok;
+    let stack_bytes = compute_stack_bytes_plan(probe)?;
+    let stack_bytes_ok = stack_bytes.strings_ok
+        && stack_bytes.words_ok
+        && stack_bytes.random_ok
+        && stack_bytes.bounds_ok;
     let trap_context = compute_trap_context_plan(probe)?;
     let trap_context_ok = trap_context.entry_ok
         && trap_context.sp_ok
@@ -1871,6 +2189,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && phdr_in_app
         && stack_ok
         && stack_image_ok
+        && stack_bytes_ok
         && trap_context_ok
         && data_verified
         && pte_roundtrip;
@@ -1881,6 +2200,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         phdr_in_app,
         stack_ok,
         stack_image_ok,
+        stack_bytes_ok,
         trap_context_ok,
         data_verified,
         pte_roundtrip,
