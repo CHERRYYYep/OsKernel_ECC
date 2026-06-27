@@ -168,6 +168,9 @@ struct EarlyVirtioBlockData([u8; VIRTIO_BLK_SECTOR_SIZE]);
 #[repr(C, align(4096))]
 struct EarlyUserStackBytes([u8; EARLY_USER_STACK_SIZE as usize]);
 
+#[repr(C, align(4096))]
+struct EarlyUserPageBytes([u8; EARLY_USER_PAGE_SIZE as usize]);
+
 static mut EARLY_VIRTQ_DESC: EarlyVirtqDescTable =
     EarlyVirtqDescTable([0; 16 * EARLY_VIRTQ_SIZE as usize]);
 static mut EARLY_VIRTQ_AVAIL: EarlyVirtqAvail = EarlyVirtqAvail([0; 64]);
@@ -179,6 +182,8 @@ static mut EARLY_VIRTIO_BLK_STATUS: u8 = 0xff;
 static mut EARLY_VIRTQ_AVAIL_IDX: u16 = 0;
 static mut EARLY_USER_STACK_BYTES: EarlyUserStackBytes =
     EarlyUserStackBytes([0; EARLY_USER_STACK_SIZE as usize]);
+static mut EARLY_USER_PAGE_BYTES: EarlyUserPageBytes =
+    EarlyUserPageBytes([0; EARLY_USER_PAGE_SIZE as usize]);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -782,6 +787,7 @@ struct EarlyElfLoadDataProbe {
     verified_bytes: u64,
     samples: [EarlyElfLoadSample; EARLY_ELF_LOAD_MAX],
     digests: [u64; EARLY_ELF_LOAD_MAX],
+    page_images: [EarlyElfPageImageProbe; EARLY_ELF_LOAD_MAX],
 }
 
 #[derive(Clone, Copy)]
@@ -795,6 +801,35 @@ impl EarlyElfLoadSample {
         Self {
             len: 0,
             bytes: [0; EARLY_ELF_LOAD_SAMPLE_SIZE],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfPageImageProbe {
+    map_start: u64,
+    copy_offset: u64,
+    copy_len: u64,
+    zero_start: u64,
+    zero_len: u64,
+    digest: u64,
+    sample: EarlyElfLoadSample,
+    copied_ok: bool,
+    zero_ok: bool,
+}
+
+impl EarlyElfPageImageProbe {
+    const fn empty() -> Self {
+        Self {
+            map_start: 0,
+            copy_offset: 0,
+            copy_len: 0,
+            zero_start: 0,
+            zero_len: 0,
+            digest: 0,
+            sample: EarlyElfLoadSample::empty(),
+            copied_ok: false,
+            zero_ok: false,
         }
     }
 }
@@ -955,6 +990,7 @@ where
     let mut verified_bytes = 0u64;
     let mut samples = [EarlyElfLoadSample::empty(); EARLY_ELF_LOAD_MAX];
     let mut digests = [0u64; EARLY_ELF_LOAD_MAX];
+    let mut page_images = [EarlyElfPageImageProbe::empty(); EARLY_ELF_LOAD_MAX];
     let mut verify_buf = [0u8; EARLY_ELF_LOAD_VERIFY_CHUNK];
     let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
     for (index, load) in elf.loads.iter().take(visible_count).enumerate() {
@@ -975,6 +1011,7 @@ where
             sample.len = sample_len;
             samples[index] = sample;
         }
+        page_images[index] = probe_elf_first_page_image(fs, path, load)?;
         let mut digest = EARLY_ELF_LOAD_DIGEST_OFFSET;
         let mut remaining = load.file_size;
         let mut offset = load.offset;
@@ -1004,7 +1041,98 @@ where
         verified_bytes,
         samples,
         digests,
+        page_images,
     })
+}
+
+fn probe_elf_first_page_image<'p, P>(
+    fs: &Ext4,
+    path: P,
+    load: &EarlyElfLoad,
+) -> Option<EarlyElfPageImageProbe>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let vaddr = load.vaddr;
+    let file_end = vaddr.checked_add(load.file_size)?;
+    let mem_end = vaddr.checked_add(load.mem_size)?;
+    if mem_end < file_end {
+        return None;
+    }
+    let map_start = align_down(vaddr, EARLY_USER_PAGE_SIZE);
+    let copy_offset = vaddr.checked_sub(map_start)?;
+    let page_file_end = file_end.min(map_start.checked_add(EARLY_USER_PAGE_SIZE)?);
+    let copy_len = page_file_end.checked_sub(vaddr)?;
+    let zero_start = page_file_end;
+    let zero_len = mem_end
+        .min(map_start.checked_add(EARLY_USER_PAGE_SIZE)?)
+        .saturating_sub(zero_start);
+    let page = early_user_page_bytes_mut();
+    page.fill(0);
+    let copy_len_usize = usize::try_from(copy_len).ok()?;
+    let copy_offset_usize = usize::try_from(copy_offset).ok()?;
+    if copy_len_usize != 0 {
+        fs.read_at(
+            path,
+            load.offset,
+            page.get_mut(copy_offset_usize..copy_offset_usize.checked_add(copy_len_usize)?)?,
+        )
+        .ok()?;
+    }
+    let mut sample = EarlyElfLoadSample::empty();
+    let sample_len = copy_len_usize.min(EARLY_ELF_LOAD_SAMPLE_SIZE);
+    if sample_len != 0 {
+        sample.bytes[..sample_len]
+            .copy_from_slice(page.get(copy_offset_usize..copy_offset_usize + sample_len)?);
+        sample.len = sample_len;
+    }
+    let mut digest = EARLY_ELF_LOAD_DIGEST_OFFSET;
+    for byte in page.iter() {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(EARLY_ELF_LOAD_DIGEST_PRIME);
+    }
+    let copied_ok = if copy_len_usize == 0 {
+        true
+    } else {
+        let mut expected = [0u8; EARLY_ELF_LOAD_SAMPLE_SIZE];
+        let expected_len = copy_len_usize.min(EARLY_ELF_LOAD_SAMPLE_SIZE);
+        fs.read_at(path, load.offset, &mut expected[..expected_len])
+            .ok()?;
+        page.get(copy_offset_usize..copy_offset_usize.checked_add(expected_len)?)?
+            == &expected[..expected_len]
+    };
+    let zero_ok = if zero_len == 0 {
+        true
+    } else {
+        let zero_offset = usize::try_from(zero_start.checked_sub(map_start)?).ok()?;
+        let zero_len = usize::try_from(zero_len).ok()?;
+        page.get(zero_offset..zero_offset.checked_add(zero_len)?)?
+            .iter()
+            .all(|byte| *byte == 0)
+    };
+    Some(EarlyElfPageImageProbe {
+        map_start,
+        copy_offset,
+        copy_len,
+        zero_start,
+        zero_len,
+        digest,
+        sample,
+        copied_ok,
+        zero_ok,
+    })
+}
+
+fn early_user_page_bytes_mut() -> &'static mut [u8] {
+    unsafe {
+        // SAFETY: This static page image is private to the single-core
+        // LoongArch64 early ELF probe. It is cleared and rebuilt
+        // synchronously for one segment page at a time.
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(EARLY_USER_PAGE_BYTES.0) as *mut u8,
+            EARLY_USER_PAGE_SIZE as usize,
+        )
+    }
 }
 
 fn read_interp_path(bytes: &[u8]) -> Option<EarlyInterpPath> {
@@ -1288,6 +1416,24 @@ impl core::fmt::Display for ElfLoadData<'_> {
                 ";truncated={}",
                 self.0.load_count - EARLY_ELF_LOAD_MAX as u16
             )?;
+        }
+        f.write_str("],page_images=[")?;
+        for (index, image) in self.0.page_images.iter().take(visible_count).enumerate() {
+            if index != 0 {
+                f.write_str(";")?;
+            }
+            write!(
+                f,
+                "#{index}:map={:#x},copy_off={:#x},copy={:#x},zero={:#x}+{:#x},digest={:#x},sample=",
+                image.map_start,
+                image.copy_offset,
+                image.copy_len,
+                image.zero_start,
+                image.zero_len,
+                image.digest
+            )?;
+            write_sample(f, &image.sample.bytes[..image.sample.len])?;
+            write!(f, ",copied={},zero={}", image.copied_ok, image.zero_ok)?;
         }
         f.write_str("]")
     }
@@ -2179,7 +2325,9 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && trap_context.kernel_meta_zero
         && trap_context.return_zero;
     let data_verified = probe.load_data.verified_bytes == probe.load_data.file_bytes
-        && probe.interp_load_data.verified_bytes == probe.interp_load_data.file_bytes;
+        && probe.interp_load_data.verified_bytes == probe.interp_load_data.file_bytes
+        && load_page_images_ok(&probe.load_data)
+        && load_page_images_ok(&probe.interp_load_data);
     let pte_roundtrip = load_pte_roundtrip_ok(&probe.elf, 0)?
         && load_pte_roundtrip_ok(&probe.interp_elf, EARLY_INTERP_LOAD_BASE)?;
     let app_pages = load_page_count(&probe.elf, 0)?;
@@ -2265,6 +2413,14 @@ fn load_pte_roundtrip_ok(elf: &EarlyElfProbe, load_bias: u64) -> Option<bool> {
         }
     }
     Some(true)
+}
+
+fn load_page_images_ok(data: &EarlyElfLoadDataProbe) -> bool {
+    let visible_count = usize::from(data.load_count).min(EARLY_ELF_LOAD_MAX);
+    data.page_images
+        .iter()
+        .take(visible_count)
+        .all(|image| image.copied_ok && image.zero_ok)
 }
 
 fn addr_in_range(addr: u64, range: (u64, u64)) -> bool {

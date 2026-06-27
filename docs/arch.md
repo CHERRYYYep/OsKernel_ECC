@@ -65,8 +65,10 @@ memory size、ELF flags 以及 `PT_TLS` 元数据。当前 `/musl/basic/exit` �
 `combined_plan` 使用 app 的 auxv program-header 信息和 interpreter base/entry，语义对齐后续
 `MemorySet::from_elf_with_interp`/`ElfInfo` 路径。`load_data` 和 `interp_data` 会进一步按
 `PT_LOAD` 的 file range 从 ext4 分块读取完整 segment 内容，记录 verified 字节数、segment
-起始样本和 digest，并累计 file bytes、memory bytes 和 zero-fill bss bytes，用于验证后续真实
-loader 的 segment copy 输入范围。`load_pages` 和
+起始样本和 digest，并累计 file bytes、memory bytes 和 zero-fill bss bytes。每个可见
+`PT_LOAD` 还会构造首个 4 KiB 用户页的 early 静态字节镜像，报告 `page_images` 中的映射起点、
+页内 copy offset、copy/zero-fill 范围、整页 digest、样本，以及 copy 区和 zero 区校验结果，
+用于验证后续真实 loader 的 segment copy 和 bss 清零输入范围。`load_pages` 和
 `interp_pages` 则按 4 KiB 用户页计算每个 load segment 的映射范围、页数、copy offset、
 zero-fill 范围和用户权限，为后续实际建立 LoongArch 用户地址空间提供页级计划。`stack_plan`
 按照当前通用 `ProcessControlBlock::push_args` 栈布局计算用户栈范围、最终 `sp`、`argv`/`envp`
@@ -80,7 +82,7 @@ digest，作为后续真实用户页写入路径的字节级对照。`trap_conte
 入口写入 `ERA`、用户栈写入 `$sp`、TLS thread pointer 写入 `$tp`，并确认早期占位的
 kernel token、kernel stack 和 trap handler metadata 仍为 0。`layout_check`
 会统一校验 interpreter entry、app entry、`AT_PHDR`、用户栈范围、用户栈内容预览、栈字节镜像、trap context、LoongArch 用户 PTE flag
-roundtrip 和完整 segment 读取结果是否与
+roundtrip、完整 segment 读取结果和首个用户页 copy/zero 字节镜像是否与
 后续真实用户页表布局一致。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
