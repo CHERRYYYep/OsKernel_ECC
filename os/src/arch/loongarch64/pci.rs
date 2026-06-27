@@ -7,7 +7,8 @@ use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::{paging, platform, trap_context};
-use crate::memory_set::MemorySet;
+use crate::config::{PAGE_SIZE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+use crate::memory_set::{MapPermission, MemorySet};
 use crate::memory_set_user::ElfInfo;
 
 /// PCI ECAM base reported by the QEMU `virt` device tree.
@@ -919,12 +920,13 @@ fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
         MemorySet::from_elf_with_interp(&probe.app_bytes, &probe.interp_bytes);
     let token = memory_set.token();
     let area_count = memory_set.areas.len();
-    let mapped = UserMemorySetMapped::new(&memory_set, ustack_base, elf_info);
+    let mapped = UserMemorySetMapped::new(&memory_set, elf_info);
     let stack_matches = compute_stack_plan(probe)
         .and_then(|stack| usize::try_from(stack.ustack_base).ok())
         == Some(ustack_base);
+    let task_probe = report_user_task_memory_probe(memory_set, ustack_base, elf_info);
     platform::console_write_fmt(format_args!(
-        "[kernel-la] user memory set probe token={token:#x} areas={area_count} ustack_plan_base={ustack_base:#x} entry={:#x} at_entry={:#x} at_base={:#x} phdr={:#x} phent={} phnum={} heap_bottom={:#x} tls_vaddr={:#x} tls_filesz={:#x} tls_memsz={:#x} tls_align={:#x} tls_base={:#x} mapped={} stack_plan_matches={}\n",
+        "[kernel-la] user memory set probe token={token:#x} areas={area_count} ustack_plan_base={ustack_base:#x} entry={:#x} at_entry={:#x} at_base={:#x} phdr={:#x} phent={} phnum={} heap_bottom={:#x} tls_vaddr={:#x} tls_filesz={:#x} tls_memsz={:#x} tls_align={:#x} tls_base={:#x} mapped={} stack_plan_matches={} task_memory={}\n",
         elf_info.entry,
         elf_info.at_entry,
         elf_info.at_base,
@@ -938,9 +940,62 @@ fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
         elf_info.tls_align,
         elf_info.tls_base,
         mapped,
-        stack_matches
+        stack_matches,
+        task_probe
     ));
-    drop(memory_set);
+}
+
+fn report_user_task_memory_probe(
+    mut memory_set: MemorySet,
+    ustack_base: usize,
+    elf_info: ElfInfo,
+) -> UserTaskMemoryProbe {
+    let tid = 0usize;
+    let ustack_bottom = ustack_base + tid * (PAGE_SIZE + USER_STACK_SIZE);
+    let ustack_top = ustack_bottom + USER_STACK_SIZE;
+    let trap_cx_bottom = TRAP_CONTEXT_BASE - tid * PAGE_SIZE;
+    let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
+    memory_set.insert_framed_area(
+        ustack_bottom.into(),
+        ustack_top.into(),
+        MapPermission::R | MapPermission::W | MapPermission::U,
+    );
+    memory_set.insert_framed_area(
+        trap_cx_bottom.into(),
+        trap_cx_top.into(),
+        MapPermission::R | MapPermission::W,
+    );
+    let stack_bottom_mapped = memory_set
+        .translate(crate::address::VirtAddr::from(ustack_bottom).floor())
+        .is_some();
+    let stack_top_mapped = memory_set
+        .translate(crate::address::VirtAddr::from(ustack_top - 1).floor())
+        .is_some();
+    let trap_cx_pte = memory_set.translate(crate::address::VirtAddr::from(trap_cx_bottom).floor());
+    let trap_cx_mapped = trap_cx_pte.is_some();
+    let mut trap_context_matches = false;
+    if let Some(pte) = trap_cx_pte {
+        let context =
+            trap_context::TrapContext::app_init_context(elf_info.entry, ustack_top, 0, 0, 0);
+        *pte.ppn().get_mut::<trap_context::TrapContext>() = context;
+        let saved = *pte.ppn().get_mut::<trap_context::TrapContext>();
+        trap_context_matches = saved.era == elf_info.entry
+            && saved.r[trap_context::USER_SP_REG] == ustack_top
+            && saved.prmd == context.prmd
+            && saved.kernel_token == 0
+            && saved.kernel_sp == 0
+            && saved.trap_handler == 0;
+    }
+    UserTaskMemoryProbe {
+        areas: memory_set.areas.len(),
+        ustack_bottom,
+        ustack_top,
+        trap_cx_bottom,
+        stack_bottom_mapped,
+        stack_top_mapped,
+        trap_cx_mapped,
+        trap_context_matches,
+    }
 }
 
 fn probe_elf_path<'p, P>(fs: &Ext4, path: P) -> Option<EarlyElfProbe>
@@ -1647,21 +1702,36 @@ struct ElfTrapContextPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
 
-struct UserMemorySetMapped<'a> {
-    memory_set: &'a MemorySet,
-    elf_info: ElfInfo,
+struct UserMemorySetMapped {
+    entry: bool,
+    at_entry: bool,
+    at_base: bool,
+    phdr: bool,
 }
 
-impl<'a> UserMemorySetMapped<'a> {
-    fn new(memory_set: &'a MemorySet, _ustack_base: usize, elf_info: ElfInfo) -> Self {
+struct UserTaskMemoryProbe {
+    areas: usize,
+    ustack_bottom: usize,
+    ustack_top: usize,
+    trap_cx_bottom: usize,
+    stack_bottom_mapped: bool,
+    stack_top_mapped: bool,
+    trap_cx_mapped: bool,
+    trap_context_matches: bool,
+}
+
+impl UserMemorySetMapped {
+    fn new(memory_set: &MemorySet, elf_info: ElfInfo) -> Self {
         Self {
-            memory_set,
-            elf_info,
+            entry: Self::is_mapped(memory_set, elf_info.entry),
+            at_entry: Self::is_mapped(memory_set, elf_info.at_entry),
+            at_base: elf_info.at_base != 0 && Self::is_mapped(memory_set, elf_info.at_base),
+            phdr: Self::is_mapped(memory_set, elf_info.phdr),
         }
     }
 
-    fn is_mapped(&self, va: usize) -> bool {
-        self.memory_set
+    fn is_mapped(memory_set: &MemorySet, va: usize) -> bool {
+        memory_set
             .translate(crate::address::VirtAddr::from(va).floor())
             .is_some()
     }
@@ -1875,15 +1945,29 @@ impl core::fmt::Display for ElfLayoutCheck<'_> {
     }
 }
 
-impl core::fmt::Display for UserMemorySetMapped<'_> {
+impl core::fmt::Display for UserMemorySetMapped {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "entry={},at_entry={},at_base={},phdr={}",
-            self.is_mapped(self.elf_info.entry),
-            self.is_mapped(self.elf_info.at_entry),
-            self.elf_info.at_base != 0 && self.is_mapped(self.elf_info.at_base),
-            self.is_mapped(self.elf_info.phdr)
+            self.entry, self.at_entry, self.at_base, self.phdr
+        )
+    }
+}
+
+impl core::fmt::Display for UserTaskMemoryProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "areas={},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},context={}",
+            self.areas,
+            self.ustack_bottom,
+            self.ustack_top,
+            self.trap_cx_bottom,
+            self.stack_bottom_mapped,
+            self.stack_top_mapped,
+            self.trap_cx_mapped,
+            self.trap_context_matches
         )
     }
 }
