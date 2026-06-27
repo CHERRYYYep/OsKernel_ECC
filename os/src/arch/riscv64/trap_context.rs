@@ -48,6 +48,46 @@ impl TrapContext {
         self.kernel_sp = sp;
     }
 
+    /// Advance the userspace program counter after a handled trap.
+    pub fn advance_pc(&mut self, bytes: usize) {
+        self.sepc = self.sepc.wrapping_add(bytes);
+    }
+
+    /// Return the userspace program counter saved in this trap context.
+    pub fn pc(&self) -> usize {
+        self.sepc
+    }
+
+    /// Return the syscall number stored in `a7`.
+    pub fn syscall_id(&self) -> usize {
+        self.x[17]
+    }
+
+    /// Return syscall arguments stored in `a0..a5`.
+    pub fn syscall_args(&self) -> [usize; 6] {
+        [
+            self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15],
+        ]
+    }
+
+    /// Store a syscall return value in `a0`.
+    pub fn set_syscall_ret(&mut self, value: isize) {
+        self.x[10] = value as usize;
+    }
+
+    /// Prepare this context to enter a userspace signal handler.
+    pub fn set_signal_handler(&mut self, handler: usize, restorer: usize, signal: usize) {
+        let old_pc = self.sepc;
+        self.x[1] = if restorer != 0 { restorer } else { old_pc };
+        self.x[10] = signal;
+        self.sepc = handler;
+    }
+
+    /// Return the syscall result register value as an `isize`.
+    pub fn return_value(&self) -> isize {
+        self.x[10] as isize
+    }
+
     /// init the trap context of an application
     pub fn app_init_context(
         entry: usize,

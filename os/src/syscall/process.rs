@@ -1792,7 +1792,7 @@ pub fn sys_rt_sigreturn() -> isize {
     let Some(saved_cx) = task_inner.signal_trap_cx.take() else {
         return -22;
     };
-    let ret = saved_cx.x[10] as isize;
+    let ret = saved_cx.return_value();
     *task_inner.get_trap_cx() = saved_cx;
     ret
 }

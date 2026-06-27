@@ -8,6 +8,8 @@ use riscv::register::{
     sepc, sie, stval, stvec,
 };
 
+pub use riscv::register::scause::{Exception, Interrupt, Trap};
+
 global_asm!(include_str!("../../trap/trap.S"));
 
 /// Set the trap entry used while executing in supervisor mode.
@@ -47,6 +49,11 @@ pub fn read_stval() -> usize {
 /// Read the current supervisor exception program counter.
 pub fn read_sepc() -> usize {
     sepc::read()
+}
+
+/// Read the current exception program counter.
+pub fn read_epc() -> usize {
+    read_sepc()
 }
 
 /// Return the user-space virtual address of `__restore` in the trampoline page.

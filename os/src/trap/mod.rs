@@ -21,7 +21,7 @@ use crate::task::{
     suspend_current_and_run_next, SignalFlags,
 };
 use crate::timer::{check_timer, get_time_us, set_next_trigger};
-use riscv::register::scause::{Exception, Interrupt, Trap};
+use crate::arch::trap::{Exception, Interrupt, Trap};
 
 /// Initialize trap handling
 pub fn init() {
@@ -52,17 +52,14 @@ pub fn trap_handler() -> ! {
         Trap::Exception(Exception::UserEnvCall) => {
             // jump to next instruction anyway
             let mut cx = current_trap_cx();
-            cx.sepc += 4;
-            let syscall_id = cx.x[17];
+            cx.advance_pc(4);
+            let syscall_id = cx.syscall_id();
             // get system call return value
-            let result = syscall(
-                syscall_id,
-                [cx.x[10], cx.x[11], cx.x[12], cx.x[13], cx.x[14], cx.x[15]],
-            );
+            let result = syscall(syscall_id, cx.syscall_args());
             // cx is changed during sys_exec, so we have to call it again
             cx = current_trap_cx();
             if syscall_id != SYSCALL_EXEC || result < 0 {
-                cx.x[10] = result as usize;
+                cx.set_syscall_ret(result);
             }
         }
         Trap::Exception(Exception::StoreFault)
@@ -93,7 +90,7 @@ pub fn trap_handler() -> ! {
                 "[kernel] trap_handler: {:?} in application, bad addr = {:#x}, bad instruction = {:#x}, kernel killed it.",
                 scause.cause(),
                 stval,
-                current_trap_cx().sepc,
+                current_trap_cx().pc(),
             );
             current_add_signal(SignalFlags::SIGSEGV);
         }
@@ -144,7 +141,7 @@ pub fn trap_from_kernel() -> ! {
         "a trap {:?} from kernel! stval={:#x} sepc={:#x}",
         arch_trap::read_scause().cause(),
         arch_trap::read_stval(),
-        arch_trap::read_sepc(),
+        arch_trap::read_epc(),
     );
 }
 

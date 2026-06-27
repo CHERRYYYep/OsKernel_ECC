@@ -291,11 +291,8 @@ pub fn check_signals_of_current() -> Option<(i32, &'static str)> {
             drop(process_inner);
             let task = current_task().unwrap();
             let trap_cx = current_trap_cx();
-            let old_pc = trap_cx.sepc;
             task.inner_exclusive_access().signal_trap_cx = Some(*trap_cx);
-            trap_cx.x[1] = if restorer != 0 { restorer } else { old_pc };
-            trap_cx.x[10] = signal;
-            trap_cx.sepc = handler;
+            trap_cx.set_signal_handler(handler, restorer, signal);
             return None;
         }
         return process_inner.signals.check_error();

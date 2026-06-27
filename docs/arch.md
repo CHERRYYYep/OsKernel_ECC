@@ -209,7 +209,9 @@ LoongArch64 当前只有 early trap 框架：
 8. 用户栈指针、返回值、kernel stack 和 TLS thread pointer 的 trap context 写入已经通过
    架构方法封装。RISC-V 的静态 TLS thread-pointer offset 保持 `0x800`；LoongArch64 当前记录
    `$tp`/`$r2` 和 `TLS_TP_OFFSET=0`，供后续 LoongArch 用户 ELF 初始化使用。
-9. 当前仍不支持正式用户进程、通用用户态 syscall dispatch、定时器中断 dispatch 或进程异常恢复。
+9. 通用 trap 和 signal 路径对 syscall number、syscall 参数、返回值寄存器和用户 PC 的访问已经
+   通过 `TrapContext` 方法封装，避免在公共代码中直接写 RISC-V `x[]` 或 `sepc` 字段。
+10. 当前仍不支持正式用户进程、通用用户态 syscall dispatch、定时器中断 dispatch 或进程异常恢复。
 
 LoongArch64 context switch 当前已有 early probe：
 
