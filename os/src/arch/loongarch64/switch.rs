@@ -111,6 +111,7 @@ pub fn run_trap_return_context_probe() -> ! {
     let mut idle_context = TaskContext::zero_init();
     let stack_top = scheduler_probe_stack_top(core::ptr::addr_of_mut!(TRAP_RETURN_PROBE_STACK));
     let trap_return_context = TaskContext::goto_trap_return(stack_top);
+    super::trap::begin_trap_return_probe(stack_top);
     platform::console_write_str("[kernel-la] trap-return context probe enter\n");
     unsafe {
         // SAFETY: This is the final single-core early probe and no locks are

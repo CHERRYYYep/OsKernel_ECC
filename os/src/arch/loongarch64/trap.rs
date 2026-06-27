@@ -3,7 +3,9 @@
 use core::arch::{asm, global_asm};
 
 use super::platform;
-use super::trap_context::{TrapContext, TRAP_FRAME_SIZE};
+use super::trap_context::{
+    TrapContext, SYSCALL_ARG_REGS, SYSCALL_ID_REG, TRAP_FRAME_SIZE,
+};
 
 global_asm!(include_str!("trap.S"));
 
@@ -47,12 +49,21 @@ extern "C" {
     fn loongarch_syscall_probe() -> isize;
     fn loongarch_user_probe_enter() -> isize;
     fn loongarch_user_probe_resume();
+    fn loongarch_restore_from_trap_context(context: *const TrapContext) -> !;
+    fn loongarch_trap_return_probe_user_entry();
+    fn loongarch_trap_return_probe_resume();
     static loongarch_user_probe_message: u8;
     static loongarch_user_probe_message_end: u8;
+    static loongarch_trap_return_probe_message: u8;
+    static loongarch_trap_return_probe_message_end: u8;
+    static loongarch_trap_return_probe_stack_end: u8;
     static mut LOONGARCH_USER_PROBE_EXIT_CODE: usize;
 }
 
 static mut USER_PROBE_ACTIVE: bool = false;
+static mut TRAP_RETURN_PROBE_ACTIVE: bool = false;
+static mut TRAP_RETURN_PROBE_CONTEXT: TrapContext = TrapContext::app_init_context(0, 0, 0, 0, 0);
+static mut TRAP_RETURN_PROBE_EXIT_CODE: usize = usize::MAX;
 
 /// Install the LoongArch64 exception entry.
 pub fn init() {
@@ -100,6 +111,8 @@ extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
             let args = context.syscall_args();
             if user_probe_active() && previous_plv(context.prmd) == 3 {
                 handle_user_probe_syscall(context, syscall_id, args);
+            } else if trap_return_probe_active() && previous_plv(context.prmd) == 3 {
+                handle_trap_return_probe_syscall(context, syscall_id, args);
             } else {
                 context.era = era.wrapping_add(SYSCALL_INSN_SIZE);
                 context.set_syscall_ret(ENOSYS);
@@ -162,11 +175,20 @@ pub fn run_user_probe() {
 
 /// Return from a scheduled kernel task to LoongArch64 user mode.
 ///
-/// The full `task::run_tasks` path needs a stable architecture entry point in
-/// `TaskContext`. LoongArch64 does not yet have the general user restore path
-/// wired to process address spaces, so reaching this function is currently a
-/// controlled failure instead of a fake user return.
+/// The controlled early probe can restore a static `TrapContext` and execute
+/// `ertn` into PLV3. The full `task::run_tasks` path is still not wired to real
+/// process address spaces, so non-probe callers report unsupported and halt.
 pub fn trap_return() -> ! {
+    if trap_return_probe_active() {
+        let context = core::ptr::addr_of!(TRAP_RETURN_PROBE_CONTEXT);
+        unsafe {
+            // SAFETY: The probe context points at static kernel-owned storage
+            // initialized immediately before switching here. The restore
+            // assembly only reads the fixed `TrapContext` layout and returns to
+            // static PLV3 probe code in this kernel image.
+            loongarch_restore_from_trap_context(context);
+        }
+    }
     platform::console_write_str("[kernel-la] trap_return unsupported; halt\n");
     platform::halt();
 }
@@ -230,6 +252,109 @@ fn write_user_probe_message(fd: usize, ptr: usize, len: usize) -> isize {
     len as isize
 }
 
+/// Run a controlled `TaskContext::goto_trap_return()` user restore probe.
+pub fn begin_trap_return_probe(kstack_top: usize) {
+    let message_start = core::ptr::addr_of!(loongarch_trap_return_probe_message) as usize;
+    let message_end = core::ptr::addr_of!(loongarch_trap_return_probe_message_end) as usize;
+    let message_len = message_end - message_start;
+    unsafe {
+        // SAFETY: This probe runs in the single-core early boot path before
+        // general scheduling or interrupts. The static context is private to
+        // the final trap-return probe and is consumed immediately by
+        // `trap_return`.
+        TRAP_RETURN_PROBE_CONTEXT = TrapContext::app_init_context(
+            loongarch_trap_return_probe_user_entry as *const () as usize,
+            core::ptr::addr_of!(loongarch_trap_return_probe_stack_end) as usize,
+            0,
+            kstack_top,
+            loongarch_trap_handler as *const () as usize,
+        );
+        TRAP_RETURN_PROBE_CONTEXT.r[SYSCALL_ARG_REGS[0]] = STDOUT_FILENO;
+        TRAP_RETURN_PROBE_CONTEXT.r[SYSCALL_ARG_REGS[1]] = message_start;
+        TRAP_RETURN_PROBE_CONTEXT.r[SYSCALL_ARG_REGS[2]] = message_len;
+        TRAP_RETURN_PROBE_CONTEXT.r[SYSCALL_ID_REG] = SYSCALL_WRITE;
+        TRAP_RETURN_PROBE_EXIT_CODE = usize::MAX;
+        TRAP_RETURN_PROBE_ACTIVE = true;
+    }
+}
+
+/// Finish the controlled trap-return probe after it resumes in kernel mode.
+#[no_mangle]
+pub extern "C" fn loongarch_finish_trap_return_probe() -> ! {
+    let exit_code = unsafe {
+        // SAFETY: The probe has resumed to PLV0 after the exit syscall wrote
+        // this static slot and cleared `TRAP_RETURN_PROBE_ACTIVE`.
+        TRAP_RETURN_PROBE_EXIT_CODE
+    };
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] trap-return context probe returned exit_code={exit_code}\n"
+    ));
+    assert_eq!(exit_code, 9);
+    platform::halt();
+}
+
+fn handle_trap_return_probe_syscall(
+    context: &mut TrapContext,
+    syscall_id: usize,
+    args: [usize; 6],
+) {
+    match syscall_id {
+        SYSCALL_WRITE => {
+            let ret = write_trap_return_probe_message(args[0], args[1], args[2]);
+            context.advance_pc(SYSCALL_INSN_SIZE);
+            context.set_syscall_ret(ret);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] trap-return probe syscall write fd={} buf={:#x} len={} ret={ret}\n",
+                args[0], args[1], args[2]
+            ));
+        }
+        SYSCALL_EXIT => {
+            let code = args[0];
+            unsafe {
+                // SAFETY: This static slot is only used by the single-core
+                // controlled trap-return probe.
+                TRAP_RETURN_PROBE_EXIT_CODE = code;
+                TRAP_RETURN_PROBE_ACTIVE = false;
+            }
+            context.era = loongarch_trap_return_probe_resume as *const () as usize;
+            context.prmd &= !PRMD_PPLV_MASK;
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] trap-return probe syscall exit code={code}\n"
+            ));
+        }
+        _ => {
+            context.advance_pc(SYSCALL_INSN_SIZE);
+            context.set_syscall_ret(ENOSYS);
+            platform::console_write_fmt(format_args!(
+                "[kernel-la] trap-return probe syscall id={syscall_id} args={args:?} ret={ENOSYS}\n"
+            ));
+        }
+    }
+}
+
+fn write_trap_return_probe_message(fd: usize, ptr: usize, len: usize) -> isize {
+    if fd != STDOUT_FILENO {
+        return EINVAL;
+    }
+    let message_start = core::ptr::addr_of!(loongarch_trap_return_probe_message) as usize;
+    let message_end = core::ptr::addr_of!(loongarch_trap_return_probe_message_end) as usize;
+    let Some(message_len) = message_end.checked_sub(message_start) else {
+        return EFAULT;
+    };
+    if ptr != message_start || len != message_len {
+        return EFAULT;
+    }
+    let bytes = unsafe {
+        // SAFETY: `ptr` and `len` were checked against the exact static probe
+        // message bounds. This is not a general user-pointer copy path.
+        core::slice::from_raw_parts(ptr as *const u8, len)
+    };
+    for byte in bytes {
+        platform::console_putchar(*byte);
+    }
+    len as isize
+}
+
 fn previous_plv(prmd: usize) -> usize {
     prmd & PRMD_PPLV_MASK
 }
@@ -239,6 +364,14 @@ fn user_probe_active() -> bool {
         // SAFETY: The flag is mutated only in the single-core early probe
         // path before interrupts and scheduling are enabled.
         USER_PROBE_ACTIVE
+    }
+}
+
+fn trap_return_probe_active() -> bool {
+    unsafe {
+        // SAFETY: The flag is mutated only in the single-core early probe
+        // path before interrupts and scheduling are enabled.
+        TRAP_RETURN_PROBE_ACTIVE
     }
 }
 

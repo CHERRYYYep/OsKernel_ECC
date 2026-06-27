@@ -86,6 +86,47 @@ loongarch_trap_entry:
     ld.d $sp, $sp, 24
     ertn
 
+    .globl loongarch_restore_from_trap_context
+loongarch_restore_from_trap_context:
+    move $t0, $a0
+    ld.d $t1, $t0, 264
+    csrwr $t1, 0x1
+    ld.d $t1, $t0, 256
+    csrwr $t1, 0x6
+
+    ld.d $ra, $t0, 8
+    ld.d $tp, $t0, 16
+    ld.d $a0, $t0, 32
+    ld.d $a1, $t0, 40
+    ld.d $a2, $t0, 48
+    ld.d $a3, $t0, 56
+    ld.d $a4, $t0, 64
+    ld.d $a5, $t0, 72
+    ld.d $a6, $t0, 80
+    ld.d $a7, $t0, 88
+    ld.d $t1, $t0, 104
+    ld.d $t2, $t0, 112
+    ld.d $t3, $t0, 120
+    ld.d $t4, $t0, 128
+    ld.d $t5, $t0, 136
+    ld.d $t6, $t0, 144
+    ld.d $t7, $t0, 152
+    ld.d $t8, $t0, 160
+    ld.d $r21, $t0, 168
+    ld.d $fp, $t0, 176
+    ld.d $s0, $t0, 184
+    ld.d $s1, $t0, 192
+    ld.d $s2, $t0, 200
+    ld.d $s3, $t0, 208
+    ld.d $s4, $t0, 216
+    ld.d $s5, $t0, 224
+    ld.d $s6, $t0, 232
+    ld.d $s7, $t0, 240
+    ld.d $s8, $t0, 248
+    ld.d $sp, $t0, 24
+    ld.d $t0, $t0, 96
+    ertn
+
     .globl loongarch_break_probe
 loongarch_break_probe:
     break 0
@@ -137,12 +178,29 @@ loongarch_user_probe_entry:
     syscall 0
     break 0
 
+    .globl loongarch_trap_return_probe_user_entry
+loongarch_trap_return_probe_user_entry:
+    syscall 0
+    ori $a0, $zero, 9
+    ori $a7, $zero, 93
+    syscall 0
+    break 0
+
+    .globl loongarch_trap_return_probe_resume
+loongarch_trap_return_probe_resume:
+    b loongarch_finish_trap_return_probe
+
     .section .rodata.user_probe, "a"
     .globl loongarch_user_probe_message
 loongarch_user_probe_message:
     .ascii "[kernel-la] user probe write\n"
     .globl loongarch_user_probe_message_end
 loongarch_user_probe_message_end:
+    .globl loongarch_trap_return_probe_message
+loongarch_trap_return_probe_message:
+    .ascii "[kernel-la] trap-return probe write\n"
+    .globl loongarch_trap_return_probe_message_end
+loongarch_trap_return_probe_message_end:
 
     .section .bss.user_probe, "aw", @nobits
     .align 3
@@ -159,6 +217,10 @@ LOONGARCH_USER_PROBE_EXIT_CODE:
     .space 16384
     .globl LOONGARCH_USER_PROBE_STACK_END
 LOONGARCH_USER_PROBE_STACK_END:
+    .align 12
+    .space 16384
+    .globl loongarch_trap_return_probe_stack_end
+loongarch_trap_return_probe_stack_end:
 
     .section .text.trap, "ax"
     .align 6

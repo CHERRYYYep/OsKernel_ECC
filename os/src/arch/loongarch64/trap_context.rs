@@ -26,6 +26,8 @@ pub const TLS_TP_OFFSET: usize = 0;
 /// Size reserved by the LoongArch64 trap assembly for one trap frame.
 pub const TRAP_FRAME_SIZE: usize = 320;
 
+const PRMD_PPLV_USER: usize = 3;
+
 /// LoongArch64 user trap context.
 ///
 /// The layout is intentionally separate from the RISC-V `TrapContext`. Future
@@ -65,7 +67,7 @@ impl TrapContext {
         let mut context = Self {
             r: [0; GENERAL_REG_COUNT],
             era: entry,
-            prmd: 0,
+            prmd: PRMD_PPLV_USER,
             estat: 0,
             badv: 0,
             kernel_token,

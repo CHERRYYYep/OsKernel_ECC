@@ -211,7 +211,9 @@ LoongArch64 当前只有 early trap 框架：
    `$tp`/`$r2` 和 `TLS_TP_OFFSET=0`，供后续 LoongArch 用户 ELF 初始化使用。
 9. 通用 trap 和 signal 路径对 syscall number、syscall 参数、返回值寄存器和用户 PC 的访问已经
    通过 `TrapContext` 方法封装，避免在公共代码中直接写 RISC-V `x[]` 或 `sepc` 字段。
-10. 当前仍不支持正式用户进程、通用用户态 syscall dispatch、定时器中断 dispatch 或进程异常恢复。
+10. `TrapContext::app_init_context()` 会把 LoongArch64 初始 `CSR.PRMD.PPLV` 设置为 PLV3，
+   供后续用户态 `ertn` 恢复路径使用。
+11. 当前仍不支持正式用户进程、通用用户态 syscall dispatch、定时器中断 dispatch 或进程异常恢复。
 
 LoongArch64 context switch 当前已有 early probe：
 
@@ -223,13 +225,14 @@ LoongArch64 context switch 当前已有 early probe：
    FIFO 顺序，分别 `yield` 回 idle context 后再被恢复一次，用 trace `0x1234` 验证多任务轮转和
    context continuation。
 5. 这些 probe 只验证 LoongArch LP64 callee-saved context switch ABI 和最小调度控制流，尚未接入
-   通用 `task::run_tasks`、ready queue、用户态 trap return 或正式进程调度。
+   通用 `task::run_tasks`、ready queue 或正式进程调度。
 6. `TaskContext::goto_trap_return()` 已在 LoongArch64 后端提供同名架构入口，供通用 task
-   代码构造初始上下文。当前该入口只报告 `trap_return unsupported` 后 halt，尚未恢复正式用户
-   地址空间或执行 `ertn`。
+   代码构造初始上下文。该入口当前能在受控 probe 模式下读取静态 `TrapContext`，恢复
+   `$r1..$r31`、`CSR.PRMD` 和 `CSR.ERA`，并执行 `ertn` 进入 PLV3 静态测试代码。非 probe
+   路径仍会报告 unsupported 并 halt，尚未恢复正式用户地址空间。
 7. 启动路径末尾会通过 `__switch` 切入一个由 `TaskContext::goto_trap_return()` 构造的上下文，
-   验证通用 task 初始入口能被 LoongArch context switch 到达。该探针预期在
-   `trap_return unsupported` 日志后 halt。
+   验证通用 task 初始入口能被 LoongArch context switch 到达。该探针现在会通过
+   `TrapContext` 恢复到 PLV3，执行受控 `write`/`exit(9)`，再返回 PLV0 完成检查后 halt。
 8. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
 
 ## ABI 约定
