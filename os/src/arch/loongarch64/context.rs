@@ -26,4 +26,14 @@ impl TaskContext {
             s: [0; 9],
         }
     }
+
+    /// Create a context that starts executing a kernel function on `stack_top`.
+    pub const fn new_kernel_thread(entry: usize, stack_top: usize) -> Self {
+        Self {
+            ra: entry,
+            sp: stack_top,
+            fp: 0,
+            s: [0; 9],
+        }
+    }
 }

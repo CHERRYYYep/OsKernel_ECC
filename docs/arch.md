@@ -208,12 +208,15 @@ LoongArch64 当前只有 early trap 框架：
    传参数，`$a0`/`$r4` 返回结果。该 ABI 边界尚未接入通用 syscall dispatch。
 8. 当前仍不支持正式用户进程、通用用户态 syscall dispatch、定时器中断 dispatch 或进程异常恢复。
 
-LoongArch64 context switch 当前只有链接级骨架：
+LoongArch64 context switch 当前已有 early probe：
 
 1. `os/src/arch/loongarch64/context.rs` 定义独立的 `TaskContext`，不复用或改变 RISC-V `TaskContext`。
 2. `os/src/arch/loongarch64/switch.S` 导出 `__switch`，保存并恢复 `$r1`、`$r3`、`$r22` 和 `$r23..$r31`。
-3. 当前 LoongArch64 启动路径只报告 `TaskContext` 大小和 `__switch` 地址，不实际进入 scheduler、用户态或任务切换。
-4. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
+3. 当前 LoongArch64 启动路径会构造一个静态栈上的 kernel context，实际通过 `__switch` 切到
+   probe 入口，再通过同一个 `__switch` 切回原内核栈，并用 stage 断言验证往返控制流。
+4. 该 probe 只验证 LoongArch LP64 callee-saved context switch ABI，尚未接入 `task::run_tasks`、
+   ready queue、用户态 trap return 或正式进程调度。
+5. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
 
 ## ABI 约定
 
