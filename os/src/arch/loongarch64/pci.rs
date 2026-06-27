@@ -7,7 +7,7 @@ use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::{paging, platform, trap_context};
-use crate::config::{PAGE_SIZE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 use crate::memory_set::{MapPermission, MemorySet};
 use crate::memory_set_user::ElfInfo;
 
@@ -1094,6 +1094,7 @@ fn report_user_task_memory_probe(
         stack_argv0_ok,
         stack_auxv_ok,
         trap_context_matches,
+        activation: UserActivationProbe::new(&memory_set, elf_info.entry, stack_sp, trap_cx_bottom),
     }
 }
 
@@ -1821,6 +1822,20 @@ struct UserTaskMemoryProbe {
     stack_argv0_ok: bool,
     stack_auxv_ok: bool,
     trap_context_matches: bool,
+    activation: UserActivationProbe,
+}
+
+struct UserActivationProbe {
+    token_root: usize,
+    trampoline_mapped: bool,
+    entry_mapped: bool,
+    stack_sp_mapped: bool,
+    trap_cx_mapped: bool,
+    kernel_mapped: bool,
+    uart_mapped: bool,
+    probe_code_mapped: bool,
+    can_install_token: bool,
+    can_enable_paging: bool,
 }
 
 impl UserMemorySetMapped {
@@ -1837,6 +1852,36 @@ impl UserMemorySetMapped {
         memory_set
             .translate(crate::address::VirtAddr::from(va).floor())
             .is_some()
+    }
+}
+
+impl UserActivationProbe {
+    fn new(memory_set: &MemorySet, entry: usize, stack_sp: usize, trap_cx_bottom: usize) -> Self {
+        let trampoline_mapped = UserMemorySetMapped::is_mapped(memory_set, TRAMPOLINE);
+        let entry_mapped = UserMemorySetMapped::is_mapped(memory_set, entry);
+        let stack_sp_mapped = stack_sp != 0 && UserMemorySetMapped::is_mapped(memory_set, stack_sp);
+        let trap_cx_mapped = UserMemorySetMapped::is_mapped(memory_set, trap_cx_bottom);
+        let kernel_mapped = UserMemorySetMapped::is_mapped(memory_set, platform::KERNEL_BASE);
+        let uart_mapped = UserMemorySetMapped::is_mapped(memory_set, platform::UART_BASE);
+        let probe_code_mapped = UserMemorySetMapped::is_mapped(
+            memory_set,
+            report_user_task_memory_probe as *const () as usize,
+        );
+        let can_install_token = trampoline_mapped && entry_mapped && stack_sp_mapped;
+        let can_enable_paging =
+            can_install_token && kernel_mapped && uart_mapped && probe_code_mapped;
+        Self {
+            token_root: paging::token_ppn(memory_set.token()) << paging::PAGE_SIZE_BITS,
+            trampoline_mapped,
+            entry_mapped,
+            stack_sp_mapped,
+            trap_cx_mapped,
+            kernel_mapped,
+            uart_mapped,
+            probe_code_mapped,
+            can_install_token,
+            can_enable_paging,
+        }
     }
 }
 
@@ -2062,7 +2107,7 @@ impl core::fmt::Display for UserTaskMemoryProbe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "areas={},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},stack_image={},argc={},argv0={},auxv={},context={}",
+            "areas={},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},stack_image={},argc={},argv0={},auxv={},context={},activation={}",
             self.areas,
             self.ustack_bottom,
             self.ustack_top,
@@ -2074,7 +2119,27 @@ impl core::fmt::Display for UserTaskMemoryProbe {
             self.stack_argc_ok,
             self.stack_argv0_ok,
             self.stack_auxv_ok,
-            self.trap_context_matches
+            self.trap_context_matches,
+            self.activation
+        )
+    }
+}
+
+impl core::fmt::Display for UserActivationProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "root={:#x},trampoline={},entry={},sp={},trap_cx={},kernel={},uart={},probe_code={},install_token={},enable_pg={}",
+            self.token_root,
+            self.trampoline_mapped,
+            self.entry_mapped,
+            self.stack_sp_mapped,
+            self.trap_cx_mapped,
+            self.kernel_mapped,
+            self.uart_mapped,
+            self.probe_code_mapped,
+            self.can_install_token,
+            self.can_enable_paging
         )
     }
 }
