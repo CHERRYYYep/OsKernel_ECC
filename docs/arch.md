@@ -44,9 +44,12 @@ page 0/1、queue 0 上限、queue enable 状态和 virtio-blk device cfg 中的�
 `sdcard-la.img` 路径上观察到 feature pages 为 `0x30006e74`/`0x00000101`、queue 0 size
 为 256、容量为 8388608 sectors/4 GiB。探针还会执行受控 status 序列：reset、ACKNOWLEDGE、
 DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry split virtqueue，发出
-一次只读 virtio-blk 请求读取 sector 2，并在 `sdcard-la.img` 中验证 ext4 superblock magic
-`0xef53`；完成后会再次 reset 到 status 0。当前 virtqueue 和请求 buffer 仍是 LoongArch early
-静态探针，不是通用块设备驱动；尚未接入 VFS、用户 ELF 加载或正式测试调度。
+只读 virtio-blk 请求读取 sector 2，并在 `sdcard-la.img` 中验证 ext4 superblock magic
+`0xef53`。镜像根目录包含 `glibc/` 和 `musl/`，`/musl/basic/exit` 是 LoongArch64 PIE ELF，
+解释器为 `/lib64/ld-linux-loongarch-lp64d.so.1`；early 探针会按当前 ext4 extent 读取该文件
+首个 sector，验证 ELF magic 和 `e_machine=0x0102`。完成后会再次 reset 到 status 0。当前
+virtqueue 和请求 buffer 仍是 LoongArch early 静态探针，不是通用块设备驱动；尚未接入 VFS、
+用户 ELF 加载或正式测试调度。
 
 ## 地址空间
 

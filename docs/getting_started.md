@@ -175,6 +175,7 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] virtio-blk device cfg base=0x40002000 capacity_sectors=8388608 capacity_bytes=4294967296
 [kernel-la] virtio-blk status reset=0x00 features_ok=0x0b accepted_version1=true driver_ok=0x0f final_reset=0x00
 [kernel-la] virtio-blk read sector=2 used_id=0 used_len=513 req_status=0x00 ext4_magic=0xef53 first16=<bytes>
+[kernel-la] virtio-blk read /musl/basic/exit sector=5216376 used_id=0 used_len=513 req_status=0x00 elf_magic=true elf_machine=0x0102 loongarch=true
 [kernel-la] scheduler probe complete trace=0x1234
 [kernel-la] timer ticks=<nonzero counter>
 [kernel-la] timer set next=<counter> delta=<delta>
@@ -184,6 +185,7 @@ timeout 8s qemu-system-loongarch64 \
 这条路径使用 QEMU `virt` 的 PCI virtio-blk 设备挂载 `sdcard-la.img`，但当前 LoongArch64
 内核只做 early PCI config-space 扫描、BAR4 分配、virtio common/device cfg 读取和受控
 `VERSION_1` feature/status 探针。探针会配置一个 early split virtqueue，读取 `sdcard-la.img`
-的 sector 2 并检查 ext4 superblock magic `0xef53`，随后把 device status 复位回 0；尚未把
-virtio-blk 接入通用块设备、VFS、用户 ELF 加载或通用 syscall dispatch，因此不会运行用户程序
-或进入 LTP。
+的 sector 2 并检查 ext4 superblock magic `0xef53`；当前镜像中 `/musl/basic/exit` 是
+LoongArch64 PIE ELF，early 探针还会按该文件当前 ext4 extent 读取首个 sector 并检查 ELF
+magic 与 `e_machine=0x0102`。随后把 device status 复位回 0；尚未把 virtio-blk 接入通用
+块设备、VFS、用户 ELF 加载或通用 syscall dispatch，因此不会运行用户程序或进入 LTP。

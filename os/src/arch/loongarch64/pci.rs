@@ -72,6 +72,11 @@ const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_SECTOR_SIZE: usize = 512;
 const EXT4_SUPERBLOCK_SECTOR: u64 = 2;
 const EXT4_SUPERBLOCK_MAGIC_OFFSET_IN_SECTOR: usize = 0x38;
+const EXT4_BLOCK_SECTORS: u64 = 8;
+const MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK: u64 = 652_047;
+const MUSL_BASIC_EXIT_FIRST_SECTOR: u64 = MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK * EXT4_BLOCK_SECTORS;
+const ELF_MACHINE_LOONGARCH: u16 = 0x0102;
+const ELF_MACHINE_OFFSET: usize = 0x12;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const EARLY_VIRTQ_SIZE: u16 = 8;
@@ -100,6 +105,7 @@ static mut EARLY_VIRTIO_BLK_HEADER: EarlyVirtioBlockHeader = EarlyVirtioBlockHea
 static mut EARLY_VIRTIO_BLK_DATA: EarlyVirtioBlockData =
     EarlyVirtioBlockData([0; VIRTIO_BLK_SECTOR_SIZE]);
 static mut EARLY_VIRTIO_BLK_STATUS: u8 = 0xff;
+static mut EARLY_VIRTQ_AVAIL_IDX: u16 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -444,6 +450,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
     write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, EARLY_VIRTQ_SIZE);
     let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
+    clear_early_virtq();
     let desc_addr = early_virtq_desc_addr();
     let avail_addr = early_virtq_avail_addr();
     let used_addr = early_virtq_used_addr();
@@ -461,7 +468,8 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     let driver_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
     let notify_addr =
         notify_base + notify.bar_offset as usize + queue_notify_off as usize * notify_multiplier;
-    let read_result = issue_virtio_block_read(notify_addr, EXT4_SUPERBLOCK_SECTOR);
+    let superblock_result = issue_virtio_block_read(notify_addr, EXT4_SUPERBLOCK_SECTOR);
+    let exit_elf_result = issue_virtio_block_read(notify_addr, MUSL_BASIC_EXIT_FIRST_SECTOR);
     write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
     let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
     platform::console_write_fmt(format_args!(
@@ -472,7 +480,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
         driver_ok_status,
         final_reset_status
     ));
-    match read_result {
+    match superblock_result {
         Some(result) => platform::console_write_fmt(format_args!(
             "[kernel-la] virtio-blk read sector={} used_id={} used_len={} req_status={:#04x} ext4_magic={:#06x} first16={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}\n",
             EXT4_SUPERBLOCK_SECTOR,
@@ -502,6 +510,22 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             EXT4_SUPERBLOCK_SECTOR
         )),
     }
+    match exit_elf_result {
+        Some(result) => platform::console_write_fmt(format_args!(
+            "[kernel-la] virtio-blk read /musl/basic/exit sector={} used_id={} used_len={} req_status={:#04x} elf_magic={} elf_machine={:#06x} loongarch={}\n",
+            MUSL_BASIC_EXIT_FIRST_SECTOR,
+            result.used_id,
+            result.used_len,
+            result.status,
+            ElfMagic(result.first16),
+            result.elf_machine,
+            result.elf_machine == ELF_MACHINE_LOONGARCH
+        )),
+        None => platform::console_write_fmt(format_args!(
+            "[kernel-la] virtio-blk read /musl/basic/exit sector={} timeout\n",
+            MUSL_BASIC_EXIT_FIRST_SECTOR
+        )),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -510,11 +534,12 @@ struct EarlyBlockReadResult {
     used_len: u32,
     status: u8,
     ext4_magic: u16,
+    elf_machine: u16,
     first16: [u8; 16],
 }
 
 fn issue_virtio_block_read(notify_addr: usize, sector: u64) -> Option<EarlyBlockReadResult> {
-    clear_early_virtq();
+    clear_early_virtio_request();
     let header_addr = early_virtio_blk_header_addr();
     let data_addr = early_virtio_blk_data_addr();
     let status_addr = early_virtio_blk_status_addr();
@@ -530,34 +555,51 @@ fn issue_virtio_block_read(notify_addr: usize, sector: u64) -> Option<EarlyBlock
         2,
     );
     write_virtq_desc(2, status_addr as u64, 1, VIRTQ_DESC_F_WRITE, 0);
-    write_le_u16(early_virtq_avail_addr(), 0);
-    write_le_u16(early_virtq_avail_addr() + 2, 0);
-    write_le_u16(early_virtq_avail_addr() + 4, 0);
+    let avail_idx = next_early_virtq_avail_idx();
+    let next_used_idx = avail_idx.wrapping_add(1);
+    let ring_offset = 4 + (usize::from(avail_idx % EARLY_VIRTQ_SIZE)) * 2;
+    write_le_u16(early_virtq_avail_addr() + ring_offset, 0);
     fence(Ordering::Release);
-    write_le_u16(early_virtq_avail_addr() + 2, 1);
+    write_le_u16(early_virtq_avail_addr() + 2, next_used_idx);
     fence(Ordering::Release);
     write_mmio_u16(notify_addr, 0);
     for _ in 0..EARLY_VIRTQ_POLL_LIMIT {
         fence(Ordering::Acquire);
-        if read_le_u16(early_virtq_used_addr() + 2) != 0 {
-            let used_id = read_le_u32(early_virtq_used_addr() + 4);
-            let used_len = read_le_u32(early_virtq_used_addr() + 8);
+        if read_le_u16(early_virtq_used_addr() + 2) == next_used_idx {
+            let used_ring_index = usize::from(avail_idx % EARLY_VIRTQ_SIZE);
+            let used_elem = early_virtq_used_addr() + 4 + used_ring_index * 8;
+            let used_id = read_le_u32(used_elem);
+            let used_len = read_le_u32(used_elem + 4);
             let status = read_mmio_u8(status_addr);
             let mut first16 = [0u8; 16];
             for (index, byte) in first16.iter_mut().enumerate() {
                 *byte = read_mmio_u8(data_addr + index);
             }
             let ext4_magic = read_le_u16(data_addr + EXT4_SUPERBLOCK_MAGIC_OFFSET_IN_SECTOR);
+            let elf_machine = read_le_u16(data_addr + ELF_MACHINE_OFFSET);
             return Some(EarlyBlockReadResult {
                 used_id,
                 used_len,
                 status,
                 ext4_magic,
+                elf_machine,
                 first16,
             });
         }
     }
     None
+}
+
+struct ElfMagic([u8; 16]);
+
+impl core::fmt::Display for ElfMagic {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0[0] == 0x7f && self.0[1] == b'E' && self.0[2] == b'L' && self.0[3] == b'F' {
+            f.write_str("true")
+        } else {
+            f.write_str("false")
+        }
+    }
 }
 
 fn clear_early_virtq() {
@@ -590,6 +632,40 @@ fn clear_early_virtq() {
             VIRTIO_BLK_SECTOR_SIZE,
         );
         write_volatile(core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_STATUS), 0xff);
+        EARLY_VIRTQ_AVAIL_IDX = 0;
+    }
+}
+
+fn clear_early_virtio_request() {
+    unsafe {
+        // SAFETY: These request buffers are private to the single-core
+        // LoongArch64 early virtio probe and are not shared with other code.
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTQ_DESC.0) as *mut u8,
+            0,
+            16 * EARLY_VIRTQ_SIZE as usize,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_HEADER.0) as *mut u8,
+            0,
+            16,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_DATA.0) as *mut u8,
+            0,
+            VIRTIO_BLK_SECTOR_SIZE,
+        );
+        write_volatile(core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_STATUS), 0xff);
+    }
+}
+
+fn next_early_virtq_avail_idx() -> u16 {
+    unsafe {
+        // SAFETY: The index is private to the single-core LoongArch64 early
+        // virtio probe and is advanced only while issuing synchronous reads.
+        let idx = EARLY_VIRTQ_AVAIL_IDX;
+        EARLY_VIRTQ_AVAIL_IDX = EARLY_VIRTQ_AVAIL_IDX.wrapping_add(1);
+        idx
     }
 }
 
