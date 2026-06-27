@@ -22,6 +22,8 @@ macro_rules! println {
 
 #[path = "../mm/address.rs"]
 pub mod address;
+#[path = "../config.rs"]
+mod config;
 #[path = "../mm/frame_allocator.rs"]
 mod frame_allocator;
 #[path = "../mm/pte.rs"]
@@ -41,10 +43,6 @@ use pte::{PTEFlags, PageTableEntry};
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
 const EARLY_HEAP_SIZE: usize = 128 * 1024;
-
-mod config {
-    pub use crate::arch::platform::MEMORY_END;
-}
 
 #[global_allocator]
 static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
@@ -68,6 +66,15 @@ pub extern "C" fn rust_main_la() -> ! {
         platform::HIGH_MEMORY_BASE,
         platform::HIGH_MEMORY_SIZE,
         platform::MEMORY_END,
+        config::PAGE_SIZE,
+        config::PAGE_SIZE_BITS,
+        config::TRAMPOLINE,
+        config::TRAP_CONTEXT_BASE,
+        config::MEMORY_END,
+        config::CLOCK_FREQ,
+        config::MMIO.len(),
+        config::KERNEL_STACK_SIZE,
+        config::KERNEL_HEAP_SIZE,
     );
     platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
     let _shutdown_hook: fn() -> ! = platform::shutdown;
@@ -131,11 +138,15 @@ fn heap_smoke_test() {
 
 fn report_platform_plan() {
     platform::console_write_fmt(format_args!(
-        "[kernel-la] platform plan clock_freq={} mmio_ranges={} uart={:#x}+{:#x}\n",
+        "[kernel-la] platform plan clock_freq={} mmio_ranges={} uart={:#x}+{:#x} trampoline={:#x} trap_context_base={:#x} kernel_stack={} kernel_heap={}\n",
         platform::CLOCK_FREQ,
         platform::MMIO.len(),
         platform::UART_BASE,
-        platform::UART_SIZE
+        platform::UART_SIZE,
+        config::TRAMPOLINE,
+        config::TRAP_CONTEXT_BASE,
+        config::KERNEL_STACK_SIZE,
+        config::KERNEL_HEAP_SIZE
     ));
 }
 
