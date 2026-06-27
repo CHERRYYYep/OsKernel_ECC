@@ -1,7 +1,9 @@
 //! Early PCI discovery helpers for QEMU LoongArch64 `virt`.
 
+use alloc::boxed::Box;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
+use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::platform;
 
@@ -75,6 +77,7 @@ const EXT4_SUPERBLOCK_MAGIC_OFFSET_IN_SECTOR: usize = 0x38;
 const EXT4_BLOCK_SECTORS: u64 = 8;
 const MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK: u64 = 652_047;
 const MUSL_BASIC_EXIT_FIRST_SECTOR: u64 = MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK * EXT4_BLOCK_SECTORS;
+const MUSL_BASIC_EXIT_PATH: &str = "/musl/basic/exit";
 const ELF_MACHINE_LOONGARCH: u16 = 0x0102;
 const ELF_MACHINE_OFFSET: usize = 0x12;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
@@ -407,13 +410,18 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     };
     let superblock_result = block.read_sector(EXT4_SUPERBLOCK_SECTOR);
     let exit_elf_result = block.read_sector(MUSL_BASIC_EXIT_FIRST_SECTOR);
-    let final_reset_status = block.reset();
+    let reset_status = block.reset_status;
+    let features_ok_status = block.features_ok_status;
+    let accepted_version1 = block.accepted_version1();
+    let driver_ok_status = block.driver_ok_status;
+    let exit_meta = probe_ext4_metadata(block);
+    let final_reset_status = reset_virtio_device(common_base);
     platform::console_write_fmt(format_args!(
         "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} driver_ok={:#04x} final_reset={:#04x}\n",
-        block.reset_status,
-        block.features_ok_status,
-        block.accepted_version1(),
-        block.driver_ok_status,
+        reset_status,
+        features_ok_status,
+        accepted_version1,
+        driver_ok_status,
         final_reset_status
     ));
     match superblock_result {
@@ -462,10 +470,19 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             MUSL_BASIC_EXIT_FIRST_SECTOR
         )),
     }
+    match exit_meta {
+        Some(meta) => platform::console_write_fmt(format_args!(
+            "[kernel-la] ext4 metadata path={} len={} regular={} dir={}\n",
+            MUSL_BASIC_EXIT_PATH, meta.len, meta.is_regular, meta.is_dir
+        )),
+        None => platform::console_write_fmt(format_args!(
+            "[kernel-la] ext4 metadata path={} unavailable\n",
+            MUSL_BASIC_EXIT_PATH
+        )),
+    }
 }
 
 struct EarlyVirtioBlockDevice {
-    common_base: usize,
     notify_addr: usize,
     reset_status: u8,
     features_ok_status: u8,
@@ -544,7 +561,6 @@ impl EarlyVirtioBlockDevice {
             + notify.bar_offset as usize
             + queue_notify_off as usize * notify_multiplier;
         Some(Self {
-            common_base,
             notify_addr,
             reset_status,
             features_ok_status,
@@ -560,9 +576,74 @@ impl EarlyVirtioBlockDevice {
         issue_virtio_block_read(self.notify_addr, sector)
     }
 
-    fn reset(&mut self) -> u8 {
-        write_mmio_u8(self.common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
-        read_mmio_u8(self.common_base + VIRTIO_COMMON_DEVICE_STATUS)
+    fn read_sector_bytes(&mut self, sector: u64, dst: &mut [u8]) -> Option<()> {
+        let result = issue_virtio_block_read(self.notify_addr, sector)?;
+        if result.status != 0 {
+            return None;
+        }
+        let n = dst.len().min(VIRTIO_BLK_SECTOR_SIZE);
+        for (index, byte) in dst.iter_mut().take(n).enumerate() {
+            *byte = read_mmio_u8(early_virtio_blk_data_addr() + index);
+        }
+        Some(())
+    }
+}
+
+fn reset_virtio_device(common_base: usize) -> u8 {
+    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+    read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS)
+}
+
+#[derive(Clone, Copy)]
+struct EarlyExt4Meta {
+    len: u64,
+    is_regular: bool,
+    is_dir: bool,
+}
+
+fn probe_ext4_metadata(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4Meta> {
+    let fs = Ext4::load(Box::new(EarlyExt4Reader { block })).ok()?;
+    let metadata = fs.metadata(MUSL_BASIC_EXIT_PATH).ok()?;
+    Some(EarlyExt4Meta {
+        len: metadata.len(),
+        is_regular: metadata.file_type().is_regular_file(),
+        is_dir: metadata.is_dir(),
+    })
+}
+
+#[derive(Debug)]
+struct EarlyExt4IoError;
+
+impl core::fmt::Display for EarlyExt4IoError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("early ext4 io error")
+    }
+}
+
+impl IoError for EarlyExt4IoError {}
+
+struct EarlyExt4Reader {
+    block: EarlyVirtioBlockDevice,
+}
+
+impl Ext4Read for EarlyExt4Reader {
+    fn read(&mut self, start_byte: u64, dst: &mut [u8]) -> Result<(), Box<dyn IoError>> {
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let abs = start_byte
+                .checked_add(pos as u64)
+                .ok_or_else(|| Box::new(EarlyExt4IoError) as Box<dyn IoError>)?;
+            let sector = abs / VIRTIO_BLK_SECTOR_SIZE as u64;
+            let sector_off = (abs % VIRTIO_BLK_SECTOR_SIZE as u64) as usize;
+            let mut sector_buf = [0u8; VIRTIO_BLK_SECTOR_SIZE];
+            self.block
+                .read_sector_bytes(sector, &mut sector_buf)
+                .ok_or_else(|| Box::new(EarlyExt4IoError) as Box<dyn IoError>)?;
+            let n = (dst.len() - pos).min(VIRTIO_BLK_SECTOR_SIZE - sector_off);
+            dst[pos..pos + n].copy_from_slice(&sector_buf[sector_off..sector_off + n]);
+            pos += n;
+        }
+        Ok(())
     }
 }
 
