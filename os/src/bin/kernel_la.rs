@@ -14,10 +14,20 @@ use core::alloc::Layout;
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
+macro_rules! println {
+    ($fmt: literal $(, $($arg: tt)+)?) => {
+        $crate::arch::platform::console_write_fmt(format_args!(concat!($fmt, "\n") $(, $($arg)+)?))
+    };
+}
+
 #[path = "../mm/address.rs"]
 pub mod address;
+#[path = "../mm/frame_allocator.rs"]
+mod frame_allocator;
 #[path = "../mm/pte.rs"]
 pub mod pte;
+#[path = "../sync/up.rs"]
+mod sync;
 #[path = "../arch/mod.rs"]
 mod arch;
 #[path = "../timer.rs"]
@@ -25,11 +35,16 @@ mod timer;
 
 use address::{PhysAddr, PhysPageNum, VirtAddr};
 use arch::{context, paging, pci, platform, switch, trap, trap_context};
+use frame_allocator::{frame_alloc, init_frame_allocator};
 use pte::{PTEFlags, PageTableEntry};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
 const EARLY_HEAP_SIZE: usize = 128 * 1024;
+
+mod config {
+    pub use crate::arch::platform::MEMORY_END;
+}
 
 #[global_allocator]
 static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
@@ -66,6 +81,7 @@ pub extern "C" fn rust_main_la() -> ! {
     heap_smoke_test();
     report_platform_plan();
     report_frame_allocator_plan();
+    run_frame_allocator_probe();
     report_address_plan();
     report_pte_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
@@ -134,6 +150,27 @@ fn report_frame_allocator_plan() {
     platform::console_write_fmt(format_args!(
         "[kernel-la] frame allocator plan start={start:#x} end={end:#x} pages={pages} memory_end={:#x}\n",
         platform::MEMORY_END
+    ));
+}
+
+fn run_frame_allocator_probe() {
+    platform::console_write_str("[kernel-la] frame allocator init begin\n");
+    init_frame_allocator();
+    let Some(first_frame) = frame_alloc() else {
+        platform::console_write_str("[kernel-la] frame allocator probe alloc failed\n");
+        return;
+    };
+    let first_ppn = usize::from(first_frame.ppn);
+    drop(first_frame);
+    let Some(recycled_frame) = frame_alloc() else {
+        platform::console_write_str("[kernel-la] frame allocator probe recycled alloc failed\n");
+        return;
+    };
+    let recycled_ppn = usize::from(recycled_frame.ppn);
+    drop(recycled_frame);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] frame allocator probe first_ppn={first_ppn:#x} recycled_ppn={recycled_ppn:#x} recycled_match={}\n",
+        first_ppn == recycled_ppn
     ));
 }
 

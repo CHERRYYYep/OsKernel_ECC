@@ -142,8 +142,10 @@ MMIO ranges:          UART, PCI I/O, PCI ECAM, PCI MMIO window
 用于容纳 `ext4_view` 加载元数据和 early ELF 元数据探针；解释器 ELF 不再整文件读入 early heap。
 该路径会报告 `arch::platform::CLOCK_FREQ`、`MMIO` range 数量，以及以 linker `ekernel` 到
 `arch::platform::MEMORY_END` 计算出的通用 frame allocator 计划范围，作为后续接入
-`timer`、`MemorySet::new_kernel()` 和 `mm::init()` 的边界检查；当前仍不初始化通用 frame
-allocator，也尚未启用页表、TLB 管理或用户态。
+`timer`、`MemorySet::new_kernel()` 和 `mm::init()` 的边界检查。LoongArch64 early binary
+现在还会在 heap 初始化后初始化通用 frame allocator，并执行一次 frame 分配、释放、回收再分配
+探针，确认 `ekernel..MEMORY_END` 页帧范围和 `FrameTracker` 清零路径可用；当前仍不初始化
+`MemorySet`，也尚未把通用页表、TLB 管理或用户态调度接到正式内核路径。
 
 LoongArch64 paging 当前只建立准备边界，不启用硬件分页：
 
