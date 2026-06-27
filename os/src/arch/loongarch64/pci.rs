@@ -103,6 +103,7 @@ const ELF_PF_X: u32 = 1;
 const ELF_PF_W: u32 = 2;
 const ELF_PF_R: u32 = 4;
 const EARLY_ELF_LOAD_MAX: usize = 4;
+const EARLY_INTERP_LOAD_BASE: u64 = 0x4000_0000;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
@@ -501,7 +502,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} combined_plan={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -516,6 +517,11 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             probe.elf.max_load_end,
             ElfLoads(&probe.elf),
             ElfTls(probe.elf.tls),
+            ElfLoadPlan {
+                elf: &probe.elf,
+                load_bias: 0,
+                entry_bias: 0,
+            },
             InterpPath(probe.interp_path),
             probe.interp_len,
             probe.interp_elf.entry,
@@ -523,7 +529,13 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             probe.interp_elf.load_count,
             probe.interp_elf.max_load_end,
             ElfLoads(&probe.interp_elf),
-            ElfTls(probe.interp_elf.tls)
+            ElfTls(probe.interp_elf.tls),
+            ElfLoadPlan {
+                elf: &probe.interp_elf,
+                load_bias: EARLY_INTERP_LOAD_BASE,
+                entry_bias: EARLY_INTERP_LOAD_BASE,
+            },
+            ElfCombinedPlan(&probe)
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -665,6 +677,8 @@ struct EarlyExt4FileProbe {
 #[derive(Clone, Copy)]
 struct EarlyElfProbe {
     entry: u64,
+    ph_offset: u64,
+    ph_entry_size: u16,
     ph_count: u16,
     load_count: u16,
     max_load_end: u64,
@@ -763,7 +777,8 @@ where
     }
     let entry = read_le_u64_from_bytes(&header, ELF_ENTRY_OFFSET)?;
     let phoff = read_le_u64_from_bytes(&header, ELF_PHOFF_OFFSET)?;
-    let phentsize = read_le_u16_from_bytes(&header, ELF_PHENTSIZE_OFFSET)? as usize;
+    let ph_entry_size = read_le_u16_from_bytes(&header, ELF_PHENTSIZE_OFFSET)?;
+    let phentsize = ph_entry_size as usize;
     let ph_count = read_le_u16_from_bytes(&header, ELF_PHNUM_OFFSET)?;
     if phentsize < ELF_PHDR_SIZE || ph_count == 0 {
         return None;
@@ -820,6 +835,8 @@ where
     }
     Some(EarlyElfProbe {
         entry,
+        ph_offset: phoff,
+        ph_entry_size,
         ph_count,
         load_count,
         max_load_end,
@@ -1066,6 +1083,100 @@ impl core::fmt::Display for ElfTls {
             "vaddr={:#x},filesz={:#x},memsz={:#x},align={:#x}",
             tls.vaddr, tls.file_size, tls.mem_size, tls.align
         )
+    }
+}
+
+struct ElfLoadPlan<'a> {
+    elf: &'a EarlyElfProbe,
+    load_bias: u64,
+    entry_bias: u64,
+}
+
+struct ElfCombinedPlan<'a>(&'a EarlyExt4FileProbe);
+
+impl core::fmt::Display for ElfCombinedPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let app_plan = ElfLoadPlan {
+            elf: &self.0.elf,
+            load_bias: 0,
+            entry_bias: 0,
+        };
+        let Some(phdr) = app_plan.phdr_vaddr() else {
+            return f.write_str("unavailable");
+        };
+        let Some(entry) = self.0.interp_elf.entry.checked_add(EARLY_INTERP_LOAD_BASE) else {
+            return f.write_str("overflow");
+        };
+        let Some(interp_end) = self
+            .0
+            .interp_elf
+            .max_load_end
+            .checked_add(EARLY_INTERP_LOAD_BASE)
+        else {
+            return f.write_str("overflow");
+        };
+        let heap_bottom = self.0.elf.max_load_end.max(interp_end);
+        write!(
+            f,
+            "entry={:#x},at_entry={:#x},at_base={:#x},phdr={:#x},phent={},phnum={},heap={:#x}",
+            entry,
+            self.0.elf.entry,
+            EARLY_INTERP_LOAD_BASE,
+            phdr,
+            self.0.elf.ph_entry_size,
+            self.0.elf.ph_count,
+            heap_bottom
+        )
+    }
+}
+
+impl core::fmt::Display for ElfLoadPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(phdr) = self.phdr_vaddr() else {
+            return f.write_str("unavailable");
+        };
+        let Some(entry) = self.elf.entry.checked_add(self.entry_bias) else {
+            return f.write_str("overflow");
+        };
+        let Some(at_entry) = self.elf.entry.checked_add(self.load_bias) else {
+            return f.write_str("overflow");
+        };
+        let Some(heap_bottom) = self.elf.max_load_end.checked_add(self.load_bias) else {
+            return f.write_str("overflow");
+        };
+        write!(
+            f,
+            "entry={:#x},at_entry={:#x},at_base={:#x},phdr={:#x},phent={},phnum={},heap={:#x}",
+            entry,
+            at_entry,
+            self.load_bias,
+            phdr,
+            self.elf.ph_entry_size,
+            self.elf.ph_count,
+            heap_bottom
+        )
+    }
+}
+
+impl ElfLoadPlan<'_> {
+    fn phdr_vaddr(&self) -> Option<u64> {
+        let ph_offset = self.elf.ph_offset;
+        for load in self
+            .elf
+            .loads
+            .iter()
+            .take(usize::from(self.elf.load_count).min(EARLY_ELF_LOAD_MAX))
+        {
+            let file_end = load.offset.checked_add(load.file_size)?;
+            if ph_offset >= load.offset && ph_offset < file_end {
+                let offset_in_segment = ph_offset.checked_sub(load.offset)?;
+                return load
+                    .vaddr
+                    .checked_add(offset_in_segment)?
+                    .checked_add(self.load_bias);
+            }
+        }
+        None
     }
 }
 

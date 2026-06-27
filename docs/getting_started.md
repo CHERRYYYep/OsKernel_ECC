@@ -176,7 +176,7 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] virtio-blk status reset=0x00 features_ok=0x0b accepted_version1=true driver_ok=0x0f final_reset=0x00
 [kernel-la] virtio-blk read sector=2 used_id=0 used_len=513 req_status=0x00 ext4_magic=0xef53 first16=<bytes>
 [kernel-la] virtio-blk read /musl/basic/exit sector=5216376 used_id=0 used_len=513 req_status=0x00 elf_magic=true elf_machine=0x0102 loongarch=true
-[kernel-la] ext4 path read path=/musl/basic/exit len=60408 regular=true dir=false elf_magic=true elf_machine=0x0102 loongarch=true entry=0x1000 phnum=5 load_count=1 interp=/lib64/ld-linux-loongarch-lp64d.so.1 max_load_end=0x2818 loads=[#0:off=0x0,va=0x0,filesz=0x2818,memsz=0x2818,flags=rwx] tls=none interp_path=/musl/lib/libc.so interp_len=1021832 interp_entry=0x78af8 interp_phnum=6 interp_load_count=2 interp_max_load_end=0xb6ee0 interp_loads=[#0:off=0x0,va=0x0,filesz=0xae65c,memsz=0xae65c,flags=r-x;#1:off=0xafb88,va=0xb3b88,filesz=0x8a4,memsz=0x3358,flags=rw-] interp_tls=none
+[kernel-la] ext4 path read path=/musl/basic/exit len=60408 regular=true dir=false elf_magic=true elf_machine=0x0102 loongarch=true entry=0x1000 phnum=5 load_count=1 interp=/lib64/ld-linux-loongarch-lp64d.so.1 max_load_end=0x2818 loads=[#0:off=0x0,va=0x0,filesz=0x2818,memsz=0x2818,flags=rwx] tls=none load_plan=entry=0x1000,at_entry=0x1000,at_base=0x0,phdr=0x40,phent=56,phnum=5,heap=0x2818 interp_path=/musl/lib/libc.so interp_len=1021832 interp_entry=0x78af8 interp_phnum=6 interp_load_count=2 interp_max_load_end=0xb6ee0 interp_loads=[#0:off=0x0,va=0x0,filesz=0xae65c,memsz=0xae65c,flags=r-x;#1:off=0xafb88,va=0xb3b88,filesz=0x8a4,memsz=0x3358,flags=rw-] interp_tls=none interp_plan=entry=0x40078af8,at_entry=0x40078af8,at_base=0x40000000,phdr=0x40000040,phent=56,phnum=6,heap=0x400b6ee0 combined_plan=entry=0x40078af8,at_entry=0x1000,at_base=0x40000000,phdr=0x40,phent=56,phnum=5,heap=0x400b6ee0
 [kernel-la] scheduler probe complete trace=0x1234
 [kernel-la] timer ticks=<nonzero counter>
 [kernel-la] timer set next=<counter> delta=<delta>
@@ -194,6 +194,9 @@ magic 与 `e_machine=0x0102`。这部分已经使用 LoongArch early 只读 virt
 解析 entry、program header、`PT_INTERP` 和 load segment
 边界，同时记录每个 `PT_LOAD` 的 offset、virtual address、file/memory size、ELF flags 和
 `PT_TLS` 元数据。当前 musl interpreter 会映射到镜像内的 `/musl/lib/libc.so` 并解析其 ELF
-header 和 load segments。这仍只是过渡探针。探针结束后会把
+header 和 load segments。日志中的 `load_plan`、`interp_plan` 和 `combined_plan` 会报告
+后续用户 ELF 加载需要的入口、`AT_ENTRY`、`AT_BASE`、`AT_PHDR`、`AT_PHENT`、`AT_PHNUM`
+和 heap bottom，其中 `combined_plan` 对齐当前 `MemorySet::from_elf_with_interp` 的
+app/interpreter 组合语义。这仍只是过渡探针。探针结束后会把
 device status 复位回 0；尚未把 virtio-blk 接入通用块设备、VFS、用户 ELF 加载或通用 syscall
 dispatch，因此不会运行用户程序或进入 LTP。
