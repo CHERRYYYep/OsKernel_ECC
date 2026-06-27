@@ -1,11 +1,14 @@
 //! Early PCI discovery helpers for QEMU LoongArch64 `virt`.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::{paging, platform, trap_context};
+use crate::memory_set::MemorySet;
+use crate::memory_set_user::ElfInfo;
 
 /// PCI ECAM base reported by the QEMU `virt` device tree.
 pub const PCI_ECAM_BASE: usize = 0x2000_0000;
@@ -545,7 +548,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             MUSL_BASIC_EXIT_FIRST_SECTOR
         )),
     }
-    match exit_probe {
+    match exit_probe.as_ref() {
         Some(probe) => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} stack_image_plan={} stack_bytes_plan={} trap_context_plan={} layout_check={}\n",
             MUSL_BASIC_EXIT_PATH,
@@ -609,6 +612,9 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             "[kernel-la] ext4 path read path={} unavailable\n",
             MUSL_BASIC_EXIT_PATH
         )),
+    }
+    if let Some(probe) = exit_probe.as_ref() {
+        report_user_memory_set_probe(probe);
     }
 }
 
@@ -731,14 +737,15 @@ struct EarlyExt4Meta {
     is_dir: bool,
 }
 
-#[derive(Clone, Copy)]
 struct EarlyExt4FileProbe {
     meta: EarlyExt4Meta,
+    app_bytes: Vec<u8>,
     elf_machine: u16,
     first16: [u8; 16],
     elf: EarlyElfProbe,
     load_data: EarlyElfLoadDataProbe,
     interp_path: Option<EarlyInterpPath>,
+    interp_bytes: Vec<u8>,
     interp_len: u64,
     interp_elf: EarlyElfProbe,
     interp_load_data: EarlyElfLoadDataProbe,
@@ -858,6 +865,7 @@ impl EarlyInterpPath {
 fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> {
     let fs = Ext4::load(Box::new(EarlyExt4Reader { block })).ok()?;
     let metadata = fs.metadata(MUSL_BASIC_EXIT_PATH).ok()?;
+    let app_bytes = read_ext4_file(&fs, MUSL_BASIC_EXIT_PATH, metadata.len())?;
     let meta = EarlyExt4Meta {
         len: metadata.len(),
         is_regular: metadata.file_type().is_regular_file(),
@@ -878,19 +886,61 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     if !interp_metadata.file_type().is_regular_file() || interp_metadata.is_dir() {
         return None;
     }
+    let interp_bytes = read_ext4_file(&fs, interp_path.as_bytes(), interp_metadata.len())?;
     let interp_elf = probe_elf_path(&fs, interp_path.as_bytes())?;
     let interp_load_data = probe_elf_load_data(&fs, interp_path.as_bytes(), &interp_elf)?;
     Some(EarlyExt4FileProbe {
         meta,
+        app_bytes,
         elf_machine,
         first16,
         elf,
         load_data,
         interp_path: Some(interp_path),
+        interp_bytes,
         interp_len: interp_metadata.len(),
         interp_elf,
         interp_load_data,
     })
+}
+
+fn read_ext4_file<'p, P>(fs: &Ext4, path: P, len: u64) -> Option<Vec<u8>>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let len = usize::try_from(len).ok()?;
+    let mut bytes = alloc::vec![0u8; len];
+    fs.read_at(path, 0, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn report_user_memory_set_probe(probe: &EarlyExt4FileProbe) {
+    let (memory_set, ustack_base, elf_info) =
+        MemorySet::from_elf_with_interp(&probe.app_bytes, &probe.interp_bytes);
+    let token = memory_set.token();
+    let area_count = memory_set.areas.len();
+    let mapped = UserMemorySetMapped::new(&memory_set, ustack_base, elf_info);
+    let stack_matches = compute_stack_plan(probe)
+        .and_then(|stack| usize::try_from(stack.ustack_base).ok())
+        == Some(ustack_base);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] user memory set probe token={token:#x} areas={area_count} ustack_plan_base={ustack_base:#x} entry={:#x} at_entry={:#x} at_base={:#x} phdr={:#x} phent={} phnum={} heap_bottom={:#x} tls_vaddr={:#x} tls_filesz={:#x} tls_memsz={:#x} tls_align={:#x} tls_base={:#x} mapped={} stack_plan_matches={}\n",
+        elf_info.entry,
+        elf_info.at_entry,
+        elf_info.at_base,
+        elf_info.phdr,
+        elf_info.phent,
+        elf_info.phnum,
+        elf_info.heap_bottom,
+        elf_info.tls_vaddr,
+        elf_info.tls_filesz,
+        elf_info.tls_memsz,
+        elf_info.tls_align,
+        elf_info.tls_base,
+        mapped,
+        stack_matches
+    ));
+    drop(memory_set);
 }
 
 fn probe_elf_path<'p, P>(fs: &Ext4, path: P) -> Option<EarlyElfProbe>
@@ -1597,6 +1647,26 @@ struct ElfTrapContextPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
 
+struct UserMemorySetMapped<'a> {
+    memory_set: &'a MemorySet,
+    elf_info: ElfInfo,
+}
+
+impl<'a> UserMemorySetMapped<'a> {
+    fn new(memory_set: &'a MemorySet, _ustack_base: usize, elf_info: ElfInfo) -> Self {
+        Self {
+            memory_set,
+            elf_info,
+        }
+    }
+
+    fn is_mapped(&self, va: usize) -> bool {
+        self.memory_set
+            .translate(crate::address::VirtAddr::from(va).floor())
+            .is_some()
+    }
+}
+
 struct EarlyStackPlan {
     ustack_base: u64,
     ustack_top: u64,
@@ -1801,6 +1871,19 @@ impl core::fmt::Display for ElfLayoutCheck<'_> {
             check.pte_roundtrip,
             check.app_pages,
             check.interp_pages
+        )
+    }
+}
+
+impl core::fmt::Display for UserMemorySetMapped<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "entry={},at_entry={},at_base={},phdr={}",
+            self.is_mapped(self.elf_info.entry),
+            self.is_mapped(self.elf_info.at_entry),
+            self.elf_info.at_base != 0 && self.is_mapped(self.elf_info.at_base),
+            self.is_mapped(self.elf_info.phdr)
         )
     }
 }

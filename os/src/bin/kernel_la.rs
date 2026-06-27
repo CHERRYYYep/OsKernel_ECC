@@ -39,6 +39,8 @@ mod config;
 mod frame_allocator;
 #[path = "../mm/memory_set.rs"]
 mod memory_set;
+#[path = "../mm/memory_set_user.rs"]
+mod memory_set_user;
 #[path = "../mm/page_table.rs"]
 mod page_table;
 #[path = "../mm/pte.rs"]
@@ -57,7 +59,7 @@ use pte::{PTEFlags, PageTableEntry};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
-const EARLY_HEAP_SIZE: usize = 128 * 1024;
+const EARLY_HEAP_SIZE: usize = 4 * 1024 * 1024;
 
 #[global_allocator]
 static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();

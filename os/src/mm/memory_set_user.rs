@@ -1,16 +1,25 @@
 //! User address-space construction and mutation helpers for [`MemorySet`].
 
-use super::{
-    frame_alloc, FrameTracker, MapPermission, MemorySet, PTEFlags, PageTable, VPNRange, VirtAddr,
-    VirtPageNum,
-};
+#[cfg(not(target_arch = "loongarch64"))]
+use super::frame_alloc;
+#[cfg(not(target_arch = "loongarch64"))]
+use super::PageTable;
+use super::{MemorySet, VirtAddr, VirtPageNum};
+#[cfg(not(target_arch = "loongarch64"))]
+use super::VPNRange;
+use super::memory_set::{MapArea, MapPermission, MapType};
+#[cfg(not(target_arch = "loongarch64"))]
 use crate::arch::paging;
 use crate::config::PAGE_SIZE;
-use crate::mm::memory_set::{MapArea, MapType};
+#[cfg(not(target_arch = "loongarch64"))]
 use alloc::collections::BTreeMap;
+#[cfg(not(target_arch = "loongarch64"))]
 use alloc::sync::Arc;
+#[cfg(not(target_arch = "loongarch64"))]
+use super::{FrameTracker, PTEFlags};
 
 impl MapArea {
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn new_with_shared(
         start_va: VirtAddr,
         end_va: VirtAddr,
@@ -23,6 +32,7 @@ impl MapArea {
         area
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn from_another(another: &Self) -> Self {
         Self {
             vpn_range: VPNRange::new(another.vpn_range.get_start(), another.vpn_range.get_end()),
@@ -33,10 +43,12 @@ impl MapArea {
         }
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn contains(&self, vpn: VirtPageNum) -> bool {
         self.vpn_range.get_start() <= vpn && vpn < self.vpn_range.get_end()
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn unmap_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {
         if self.map_type == MapType::Framed {
             self.data_frames.remove(&vpn);
@@ -44,12 +56,14 @@ impl MapArea {
         page_table.unmap(vpn);
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn unmap(&mut self, page_table: &mut PageTable) {
         for vpn in self.vpn_range {
             self.unmap_one(page_table, vpn);
         }
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn shrink_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) {
         let start = self.vpn_range.get_start();
         let end = self.vpn_range.get_end();
@@ -63,6 +77,7 @@ impl MapArea {
         self.vpn_range = VPNRange::new(self.vpn_range.get_start(), new_end);
     }
 
+    #[cfg(not(target_arch = "loongarch64"))]
     pub(super) fn append_to(&mut self, page_table: &mut PageTable, new_end: VirtPageNum) {
         for vpn in VPNRange::new(self.vpn_range.get_end(), new_end) {
             self.map_one(page_table, vpn)
@@ -116,6 +131,7 @@ impl MemorySet {
 
     /// Insert an mmap area while tolerating pages already mapped by earlier
     /// dynamic-loader mappings.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn insert_mmap_area(
         &mut self,
         start_va: VirtAddr,
@@ -126,6 +142,7 @@ impl MemorySet {
     }
 
     /// Insert an anonymous user area without allocating physical pages.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn insert_lazy_mmap_area(
         &mut self,
         start_va: VirtAddr,
@@ -137,6 +154,7 @@ impl MemorySet {
     }
 
     /// Insert an mmap area and optionally keep its frames shared across fork.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn insert_mmap_area_with_shared(
         &mut self,
         start_va: VirtAddr,
@@ -183,6 +201,7 @@ impl MemorySet {
     }
 
     /// Add permissions to already mapped user pages in a virtual range.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn add_permissions(
         &mut self,
         start_va: VirtAddr,
@@ -206,6 +225,7 @@ impl MemorySet {
     }
 
     /// Allocate one page for an anonymous mmap area after a user page fault.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn handle_lazy_page_fault(
         &mut self,
         fault_va: VirtAddr,
@@ -243,6 +263,7 @@ impl MemorySet {
     }
 
     /// Insert a user mmap area backed by pre-existing shared physical frames.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn insert_shared_frames_area(
         &mut self,
         start_va: VirtAddr,
@@ -275,6 +296,7 @@ impl MemorySet {
     }
 
     /// remove a area
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn remove_area_with_start_vpn(&mut self, start_vpn: VirtPageNum) {
         if let Some((idx, area)) = self
             .areas
@@ -360,6 +382,7 @@ impl MemorySet {
 
     /// Include sections in elf and trampoline and TrapContext and user stack,
     /// also returns user_sp_base and entry point.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn from_elf(elf_data: &[u8]) -> (Self, usize, ElfInfo) {
         let mut memory_set = Self::new_bare();
         memory_set.map_trampoline();
@@ -487,6 +510,7 @@ impl MemorySet {
     }
 
     /// Create a new address space by copy code&data from a exited process's address space.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn from_existed_user(user_space: &Self) -> Self {
         let mut memory_set = Self::new_bare();
         memory_set.map_trampoline();
@@ -527,11 +551,13 @@ impl MemorySet {
     }
 
     /// Change page table by writing satp CSR Register.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn activate(&self) {
         paging::activate_token(self.page_table.token());
     }
 
     /// Return whether any existing user area overlaps the virtual range.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn range_overlaps(&self, start_va: VirtAddr, end_va: VirtAddr) -> bool {
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
@@ -543,6 +569,7 @@ impl MemorySet {
     }
 
     /// Remove user mappings that overlap the virtual range.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn remove_overlapping_area(&mut self, start_va: VirtAddr, end_va: VirtAddr) {
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
@@ -599,12 +626,14 @@ impl MemorySet {
     }
 
     ///Remove all `MapArea`
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn recycle_data_pages(&mut self) {
         self.areas.clear();
     }
 
     /// shrink the area to new_end
     #[allow(unused)]
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
         if let Some(area) = self
             .areas
@@ -620,6 +649,7 @@ impl MemorySet {
 
     /// append the area to new_end
     #[allow(unused)]
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn append_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
         if let Some(area) = self
             .areas
@@ -634,6 +664,7 @@ impl MemorySet {
     }
 
     /// Extend a framed area without allocating pages immediately.
+    #[cfg(not(target_arch = "loongarch64"))]
     pub fn append_lazy_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
         if let Some(area) = self
             .areas
