@@ -190,7 +190,12 @@ LoongArch64 当前只有最小 early trap 框架：
 2. `os/src/arch/loongarch64/trap.S` 读取 `ESTAT`、`ERA` 和 `BADV` 后调用 Rust handler。
 3. Rust handler 通过 early UART 打印 `ESTAT` 的 `ecode`/`esubcode`、`ERA`、`BADV`、`EENTRY`、
    `PRMD`、`BADI`、`PGD`、`ASID` 和 TLB 相关 CSR，然后 halt。
-4. 阶段 11 只通过主动 `break` 验证 trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
+4. `os/src/arch/loongarch64/trap_context.rs` 已定义独立的 `TrapContext`，保存 `$r0..$r31`、
+   `CSR.ERA`、`CSR.PRMD`、kernel token、kernel stack 和 trap handler 地址；启动日志会报告结构大小、
+   关键字段偏移和 syscall ABI 寄存器。
+5. LoongArch Linux syscall ABI 当前记录为 `$a7`/`$r11` 传 syscall number，`$a0..$a5`/`$r4..$r9`
+   传参数，`$a0`/`$r4` 返回结果。该 ABI 边界尚未接入通用 syscall dispatch。
+6. 当前仍只通过主动 `break` 验证 fatal trap 入口，不支持用户态 syscall、trap return、定时器中断或可恢复异常。
 
 LoongArch64 context switch 当前只有链接级骨架：
 

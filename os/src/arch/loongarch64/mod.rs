@@ -8,3 +8,4 @@ pub mod context;
 pub mod paging;
 pub mod switch;
 pub mod trap;
+pub mod trap_context;
