@@ -788,6 +788,7 @@ struct EarlyElfLoadDataProbe {
     samples: [EarlyElfLoadSample; EARLY_ELF_LOAD_MAX],
     digests: [u64; EARLY_ELF_LOAD_MAX],
     page_images: [EarlyElfPageImageProbe; EARLY_ELF_LOAD_MAX],
+    tail_page_images: [EarlyElfPageImageProbe; EARLY_ELF_LOAD_MAX],
 }
 
 #[derive(Clone, Copy)]
@@ -991,6 +992,7 @@ where
     let mut samples = [EarlyElfLoadSample::empty(); EARLY_ELF_LOAD_MAX];
     let mut digests = [0u64; EARLY_ELF_LOAD_MAX];
     let mut page_images = [EarlyElfPageImageProbe::empty(); EARLY_ELF_LOAD_MAX];
+    let mut tail_page_images = [EarlyElfPageImageProbe::empty(); EARLY_ELF_LOAD_MAX];
     let mut verify_buf = [0u8; EARLY_ELF_LOAD_VERIFY_CHUNK];
     let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
     for (index, load) in elf.loads.iter().take(visible_count).enumerate() {
@@ -1012,6 +1014,7 @@ where
             samples[index] = sample;
         }
         page_images[index] = probe_elf_first_page_image(fs, path, load)?;
+        tail_page_images[index] = probe_elf_tail_page_image(fs, path, load)?;
         let mut digest = EARLY_ELF_LOAD_DIGEST_OFFSET;
         let mut remaining = load.file_size;
         let mut offset = load.offset;
@@ -1042,6 +1045,7 @@ where
         samples,
         digests,
         page_images,
+        tail_page_images,
     })
 }
 
@@ -1053,28 +1057,56 @@ fn probe_elf_first_page_image<'p, P>(
 where
     P: Copy + TryInto<ext4_view::Path<'p>>,
 {
-    let vaddr = load.vaddr;
-    let file_end = vaddr.checked_add(load.file_size)?;
-    let mem_end = vaddr.checked_add(load.mem_size)?;
-    if mem_end < file_end {
+    probe_elf_page_image(fs, path, load, align_down(load.vaddr, EARLY_USER_PAGE_SIZE))
+}
+
+fn probe_elf_tail_page_image<'p, P>(
+    fs: &Ext4,
+    path: P,
+    load: &EarlyElfLoad,
+) -> Option<EarlyElfPageImageProbe>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let mem_end = load.vaddr.checked_add(load.mem_size)?;
+    let last_byte = mem_end.checked_sub(1)?;
+    probe_elf_page_image(fs, path, load, align_down(last_byte, EARLY_USER_PAGE_SIZE))
+}
+
+fn probe_elf_page_image<'p, P>(
+    fs: &Ext4,
+    path: P,
+    load: &EarlyElfLoad,
+    map_start: u64,
+) -> Option<EarlyElfPageImageProbe>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let file_end = load.vaddr.checked_add(load.file_size)?;
+    let mem_end = load.vaddr.checked_add(load.mem_size)?;
+    if load.mem_size == 0 || mem_end < file_end {
         return None;
     }
-    let map_start = align_down(vaddr, EARLY_USER_PAGE_SIZE);
-    let copy_offset = vaddr.checked_sub(map_start)?;
-    let page_file_end = file_end.min(map_start.checked_add(EARLY_USER_PAGE_SIZE)?);
-    let copy_len = page_file_end.checked_sub(vaddr)?;
-    let zero_start = page_file_end;
-    let zero_len = mem_end
-        .min(map_start.checked_add(EARLY_USER_PAGE_SIZE)?)
-        .saturating_sub(zero_start);
+    let page_end = map_start.checked_add(EARLY_USER_PAGE_SIZE)?;
+    let copy_start = load.vaddr.max(map_start);
+    let copy_end = file_end.min(page_end);
+    let copy_len = copy_end.saturating_sub(copy_start);
+    let copy_offset = copy_start.checked_sub(map_start)?;
+    let zero_start = file_end.max(map_start);
+    let zero_end = mem_end.min(page_end);
+    let zero_len = zero_end.saturating_sub(zero_start);
     let page = early_user_page_bytes_mut();
     page.fill(0);
     let copy_len_usize = usize::try_from(copy_len).ok()?;
     let copy_offset_usize = usize::try_from(copy_offset).ok()?;
+    let mut file_offset = 0;
     if copy_len_usize != 0 {
+        file_offset = load
+            .offset
+            .checked_add(copy_start.checked_sub(load.vaddr)?)?;
         fs.read_at(
             path,
-            load.offset,
+            file_offset,
             page.get_mut(copy_offset_usize..copy_offset_usize.checked_add(copy_len_usize)?)?,
         )
         .ok()?;
@@ -1094,12 +1126,11 @@ where
     let copied_ok = if copy_len_usize == 0 {
         true
     } else {
-        let mut expected = [0u8; EARLY_ELF_LOAD_SAMPLE_SIZE];
-        let expected_len = copy_len_usize.min(EARLY_ELF_LOAD_SAMPLE_SIZE);
-        fs.read_at(path, load.offset, &mut expected[..expected_len])
+        let mut expected = [0u8; EARLY_USER_PAGE_SIZE as usize];
+        fs.read_at(path, file_offset, &mut expected[..copy_len_usize])
             .ok()?;
-        page.get(copy_offset_usize..copy_offset_usize.checked_add(expected_len)?)?
-            == &expected[..expected_len]
+        page.get(copy_offset_usize..copy_offset_usize.checked_add(copy_len_usize)?)?
+            == &expected[..copy_len_usize]
     };
     let zero_ok = if zero_len == 0 {
         true
@@ -1417,26 +1448,37 @@ impl core::fmt::Display for ElfLoadData<'_> {
                 self.0.load_count - EARLY_ELF_LOAD_MAX as u16
             )?;
         }
-        f.write_str("],page_images=[")?;
-        for (index, image) in self.0.page_images.iter().take(visible_count).enumerate() {
-            if index != 0 {
-                f.write_str(";")?;
-            }
-            write!(
-                f,
-                "#{index}:map={:#x},copy_off={:#x},copy={:#x},zero={:#x}+{:#x},digest={:#x},sample=",
-                image.map_start,
-                image.copy_offset,
-                image.copy_len,
-                image.zero_start,
-                image.zero_len,
-                image.digest
-            )?;
-            write_sample(f, &image.sample.bytes[..image.sample.len])?;
-            write!(f, ",copied={},zero={}", image.copied_ok, image.zero_ok)?;
-        }
-        f.write_str("]")
+        f.write_str("],page_images=")?;
+        write_page_image_list(f, &self.0.page_images, visible_count)?;
+        f.write_str(",tail_page_images=")?;
+        write_page_image_list(f, &self.0.tail_page_images, visible_count)
     }
+}
+
+fn write_page_image_list(
+    f: &mut core::fmt::Formatter<'_>,
+    images: &[EarlyElfPageImageProbe; EARLY_ELF_LOAD_MAX],
+    visible_count: usize,
+) -> core::fmt::Result {
+    f.write_str("[")?;
+    for (index, image) in images.iter().take(visible_count).enumerate() {
+        if index != 0 {
+            f.write_str(";")?;
+        }
+        write!(
+            f,
+            "#{index}:map={:#x},copy_off={:#x},copy={:#x},zero={:#x}+{:#x},digest={:#x},sample=",
+            image.map_start,
+            image.copy_offset,
+            image.copy_len,
+            image.zero_start,
+            image.zero_len,
+            image.digest
+        )?;
+        write_sample(f, &image.sample.bytes[..image.sample.len])?;
+        write!(f, ",copied={},zero={}", image.copied_ok, image.zero_ok)?;
+    }
+    f.write_str("]")
 }
 
 struct ElfLoadPages<'a> {
@@ -2417,10 +2459,17 @@ fn load_pte_roundtrip_ok(elf: &EarlyElfProbe, load_bias: u64) -> Option<bool> {
 
 fn load_page_images_ok(data: &EarlyElfLoadDataProbe) -> bool {
     let visible_count = usize::from(data.load_count).min(EARLY_ELF_LOAD_MAX);
-    data.page_images
+    let first_pages_ok = data
+        .page_images
         .iter()
         .take(visible_count)
-        .all(|image| image.copied_ok && image.zero_ok)
+        .all(|image| image.copied_ok && image.zero_ok);
+    let tail_pages_ok = data
+        .tail_page_images
+        .iter()
+        .take(visible_count)
+        .all(|image| image.copied_ok && image.zero_ok);
+    first_pages_ok && tail_pages_ok
 }
 
 fn addr_in_range(addr: u64, range: (u64, u64)) -> bool {
