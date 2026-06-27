@@ -52,12 +52,15 @@ DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry 
 长度为 60408、普通文件且不是目录，读取内容的 ELF magic 和 `e_machine=0x0102` 也与 LoongArch64
 匹配。该探针还会通过本地 `ext4_view::Ext4::read_at` 仅读取 ELF header、program header table
 和 `PT_INTERP` 字节，解析入口地址、program header 数量、`PT_LOAD` 数量、解释器路径和
-load segment 最大结束地址，当前 `/musl/basic/exit` 观察到
+load segment 最大结束地址，并记录每个 `PT_LOAD` 的 file offset、virtual address、file size、
+memory size、ELF flags 以及 `PT_TLS` 元数据。当前 `/musl/basic/exit` 观察到
 `entry=0x1000`、`phnum=5`、`load_count=1`、`interp=/lib64/ld-linux-loongarch-lp64d.so.1`
 和 `max_load_end=0x2818`。镜像中没有 `/musl/lib/ld-linux-loongarch-lp64d.so.1`，与 RISC-V
 路径相同，LoongArch early 探针会把该 musl interpreter 映射到 `/musl/lib/libc.so`，并观察到
 `interp_len=1021832`、`interp_entry=0x78af8`、`interp_phnum=6`、`interp_load_count=2`
-和 `interp_max_load_end=0xb6ee0`。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
+和 `interp_max_load_end=0xb6ee0`；当前 app 的 load segment 为 offset `0x0`、virtual address
+`0x0`、file/memory size `0x2818`、flags `rwx`，interpreter 的两个 load segment 分别为
+`r-x` 和 `rw-`。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间

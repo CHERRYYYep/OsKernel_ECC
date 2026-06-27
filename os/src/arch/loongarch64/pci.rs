@@ -92,10 +92,17 @@ const ELF_PHDR_SIZE: usize = 56;
 const ELF_PHDR_TYPE_OFFSET: usize = 0x00;
 const ELF_PHDR_OFFSET_OFFSET: usize = 0x08;
 const ELF_PHDR_VADDR_OFFSET: usize = 0x10;
+const ELF_PHDR_FLAGS_OFFSET: usize = 0x04;
 const ELF_PHDR_FILESZ_OFFSET: usize = 0x20;
 const ELF_PHDR_MEMSZ_OFFSET: usize = 0x28;
+const ELF_PHDR_ALIGN_OFFSET: usize = 0x30;
 const ELF_PT_LOAD: u32 = 1;
 const ELF_PT_INTERP: u32 = 3;
+const ELF_PT_TLS: u32 = 7;
+const ELF_PF_X: u32 = 1;
+const ELF_PF_W: u32 = 2;
+const ELF_PF_R: u32 = 4;
+const EARLY_ELF_LOAD_MAX: usize = 4;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
@@ -494,7 +501,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -507,12 +514,16 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             probe.elf.load_count,
             InterpPath(probe.elf.interp),
             probe.elf.max_load_end,
+            ElfLoads(&probe.elf),
+            ElfTls(probe.elf.tls),
             InterpPath(probe.interp_path),
             probe.interp_len,
             probe.interp_elf.entry,
             probe.interp_elf.ph_count,
             probe.interp_elf.load_count,
-            probe.interp_elf.max_load_end
+            probe.interp_elf.max_load_end,
+            ElfLoads(&probe.interp_elf),
+            ElfTls(probe.interp_elf.tls)
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -658,6 +669,37 @@ struct EarlyElfProbe {
     load_count: u16,
     max_load_end: u64,
     interp: Option<EarlyInterpPath>,
+    loads: [EarlyElfLoad; EARLY_ELF_LOAD_MAX],
+    tls: Option<EarlyElfTls>,
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfLoad {
+    offset: u64,
+    vaddr: u64,
+    file_size: u64,
+    mem_size: u64,
+    flags: u32,
+}
+
+impl EarlyElfLoad {
+    const fn empty() -> Self {
+        Self {
+            offset: 0,
+            vaddr: 0,
+            file_size: 0,
+            mem_size: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfTls {
+    vaddr: u64,
+    file_size: u64,
+    mem_size: u64,
+    align: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -732,14 +774,25 @@ where
     let mut load_count = 0u16;
     let mut max_load_end = 0u64;
     let mut interp = None;
+    let mut loads = [EarlyElfLoad::empty(); EARLY_ELF_LOAD_MAX];
+    let mut tls = None;
     for index in 0..ph_count as usize {
         let start = index.checked_mul(phentsize)?;
         let ph = phdrs.get(start..start.checked_add(ELF_PHDR_SIZE)?)?;
         match read_le_u32_from_bytes(ph, ELF_PHDR_TYPE_OFFSET)? {
             ELF_PT_LOAD => {
-                load_count = load_count.saturating_add(1);
-                let end = read_le_u64_from_bytes(ph, ELF_PHDR_VADDR_OFFSET)?
-                    .checked_add(read_le_u64_from_bytes(ph, ELF_PHDR_MEMSZ_OFFSET)?)?;
+                let load = EarlyElfLoad {
+                    offset: read_le_u64_from_bytes(ph, ELF_PHDR_OFFSET_OFFSET)?,
+                    vaddr: read_le_u64_from_bytes(ph, ELF_PHDR_VADDR_OFFSET)?,
+                    file_size: read_le_u64_from_bytes(ph, ELF_PHDR_FILESZ_OFFSET)?,
+                    mem_size: read_le_u64_from_bytes(ph, ELF_PHDR_MEMSZ_OFFSET)?,
+                    flags: read_le_u32_from_bytes(ph, ELF_PHDR_FLAGS_OFFSET)?,
+                };
+                if usize::from(load_count) < EARLY_ELF_LOAD_MAX {
+                    loads[usize::from(load_count)] = load;
+                }
+                load_count = load_count.checked_add(1)?;
+                let end = load.vaddr.checked_add(load.mem_size)?;
                 max_load_end = max_load_end.max(end);
             }
             ELF_PT_INTERP => {
@@ -754,6 +807,14 @@ where
                     .ok()?;
                 interp = Some(read_interp_path(&bytes[..interp_len])?);
             }
+            ELF_PT_TLS => {
+                tls = Some(EarlyElfTls {
+                    vaddr: read_le_u64_from_bytes(ph, ELF_PHDR_VADDR_OFFSET)?,
+                    file_size: read_le_u64_from_bytes(ph, ELF_PHDR_FILESZ_OFFSET)?,
+                    mem_size: read_le_u64_from_bytes(ph, ELF_PHDR_MEMSZ_OFFSET)?,
+                    align: read_le_u64_from_bytes(ph, ELF_PHDR_ALIGN_OFFSET)?,
+                });
+            }
             _ => {}
         }
     }
@@ -763,6 +824,8 @@ where
         load_count,
         max_load_end,
         interp,
+        loads,
+        tls,
     })
 }
 
@@ -946,6 +1009,63 @@ impl core::fmt::Display for InterpPath {
             f.write_str(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"))?;
         }
         Ok(())
+    }
+}
+
+struct ElfLoads<'a>(&'a EarlyElfProbe);
+
+impl core::fmt::Display for ElfLoads<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("[")?;
+        let visible_count = usize::from(self.0.load_count).min(EARLY_ELF_LOAD_MAX);
+        for (index, load) in self.0.loads.iter().take(visible_count).enumerate() {
+            if index != 0 {
+                f.write_str(";")?;
+            }
+            write!(
+                f,
+                "#{index}:off={:#x},va={:#x},filesz={:#x},memsz={:#x},flags={}",
+                load.offset,
+                load.vaddr,
+                load.file_size,
+                load.mem_size,
+                ElfFlags(load.flags)
+            )?;
+        }
+        if usize::from(self.0.load_count) > EARLY_ELF_LOAD_MAX {
+            write!(
+                f,
+                ";truncated={}",
+                self.0.load_count - EARLY_ELF_LOAD_MAX as u16
+            )?;
+        }
+        f.write_str("]")
+    }
+}
+
+struct ElfFlags(u32);
+
+impl core::fmt::Display for ElfFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let read = if self.0 & ELF_PF_R != 0 { "r" } else { "-" };
+        let write = if self.0 & ELF_PF_W != 0 { "w" } else { "-" };
+        let exec = if self.0 & ELF_PF_X != 0 { "x" } else { "-" };
+        write!(f, "{read}{write}{exec}")
+    }
+}
+
+struct ElfTls(Option<EarlyElfTls>);
+
+impl core::fmt::Display for ElfTls {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(tls) = self.0 else {
+            return f.write_str("none");
+        };
+        write!(
+            f,
+            "vaddr={:#x},filesz={:#x},memsz={:#x},align={:#x}",
+            tls.vaddr, tls.file_size, tls.mem_size, tls.align
+        )
     }
 }
 
