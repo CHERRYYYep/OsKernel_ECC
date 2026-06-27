@@ -176,7 +176,7 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] virtio-blk status reset=0x00 features_ok=0x0b accepted_version1=true driver_ok=0x0f final_reset=0x00
 [kernel-la] virtio-blk read sector=2 used_id=0 used_len=513 req_status=0x00 ext4_magic=0xef53 first16=<bytes>
 [kernel-la] virtio-blk read /musl/basic/exit sector=5216376 used_id=0 used_len=513 req_status=0x00 elf_magic=true elf_machine=0x0102 loongarch=true
-[kernel-la] ext4 path read path=/musl/basic/exit len=60408 regular=true dir=false elf_magic=true elf_machine=0x0102 loongarch=true
+[kernel-la] ext4 path read path=/musl/basic/exit len=60408 regular=true dir=false elf_magic=true elf_machine=0x0102 loongarch=true entry=0x1000 phnum=5 load_count=1 interp=/lib64/ld-linux-loongarch-lp64d.so.1 max_load_end=0x2818
 [kernel-la] scheduler probe complete trace=0x1234
 [kernel-la] timer ticks=<nonzero counter>
 [kernel-la] timer set next=<counter> delta=<delta>
@@ -190,6 +190,7 @@ timeout 8s qemu-system-loongarch64 \
 LoongArch64 PIE ELF，early 探针还会按该文件当前 ext4 extent 读取首个 sector 并检查 ELF
 magic 与 `e_machine=0x0102`。这部分已经使用 LoongArch early 只读 virtio-blk 设备上下文，
 能在同一队列上连续发起同步 sector read，并通过 `ext4_view` 按路径读取 `/musl/basic/exit`
-来验证文件长度、类型和 ELF 头。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，这仍只是
-小文件过渡探针。探针结束后会把 device status 复位回 0；尚未把 virtio-blk 接入通用块设备、
-VFS、用户 ELF 加载或通用 syscall dispatch，因此不会运行用户程序或进入 LTP。
+来验证文件长度、类型和 ELF 头，并解析 entry、program header、`PT_INTERP` 和 load segment
+边界。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，这仍只是小文件过渡探针。探针结束后会把
+device status 复位回 0；尚未把 virtio-blk 接入通用块设备、VFS、用户 ELF 加载或通用 syscall
+dispatch，因此不会运行用户程序或进入 LTP。

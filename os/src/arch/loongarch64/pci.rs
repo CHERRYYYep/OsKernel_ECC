@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
+use xmas_elf::ElfFile;
 
 use super::platform;
 
@@ -80,6 +81,7 @@ const MUSL_BASIC_EXIT_FIRST_SECTOR: u64 = MUSL_BASIC_EXIT_FIRST_EXT4_BLOCK * EXT
 const MUSL_BASIC_EXIT_PATH: &str = "/musl/basic/exit";
 const ELF_MACHINE_LOONGARCH: u16 = 0x0102;
 const ELF_MACHINE_OFFSET: usize = 0x12;
+const EARLY_INTERP_PATH_MAX: usize = 128;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const EARLY_VIRTQ_SIZE: u16 = 8;
@@ -472,14 +474,19 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
             probe.meta.is_dir,
             ElfMagic(probe.first16),
             probe.elf_machine,
-            probe.elf_machine == ELF_MACHINE_LOONGARCH
+            probe.elf_machine == ELF_MACHINE_LOONGARCH,
+            probe.elf.entry,
+            probe.elf.ph_count,
+            probe.elf.load_count,
+            InterpPath(probe.elf.interp),
+            probe.elf.max_load_end
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -612,6 +619,22 @@ struct EarlyExt4FileProbe {
     meta: EarlyExt4Meta,
     elf_machine: u16,
     first16: [u8; 16],
+    elf: EarlyElfProbe,
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfProbe {
+    entry: u64,
+    ph_count: u16,
+    load_count: u16,
+    max_load_end: u64,
+    interp: Option<EarlyInterpPath>,
+}
+
+#[derive(Clone, Copy)]
+struct EarlyInterpPath {
+    bytes: [u8; EARLY_INTERP_PATH_MAX],
+    len: usize,
 }
 
 fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> {
@@ -632,11 +655,66 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     let mut first16 = [0u8; 16];
     first16.copy_from_slice(&file[..16]);
     let elf_machine = read_le_u16_from_bytes(&file, ELF_MACHINE_OFFSET)?;
+    let elf = probe_elf(&file)?;
     Some(EarlyExt4FileProbe {
         meta,
         elf_machine,
         first16,
+        elf,
     })
+}
+
+fn probe_elf(file: &[u8]) -> Option<EarlyElfProbe> {
+    let elf = ElfFile::new(file).ok()?;
+    if elf.header.pt1.magic != [0x7f, b'E', b'L', b'F'] {
+        return None;
+    }
+    if read_le_u16_from_bytes(file, ELF_MACHINE_OFFSET)? != ELF_MACHINE_LOONGARCH {
+        return None;
+    }
+    let ph_count = elf.header.pt2.ph_count();
+    let mut load_count = 0u16;
+    let mut max_load_end = 0u64;
+    let mut interp = None;
+    for index in 0..ph_count {
+        let ph = elf.program_header(index).ok()?;
+        match ph.get_type().ok()? {
+            xmas_elf::program::Type::Load => {
+                load_count = load_count.saturating_add(1);
+                let end = ph.virtual_addr().checked_add(ph.mem_size())?;
+                max_load_end = max_load_end.max(end);
+            }
+            xmas_elf::program::Type::Interp => {
+                let start = ph.offset() as usize;
+                let end = start.checked_add(ph.file_size() as usize)?;
+                interp = Some(read_interp_path(file.get(start..end)?)?);
+            }
+            _ => {}
+        }
+    }
+    Some(EarlyElfProbe {
+        entry: elf.header.pt2.entry_point(),
+        ph_count,
+        load_count,
+        max_load_end,
+        interp,
+    })
+}
+
+fn read_interp_path(bytes: &[u8]) -> Option<EarlyInterpPath> {
+    let len = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    if len == 0 || len > EARLY_INTERP_PATH_MAX {
+        return None;
+    }
+    let mut out = EarlyInterpPath {
+        bytes: [0; EARLY_INTERP_PATH_MAX],
+        len,
+    };
+    out.bytes[..len].copy_from_slice(&bytes[..len]);
+    Some(out)
 }
 
 #[derive(Debug)]
@@ -746,6 +824,20 @@ impl core::fmt::Display for ElfMagic {
         } else {
             f.write_str("false")
         }
+    }
+}
+
+struct InterpPath(Option<EarlyInterpPath>);
+
+impl core::fmt::Display for InterpPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(path) = self.0 else {
+            return f.write_str("none");
+        };
+        for byte in path.bytes.iter().take(path.len) {
+            f.write_str(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"))?;
+        }
+        Ok(())
     }
 }
 

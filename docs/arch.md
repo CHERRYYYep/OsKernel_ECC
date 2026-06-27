@@ -50,9 +50,12 @@ DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry 
 首个 sector，验证 ELF magic 和 `e_machine=0x0102`。在此基础上，early virtio-blk 上下文
 已经实现 `ext4_view::Ext4Read`，可通过 ext4 路径读取 `/musl/basic/exit`，并在当前镜像中观察到
 长度为 60408、普通文件且不是目录，读取内容的 ELF magic 和 `e_machine=0x0102` 也与 LoongArch64
-匹配。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，该探针当前只用于小文件 ELF 头验证；
-固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是 LoongArch early
-静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
+匹配。该探针还会用 `xmas_elf` 解析入口地址、program header 数量、`PT_LOAD` 数量、
+`PT_INTERP` 路径和 load segment 最大结束地址，当前 `/musl/basic/exit` 观察到
+`entry=0x1000`、`phnum=5`、`load_count=1`、`interp=/lib64/ld-linux-loongarch-lp64d.so.1`
+和 `max_load_end=0x2818`。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，该探针当前只用于
+小文件 ELF 解析验证；固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer
+仍是 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间
 
