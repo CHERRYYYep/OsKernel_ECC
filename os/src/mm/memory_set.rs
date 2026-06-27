@@ -78,6 +78,18 @@ impl MemorySet {
         let mut memory_set = Self::new_bare();
         // map trampoline
         memory_set.map_trampoline();
+        memory_set.map_kernel_linear_sections();
+        memory_set.map_mmio_ranges();
+        memory_set
+    }
+
+    /// Map kernel executable/data/RAM ranges into this address space without user permission.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn map_kernel_linear_for_probe(&mut self) {
+        self.map_kernel_linear_sections();
+    }
+
+    fn map_kernel_linear_sections(&mut self) {
         // map kernel sections
         let stext = stext as *const () as usize;
         let etext = etext as *const () as usize;
@@ -93,7 +105,7 @@ impl MemorySet {
         info!(".data [{:#x}, {:#x})", sdata, edata);
         info!(".bss [{:#x}, {:#x})", sbss_with_stack, ebss);
         info!("mapping .text section");
-        memory_set.push(
+        self.push(
             MapArea::new(
                 stext.into(),
                 etext.into(),
@@ -103,7 +115,7 @@ impl MemorySet {
             None,
         );
         info!("mapping .rodata section");
-        memory_set.push(
+        self.push(
             MapArea::new(
                 srodata.into(),
                 erodata.into(),
@@ -113,7 +125,7 @@ impl MemorySet {
             None,
         );
         info!("mapping .data section");
-        memory_set.push(
+        self.push(
             MapArea::new(
                 sdata.into(),
                 edata.into(),
@@ -123,7 +135,7 @@ impl MemorySet {
             None,
         );
         info!("mapping .bss section");
-        memory_set.push(
+        self.push(
             MapArea::new(
                 sbss_with_stack.into(),
                 ebss.into(),
@@ -133,7 +145,7 @@ impl MemorySet {
             None,
         );
         info!("mapping physical memory");
-        memory_set.push(
+        self.push(
             MapArea::new(
                 ekernel.into(),
                 MEMORY_END.into(),
@@ -142,9 +154,12 @@ impl MemorySet {
             ),
             None,
         );
+    }
+
+    fn map_mmio_ranges(&mut self) {
         info!("mapping memory-mapped registers");
         for pair in MMIO {
-            memory_set.push(
+            self.push(
                 MapArea::new(
                     (*pair).0.into(),
                     ((*pair).0 + (*pair).1).into(),
@@ -154,7 +169,6 @@ impl MemorySet {
                 None,
             );
         }
-        memory_set
     }
     /// Translate a virtual page number to a page table entry
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
