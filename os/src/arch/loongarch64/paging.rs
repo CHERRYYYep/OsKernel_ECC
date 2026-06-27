@@ -734,6 +734,64 @@ pub fn activate_token(token: usize) {
     flush_tlb_all();
 }
 
+/// Install a user token and restore a kernel token without enabling paging.
+pub fn probe_install_restore_token(user_token: usize, kernel_token: usize) -> TokenInstallProbe {
+    let before = read_registers();
+    let user = install_token_root(user_token, planned_page_walk_config());
+    flush_tlb_all();
+    let user_registers = read_registers();
+    let restored = install_token_root(kernel_token, planned_page_walk_config());
+    flush_tlb_all();
+    let restored_registers = read_registers();
+    let user_root = token_ppn(user_token) << PAGE_SIZE_BITS;
+    let kernel_root = token_ppn(kernel_token) << PAGE_SIZE_BITS;
+    TokenInstallProbe {
+        user_token,
+        kernel_token,
+        user_root,
+        kernel_root,
+        before_pgdl: before.pgdl,
+        user_pgdl: user_registers.pgdl,
+        restored_pgdl: restored_registers.pgdl,
+        user_match: user.root_match
+            && user.csr_match
+            && user.dmw_match
+            && user_registers.pgdl == user_root
+            && user_registers.pgdh == user_root,
+        restored_match: restored.root_match
+            && restored.csr_match
+            && restored.dmw_match
+            && restored_registers.pgdl == kernel_root
+            && restored_registers.pgdh == kernel_root,
+        pg_enabled: restored_registers.crmd & CRMD_PG != 0,
+    }
+}
+
+/// Result of a controlled LoongArch64 token install/restore probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TokenInstallProbe {
+    /// User address-space token that was installed first.
+    pub user_token: usize,
+    /// Kernel address-space token restored after the user token.
+    pub kernel_token: usize,
+    /// Physical root address derived from `user_token`.
+    pub user_root: usize,
+    /// Physical root address derived from `kernel_token`.
+    pub kernel_root: usize,
+    /// `PGDL` value before the probe.
+    pub before_pgdl: usize,
+    /// `PGDL` value observed after installing the user token.
+    pub user_pgdl: usize,
+    /// `PGDL` value observed after restoring the kernel token.
+    pub restored_pgdl: usize,
+    /// Whether the user token install matched all expected CSRs.
+    pub user_match: bool,
+    /// Whether the kernel token restore matched all expected CSRs.
+    pub restored_match: bool,
+    /// Whether paging was enabled at the end of the probe.
+    pub pg_enabled: bool,
+}
+
 /// Report the current paging state through the early console.
 pub fn report_status() {
     let status = status();

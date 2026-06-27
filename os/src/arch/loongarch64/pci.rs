@@ -1087,6 +1087,14 @@ fn report_user_task_memory_probe(
     memory_set.map_kernel_linear_for_probe();
     let kernel_activation =
         UserActivationProbe::new(&memory_set, elf_info.entry, stack_sp, trap_cx_bottom);
+    let token_probe = if kernel_activation.can_enable_paging {
+        Some(paging::probe_install_restore_token(
+            memory_set.token(),
+            crate::memory_set::kernel_token(),
+        ))
+    } else {
+        None
+    };
     UserTaskMemoryProbe {
         areas: memory_set.areas.len(),
         areas_before_kernel_map,
@@ -1103,6 +1111,7 @@ fn report_user_task_memory_probe(
         trap_context_matches,
         user_activation,
         kernel_activation,
+        token_probe,
     }
 }
 
@@ -1833,6 +1842,7 @@ struct UserTaskMemoryProbe {
     trap_context_matches: bool,
     user_activation: UserActivationProbe,
     kernel_activation: UserActivationProbe,
+    token_probe: Option<paging::TokenInstallProbe>,
 }
 
 struct UserActivationProbe {
@@ -2136,7 +2146,11 @@ impl core::fmt::Display for UserTaskMemoryProbe {
             self.trap_context_matches,
             self.user_activation,
             self.kernel_activation
-        )
+        )?;
+        match self.token_probe {
+            Some(probe) => write!(f, ",token_probe={probe}"),
+            None => f.write_str(",token_probe=skipped"),
+        }
     }
 }
 
@@ -2156,6 +2170,25 @@ impl core::fmt::Display for UserActivationProbe {
             self.probe_code_mapped,
             self.can_install_token,
             self.can_enable_paging
+        )
+    }
+}
+
+impl core::fmt::Display for paging::TokenInstallProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "user_token={:#x},kernel_token={:#x},user_root={:#x},kernel_root={:#x},pgdl={:#x}->{:#x}->{:#x},user_match={},restored_match={},pg={}",
+            self.user_token,
+            self.kernel_token,
+            self.user_root,
+            self.kernel_root,
+            self.before_pgdl,
+            self.user_pgdl,
+            self.restored_pgdl,
+            self.user_match,
+            self.restored_match,
+            self.pg_enabled
         )
     }
 }
