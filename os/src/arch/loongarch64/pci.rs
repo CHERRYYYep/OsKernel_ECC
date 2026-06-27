@@ -414,7 +414,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     let features_ok_status = block.features_ok_status;
     let accepted_version1 = block.accepted_version1();
     let driver_ok_status = block.driver_ok_status;
-    let exit_meta = probe_ext4_metadata(block);
+    let exit_probe = probe_ext4_file(block);
     let final_reset_status = reset_virtio_device(common_base);
     platform::console_write_fmt(format_args!(
         "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} driver_ok={:#04x} final_reset={:#04x}\n",
@@ -470,13 +470,19 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             MUSL_BASIC_EXIT_FIRST_SECTOR
         )),
     }
-    match exit_meta {
-        Some(meta) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 metadata path={} len={} regular={} dir={}\n",
-            MUSL_BASIC_EXIT_PATH, meta.len, meta.is_regular, meta.is_dir
+    match exit_probe {
+        Some(probe) => platform::console_write_fmt(format_args!(
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={}\n",
+            MUSL_BASIC_EXIT_PATH,
+            probe.meta.len,
+            probe.meta.is_regular,
+            probe.meta.is_dir,
+            ElfMagic(probe.first16),
+            probe.elf_machine,
+            probe.elf_machine == ELF_MACHINE_LOONGARCH
         )),
         None => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 metadata path={} unavailable\n",
+            "[kernel-la] ext4 path read path={} unavailable\n",
             MUSL_BASIC_EXIT_PATH
         )),
     }
@@ -601,13 +607,35 @@ struct EarlyExt4Meta {
     is_dir: bool,
 }
 
-fn probe_ext4_metadata(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4Meta> {
+#[derive(Clone, Copy)]
+struct EarlyExt4FileProbe {
+    meta: EarlyExt4Meta,
+    elf_machine: u16,
+    first16: [u8; 16],
+}
+
+fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> {
     let fs = Ext4::load(Box::new(EarlyExt4Reader { block })).ok()?;
     let metadata = fs.metadata(MUSL_BASIC_EXIT_PATH).ok()?;
-    Some(EarlyExt4Meta {
+    let meta = EarlyExt4Meta {
         len: metadata.len(),
         is_regular: metadata.file_type().is_regular_file(),
         is_dir: metadata.is_dir(),
+    };
+    if !meta.is_regular || meta.is_dir {
+        return None;
+    }
+    let file = fs.read(MUSL_BASIC_EXIT_PATH).ok()?;
+    if file.len() < 16 || file.len() as u64 != meta.len {
+        return None;
+    }
+    let mut first16 = [0u8; 16];
+    first16.copy_from_slice(&file[..16]);
+    let elf_machine = read_le_u16_from_bytes(&file, ELF_MACHINE_OFFSET)?;
+    Some(EarlyExt4FileProbe {
+        meta,
+        elf_machine,
+        first16,
     })
 }
 
@@ -1083,6 +1111,11 @@ fn write_mmio_u64(addr: usize, value: u64) {
 
 fn read_le_u16(addr: usize) -> u16 {
     read_mmio_u16(addr).to_le()
+}
+
+fn read_le_u16_from_bytes(bytes: &[u8], offset: usize) -> Option<u16> {
+    let data = bytes.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([data[0], data[1]]))
 }
 
 fn read_le_u32(addr: usize) -> u32 {

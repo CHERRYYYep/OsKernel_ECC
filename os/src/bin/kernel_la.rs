@@ -21,7 +21,7 @@ use arch::{context, paging, pci, platform, switch, trap, trap_context};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
 
-const EARLY_HEAP_SIZE: usize = 64 * 1024;
+const EARLY_HEAP_SIZE: usize = 128 * 1024;
 
 #[global_allocator]
 static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();

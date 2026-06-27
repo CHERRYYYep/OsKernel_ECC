@@ -48,10 +48,11 @@ DRIVER、仅写入 `VERSION_1`、检查 `FEATURES_OK`，再配置一个 8-entry 
 `0xef53`。镜像根目录包含 `glibc/` 和 `musl/`，`/musl/basic/exit` 是 LoongArch64 PIE ELF，
 解释器为 `/lib64/ld-linux-loongarch-lp64d.so.1`；early 探针会按当前 ext4 extent 读取该文件
 首个 sector，验证 ELF magic 和 `e_machine=0x0102`。在此基础上，early virtio-blk 上下文
-已经实现 `ext4_view::Ext4Read`，可通过 ext4 路径查询 `/musl/basic/exit` 的 metadata，并在
-当前镜像中观察到长度为 60408、普通文件且不是目录。该路径只做路径级 metadata 探测，没有按路径
-读取完整文件内容；固定 sector 的 ELF 头检查仍只是过渡验证。当前 virtqueue 和请求 buffer 仍是
-LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
+已经实现 `ext4_view::Ext4Read`，可通过 ext4 路径读取 `/musl/basic/exit`，并在当前镜像中观察到
+长度为 60408、普通文件且不是目录，读取内容的 ELF magic 和 `e_machine=0x0102` 也与 LoongArch64
+匹配。由于 `ext4_view` 0.4.2 的公开 API 只能整文件读取，该探针当前只用于小文件 ELF 头验证；
+固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是 LoongArch early
+静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间
 
@@ -95,15 +96,16 @@ LoongArch64 当前只支持 QEMU `virt` 上的早期内核入口，不启用分�
 ```text
 kernel link/load base: 0x9000_0000
 boot stack:           .bss.stack, 64 KiB
-early heap:           .bss.heap, 64 KiB
+early heap:           .bss.heap, 128 KiB
 UART MMIO:            0x1fe0_01e0, ns16550a
 low memory window:    0x0000_0000..0x1000_0000
 high memory window:   0x9000_0000..0xc000_0000
 ```
 
 `rust_main_la()` 会先通过早期 UART 输出日志，然后清理 linker script 提供的 `sbss..ebss`，
-再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。该路径尚未启用页表、TLB
-管理或用户态。
+再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。early heap 当前为 128 KiB，
+用于容纳 `ext4_view` 加载元数据和读取 `/musl/basic/exit` 这类小型测试 ELF 的过渡探针；
+该路径尚未启用页表、TLB 管理或用户态。
 
 LoongArch64 paging 当前只建立准备边界，不启用硬件分页：
 
