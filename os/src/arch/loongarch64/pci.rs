@@ -528,7 +528,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_data={} combined_plan={} stack_plan={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_data={} combined_plan={} stack_plan={} layout_check={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -572,7 +572,8 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             },
             ElfLoadData(&probe.interp_load_data),
             ElfCombinedPlan(&probe),
-            ElfStackPlan(&probe)
+            ElfStackPlan(&probe),
+            ElfLayoutCheck(&probe)
         )),
         None => platform::console_write_fmt(format_args!(
             "[kernel-la] ext4 path read path={} unavailable\n",
@@ -1334,6 +1335,8 @@ struct ElfCombinedPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfStackPlan<'a>(&'a EarlyExt4FileProbe);
 
+struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
+
 struct EarlyStackPlan {
     ustack_base: u64,
     ustack_top: u64,
@@ -1353,6 +1356,17 @@ struct EarlyStackPlan {
     aux_entry: u64,
     aux_random: u64,
     tp: u64,
+}
+
+struct EarlyLayoutCheck {
+    ok: bool,
+    entry_in_interp: bool,
+    at_entry_in_app: bool,
+    phdr_in_app: bool,
+    stack_ok: bool,
+    data_verified: bool,
+    app_pages: u64,
+    interp_pages: u64,
 }
 
 impl core::fmt::Display for ElfStackPlan<'_> {
@@ -1389,6 +1403,26 @@ impl core::fmt::Display for ElfStackPlan<'_> {
             EARLY_AT_RANDOM,
             plan.aux_random,
             plan.tp
+        )
+    }
+}
+
+impl core::fmt::Display for ElfLayoutCheck<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(check) = compute_layout_check(self.0) else {
+            return f.write_str("unavailable");
+        };
+        write!(
+            f,
+            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},data_verified={},app_pages={},interp_pages={}",
+            check.ok,
+            check.entry_in_interp,
+            check.at_entry_in_app,
+            check.phdr_in_app,
+            check.stack_ok,
+            check.data_verified,
+            check.app_pages,
+            check.interp_pages
         )
     }
 }
@@ -1497,6 +1531,85 @@ fn compute_stack_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackPlan> {
         aux_random: random_addr,
         tp,
     })
+}
+
+fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> {
+    let app_plan = ElfLoadPlan {
+        elf: &probe.elf,
+        load_bias: 0,
+        entry_bias: 0,
+    };
+    let stack = compute_stack_plan(probe)?;
+    let phdr = app_plan.phdr_vaddr()?;
+    let entry = probe.interp_elf.entry.checked_add(EARLY_INTERP_LOAD_BASE)?;
+    let app_range = load_covered_range(&probe.elf, 0)?;
+    let interp_range = load_covered_range(&probe.interp_elf, EARLY_INTERP_LOAD_BASE)?;
+    let entry_in_interp = addr_in_range(entry, interp_range);
+    let at_entry_in_app = addr_in_range(probe.elf.entry, app_range);
+    let phdr_in_app = addr_in_range(phdr, app_range);
+    let stack_ok = stack.ustack_base >= interp_range.1
+        && stack.ustack_top > stack.ustack_base
+        && stack.sp >= stack.ustack_base
+        && stack.sp < stack.ustack_top
+        && stack.random_addr >= stack.sp
+        && stack.random_addr < stack.ustack_top
+        && stack.auxv_start >= stack.sp
+        && stack.auxv_start < stack.random_addr
+        && stack.string_start > stack.random_addr
+        && stack.string_start < stack.ustack_top
+        && stack.aux_random == stack.random_addr
+        && stack.argv0 >= stack.string_start
+        && stack.argv0 < stack.ustack_top
+        && stack.env0 >= stack.string_start
+        && stack.env0 < stack.ustack_top;
+    let data_verified = probe.load_data.verified_bytes == probe.load_data.file_bytes
+        && probe.interp_load_data.verified_bytes == probe.interp_load_data.file_bytes;
+    let app_pages = load_page_count(&probe.elf, 0)?;
+    let interp_pages = load_page_count(&probe.interp_elf, EARLY_INTERP_LOAD_BASE)?;
+    let ok = entry_in_interp && at_entry_in_app && phdr_in_app && stack_ok && data_verified;
+    Some(EarlyLayoutCheck {
+        ok,
+        entry_in_interp,
+        at_entry_in_app,
+        phdr_in_app,
+        stack_ok,
+        data_verified,
+        app_pages,
+        interp_pages,
+    })
+}
+
+fn load_covered_range(elf: &EarlyElfProbe, load_bias: u64) -> Option<(u64, u64)> {
+    let mut start = u64::MAX;
+    let mut end = 0u64;
+    let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
+    for load in elf.loads.iter().take(visible_count) {
+        let load_start = load.vaddr.checked_add(load_bias)?;
+        let load_end = load_start.checked_add(load.mem_size)?;
+        start = start.min(load_start);
+        end = end.max(load_end);
+    }
+    if start == u64::MAX || start >= end {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn load_page_count(elf: &EarlyElfProbe, load_bias: u64) -> Option<u64> {
+    let mut pages = 0u64;
+    let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
+    for load in elf.loads.iter().take(visible_count) {
+        let load_start = load.vaddr.checked_add(load_bias)?;
+        let load_end = load_start.checked_add(load.mem_size)?;
+        let map_start = align_down(load_start, EARLY_USER_PAGE_SIZE);
+        let map_end = align_up(load_end, EARLY_USER_PAGE_SIZE)?;
+        pages = pages.checked_add((map_end - map_start) / EARLY_USER_PAGE_SIZE)?;
+    }
+    Some(pages)
+}
+
+fn addr_in_range(addr: u64, range: (u64, u64)) -> bool {
+    addr >= range.0 && addr < range.1
 }
 
 impl core::fmt::Display for ElfLoadPlan<'_> {
