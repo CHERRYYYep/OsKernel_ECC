@@ -106,6 +106,7 @@ const EARLY_ELF_LOAD_MAX: usize = 4;
 const EARLY_ELF_LOAD_SAMPLE_SIZE: usize = 16;
 const EARLY_INTERP_LOAD_BASE: u64 = 0x4000_0000;
 const EARLY_INTERP_PATH_MAX: usize = 128;
+const EARLY_USER_PAGE_SIZE: u64 = 4096;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
 const LIB64_PREFIX: &[u8] = b"/lib64/";
@@ -503,7 +504,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_data={} combined_plan={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_data={} combined_plan={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -523,6 +524,10 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
                 load_bias: 0,
                 entry_bias: 0,
             },
+            ElfLoadPages {
+                elf: &probe.elf,
+                load_bias: 0,
+            },
             ElfLoadData(&probe.load_data),
             InterpPath(probe.interp_path),
             probe.interp_len,
@@ -536,6 +541,10 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
                 elf: &probe.interp_elf,
                 load_bias: EARLY_INTERP_LOAD_BASE,
                 entry_bias: EARLY_INTERP_LOAD_BASE,
+            },
+            ElfLoadPages {
+                elf: &probe.interp_elf,
+                load_bias: EARLY_INTERP_LOAD_BASE,
             },
             ElfLoadData(&probe.interp_load_data),
             ElfCombinedPlan(&probe)
@@ -979,6 +988,17 @@ fn prefixed_interp_path(prefix: &[u8], name: &[u8]) -> Option<EarlyInterpPath> {
     Some(out)
 }
 
+fn align_down(value: u64, align: u64) -> u64 {
+    value / align * align
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    value
+        .checked_add(align.checked_sub(1)?)?
+        .checked_div(align)?
+        .checked_mul(align)
+}
+
 #[derive(Debug)]
 struct EarlyExt4IoError;
 
@@ -1184,6 +1204,63 @@ impl core::fmt::Display for ElfLoadData<'_> {
                 f,
                 ";truncated={}",
                 self.0.load_count - EARLY_ELF_LOAD_MAX as u16
+            )?;
+        }
+        f.write_str("]")
+    }
+}
+
+struct ElfLoadPages<'a> {
+    elf: &'a EarlyElfProbe,
+    load_bias: u64,
+}
+
+impl core::fmt::Display for ElfLoadPages<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("[")?;
+        let visible_count = usize::from(self.elf.load_count).min(EARLY_ELF_LOAD_MAX);
+        for (index, load) in self.elf.loads.iter().take(visible_count).enumerate() {
+            if index != 0 {
+                f.write_str(";")?;
+            }
+            let Some(vaddr) = load.vaddr.checked_add(self.load_bias) else {
+                return f.write_str("overflow");
+            };
+            let Some(file_end) = vaddr.checked_add(load.file_size) else {
+                return f.write_str("overflow");
+            };
+            let Some(mem_end) = vaddr.checked_add(load.mem_size) else {
+                return f.write_str("overflow");
+            };
+            if mem_end < file_end {
+                return f.write_str("invalid");
+            }
+            let map_start = align_down(vaddr, EARLY_USER_PAGE_SIZE);
+            let Some(map_end) = align_up(mem_end, EARLY_USER_PAGE_SIZE) else {
+                return f.write_str("overflow");
+            };
+            let page_count = (map_end - map_start) / EARLY_USER_PAGE_SIZE;
+            let copy_offset = vaddr - map_start;
+            let zero_start = file_end;
+            let zero_len = mem_end - file_end;
+            write!(
+                f,
+                "#{index}:map={:#x}..{:#x},pages={},copy_off={:#x},copy={:#x},zero={:#x}+{:#x},perm={}U",
+                map_start,
+                map_end,
+                page_count,
+                copy_offset,
+                load.file_size,
+                zero_start,
+                zero_len,
+                ElfFlags(load.flags)
+            )?;
+        }
+        if usize::from(self.elf.load_count) > EARLY_ELF_LOAD_MAX {
+            write!(
+                f,
+                ";truncated={}",
+                self.elf.load_count - EARLY_ELF_LOAD_MAX as u16
             )?;
         }
         f.write_str("]")
