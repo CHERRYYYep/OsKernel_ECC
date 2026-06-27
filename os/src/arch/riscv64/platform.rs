@@ -5,6 +5,9 @@ pub use crate::board::CLOCK_FREQ;
 /// Memory-mapped I/O ranges required by the current QEMU virt platform.
 pub use crate::board::MMIO;
 
+/// End of physical memory used by the RISC-V frame allocator.
+pub const MEMORY_END: usize = 0x8800_0000;
+
 use crate::board::QEMUExit;
 
 /// Write one byte to the platform console.

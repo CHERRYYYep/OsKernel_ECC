@@ -88,8 +88,8 @@ LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 
 
 ## 地址空间
 
-内核使用 RISC-V SV39 页表。主要架构常量由 `os/src/arch/riscv64/paging.rs` 定义，并经
-`os/src/config.rs` 兼容导出：
+内核使用 RISC-V SV39 页表。主要架构常量由 `os/src/arch/riscv64/paging.rs` 和
+`os/src/arch/riscv64/platform.rs` 定义，并经 `os/src/config.rs` 兼容导出：
 
 ```text
 PAGE_SIZE = 0x1000
@@ -132,12 +132,15 @@ early heap:           .bss.heap, 128 KiB
 UART MMIO:            0x1fe0_01e0, ns16550a
 low memory window:    0x0000_0000..0x1000_0000
 high memory window:   0x9000_0000..0xc000_0000
+MEMORY_END:           0xc000_0000
 ```
 
 `rust_main_la()` 会先通过早期 UART 输出日志，然后清理 linker script 提供的 `sbss..ebss`，
 再初始化私有 early heap，并用一次 `Box` 分配做 smoke test。early heap 当前为 128 KiB，
 用于容纳 `ext4_view` 加载元数据和 early ELF 元数据探针；解释器 ELF 不再整文件读入 early heap。
-该路径尚未启用页表、TLB 管理或用户态。
+该路径会报告以 linker `ekernel` 到 `arch::platform::MEMORY_END` 计算出的通用 frame allocator
+计划范围，作为后续接入 `mm::init()` 的边界检查；当前仍不初始化通用 frame allocator，也尚未启用
+页表、TLB 管理或用户态。
 
 LoongArch64 paging 当前只建立准备边界，不启用硬件分页：
 

@@ -42,6 +42,7 @@ pub extern "C" fn rust_main_la() -> ! {
         platform::LOW_MEMORY_SIZE,
         platform::HIGH_MEMORY_BASE,
         platform::HIGH_MEMORY_SIZE,
+        platform::MEMORY_END,
     );
     platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
     let _shutdown_hook: fn() -> ! = platform::shutdown;
@@ -53,6 +54,7 @@ pub extern "C" fn rust_main_la() -> ! {
     init_heap();
     platform::console_write_str("[kernel-la] heap init done\n");
     heap_smoke_test();
+    report_frame_allocator_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
     trap::init();
     let _trap_smoke_entry: fn() -> ! = trap::trigger_test_exception;
@@ -98,6 +100,24 @@ fn init_heap() {
 fn heap_smoke_test() {
     let value = Box::new(0x4c41usize);
     platform::console_write_fmt(format_args!("[kernel-la] heap smoke value={:#x}\n", *value));
+}
+
+fn report_frame_allocator_plan() {
+    extern "C" {
+        fn ekernel();
+    }
+    let start = align_up(ekernel as *const () as usize, 4096);
+    let end = platform::MEMORY_END & !(4096 - 1);
+    let bytes = end.saturating_sub(start);
+    let pages = bytes / 4096;
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] frame allocator plan start={start:#x} end={end:#x} pages={pages} memory_end={:#x}\n",
+        platform::MEMORY_END
+    ));
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
 }
 
 #[alloc_error_handler]

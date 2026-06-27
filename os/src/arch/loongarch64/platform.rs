@@ -28,6 +28,9 @@ pub const HIGH_MEMORY_BASE: usize = KERNEL_BASE;
 /// High memory window size reported by QEMU `virt` DTB.
 pub const HIGH_MEMORY_SIZE: usize = 0x3000_0000;
 
+/// End of physical memory used by the planned LoongArch64 frame allocator.
+pub const MEMORY_END: usize = HIGH_MEMORY_BASE + HIGH_MEMORY_SIZE;
+
 const UART_THR: usize = 0;
 const UART_LSR: usize = 5;
 const UART_LSR_THRE: u8 = 1 << 5;
