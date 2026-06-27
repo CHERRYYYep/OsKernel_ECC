@@ -103,6 +103,7 @@ const ELF_PF_X: u32 = 1;
 const ELF_PF_W: u32 = 2;
 const ELF_PF_R: u32 = 4;
 const EARLY_ELF_LOAD_MAX: usize = 4;
+const EARLY_ELF_LOAD_SAMPLE_SIZE: usize = 16;
 const EARLY_INTERP_LOAD_BASE: u64 = 0x4000_0000;
 const EARLY_INTERP_PATH_MAX: usize = 128;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
@@ -502,7 +503,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} combined_plan={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_data={} combined_plan={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -522,6 +523,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
                 load_bias: 0,
                 entry_bias: 0,
             },
+            ElfLoadData(&probe.load_data),
             InterpPath(probe.interp_path),
             probe.interp_len,
             probe.interp_elf.entry,
@@ -535,6 +537,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
                 load_bias: EARLY_INTERP_LOAD_BASE,
                 entry_bias: EARLY_INTERP_LOAD_BASE,
             },
+            ElfLoadData(&probe.interp_load_data),
             ElfCombinedPlan(&probe)
         )),
         None => platform::console_write_fmt(format_args!(
@@ -669,9 +672,11 @@ struct EarlyExt4FileProbe {
     elf_machine: u16,
     first16: [u8; 16],
     elf: EarlyElfProbe,
+    load_data: EarlyElfLoadDataProbe,
     interp_path: Option<EarlyInterpPath>,
     interp_len: u64,
     interp_elf: EarlyElfProbe,
+    interp_load_data: EarlyElfLoadDataProbe,
 }
 
 #[derive(Clone, Copy)]
@@ -704,6 +709,30 @@ impl EarlyElfLoad {
             file_size: 0,
             mem_size: 0,
             flags: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfLoadDataProbe {
+    load_count: u16,
+    file_bytes: u64,
+    mem_bytes: u64,
+    bss_bytes: u64,
+    samples: [EarlyElfLoadSample; EARLY_ELF_LOAD_MAX],
+}
+
+#[derive(Clone, Copy)]
+struct EarlyElfLoadSample {
+    len: usize,
+    bytes: [u8; EARLY_ELF_LOAD_SAMPLE_SIZE],
+}
+
+impl EarlyElfLoadSample {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            bytes: [0; EARLY_ELF_LOAD_SAMPLE_SIZE],
         }
     }
 }
@@ -745,20 +774,24 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
     first16.copy_from_slice(&header[..16]);
     let elf_machine = read_le_u16_from_bytes(&header, ELF_MACHINE_OFFSET)?;
     let elf = probe_elf_path(&fs, MUSL_BASIC_EXIT_PATH)?;
+    let load_data = probe_elf_load_data(&fs, MUSL_BASIC_EXIT_PATH, &elf)?;
     let interp_path = map_interp_path(elf.interp?)?;
     let interp_metadata = fs.metadata(interp_path.as_bytes()).ok()?;
     if !interp_metadata.file_type().is_regular_file() || interp_metadata.is_dir() {
         return None;
     }
     let interp_elf = probe_elf_path(&fs, interp_path.as_bytes())?;
+    let interp_load_data = probe_elf_load_data(&fs, interp_path.as_bytes(), &interp_elf)?;
     Some(EarlyExt4FileProbe {
         meta,
         elf_machine,
         first16,
         elf,
+        load_data,
         interp_path: Some(interp_path),
         interp_len: interp_metadata.len(),
         interp_elf,
+        interp_load_data,
     })
 }
 
@@ -843,6 +876,47 @@ where
         interp,
         loads,
         tls,
+    })
+}
+
+fn probe_elf_load_data<'p, P>(
+    fs: &Ext4,
+    path: P,
+    elf: &EarlyElfProbe,
+) -> Option<EarlyElfLoadDataProbe>
+where
+    P: Copy + TryInto<ext4_view::Path<'p>>,
+{
+    let mut file_bytes = 0u64;
+    let mut mem_bytes = 0u64;
+    let mut bss_bytes = 0u64;
+    let mut samples = [EarlyElfLoadSample::empty(); EARLY_ELF_LOAD_MAX];
+    let visible_count = usize::from(elf.load_count).min(EARLY_ELF_LOAD_MAX);
+    for (index, load) in elf.loads.iter().take(visible_count).enumerate() {
+        if load.mem_size < load.file_size {
+            return None;
+        }
+        file_bytes = file_bytes.checked_add(load.file_size)?;
+        mem_bytes = mem_bytes.checked_add(load.mem_size)?;
+        bss_bytes = bss_bytes.checked_add(load.mem_size.checked_sub(load.file_size)?)?;
+        let sample_len = usize::try_from(load.file_size)
+            .ok()
+            .map(|len| len.min(EARLY_ELF_LOAD_SAMPLE_SIZE))
+            .unwrap_or(EARLY_ELF_LOAD_SAMPLE_SIZE);
+        if sample_len != 0 {
+            let mut sample = EarlyElfLoadSample::empty();
+            fs.read_at(path, load.offset, &mut sample.bytes[..sample_len])
+                .ok()?;
+            sample.len = sample_len;
+            samples[index] = sample;
+        }
+    }
+    Some(EarlyElfLoadDataProbe {
+        load_count: elf.load_count,
+        file_bytes,
+        mem_bytes,
+        bss_bytes,
+        samples,
     })
 }
 
@@ -1083,6 +1157,36 @@ impl core::fmt::Display for ElfTls {
             "vaddr={:#x},filesz={:#x},memsz={:#x},align={:#x}",
             tls.vaddr, tls.file_size, tls.mem_size, tls.align
         )
+    }
+}
+
+struct ElfLoadData<'a>(&'a EarlyElfLoadDataProbe);
+
+impl core::fmt::Display for ElfLoadData<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "loads={},file={:#x},mem={:#x},bss={:#x},samples=[",
+            self.0.load_count, self.0.file_bytes, self.0.mem_bytes, self.0.bss_bytes
+        )?;
+        let visible_count = usize::from(self.0.load_count).min(EARLY_ELF_LOAD_MAX);
+        for (index, sample) in self.0.samples.iter().take(visible_count).enumerate() {
+            if index != 0 {
+                f.write_str(";")?;
+            }
+            write!(f, "#{index}:")?;
+            for byte in sample.bytes.iter().take(sample.len) {
+                write!(f, "{byte:02x}")?;
+            }
+        }
+        if usize::from(self.0.load_count) > EARLY_ELF_LOAD_MAX {
+            write!(
+                f,
+                ";truncated={}",
+                self.0.load_count - EARLY_ELF_LOAD_MAX as u16
+            )?;
+        }
+        f.write_str("]")
     }
 }
 

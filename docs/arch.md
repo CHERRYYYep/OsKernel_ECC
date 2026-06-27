@@ -63,7 +63,9 @@ memory size、ELF flags 以及 `PT_TLS` 元数据。当前 `/musl/basic/exit` �
 `r-x` 和 `rw-`。探针还会计算 `load_plan`、`interp_plan` 和 `combined_plan`，报告入口地址、
 `AT_ENTRY`、`AT_BASE`、`AT_PHDR`、`AT_PHENT`、`AT_PHNUM` 和 heap bottom；其中
 `combined_plan` 使用 app 的 auxv program-header 信息和 interpreter base/entry，语义对齐后续
-`MemorySet::from_elf_with_interp`/`ElfInfo` 路径。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
+`MemorySet::from_elf_with_interp`/`ElfInfo` 路径。`load_data` 和 `interp_data` 会进一步按
+`PT_LOAD` 的 file range 从 ext4 读取 segment 起始样本，并累计 file bytes、memory bytes 和
+zero-fill bss bytes，用于验证后续真实 loader 的 segment copy 输入范围。固定 sector 的 ELF 头检查仍保留为过渡对照。当前 virtqueue 和请求 buffer 仍是
 LoongArch early 静态存储，不是通用 `BlockDevice` 实现；尚未接入 VFS、用户 ELF 加载或正式测试调度。
 
 ## 地址空间
