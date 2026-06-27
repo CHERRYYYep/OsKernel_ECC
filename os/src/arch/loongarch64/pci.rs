@@ -6,7 +6,7 @@ use core::ptr::{read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 use ext4_view::{Ext4, Ext4Read, IoError};
 
-use super::{paging, platform, trap_context};
+use super::{paging, platform, trap, trap_context};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 use crate::memory_set::{MapPermission, MemorySet};
 use crate::memory_set_user::ElfInfo;
@@ -915,6 +915,13 @@ where
     Some(bytes)
 }
 
+fn boot_stack_top_addr() -> usize {
+    extern "C" {
+        fn boot_stack_top();
+    }
+    boot_stack_top as *const () as usize
+}
+
 fn copy_user_stack_image_to_memory_set(
     memory_set: &MemorySet,
     stack: &EarlyStackPlan,
@@ -1069,17 +1076,25 @@ fn report_user_task_memory_probe(
         }
     }
     let mut trap_context_matches = false;
+    let kernel_token = crate::memory_set::kernel_token();
+    let kernel_sp = boot_stack_top_addr();
+    let trap_handler = trap::trap_handler_addr();
     if let Some(pte) = trap_cx_pte {
-        let context =
-            trap_context::TrapContext::app_init_context(elf_info.entry, stack_sp, 0, 0, 0);
+        let context = trap_context::TrapContext::app_init_context(
+            elf_info.entry,
+            stack_sp,
+            kernel_token,
+            kernel_sp,
+            trap_handler,
+        );
         *pte.ppn().get_mut::<trap_context::TrapContext>() = context;
         let saved = *pte.ppn().get_mut::<trap_context::TrapContext>();
         trap_context_matches = saved.era == elf_info.entry
             && saved.r[trap_context::USER_SP_REG] == stack_sp
             && saved.prmd == context.prmd
-            && saved.kernel_token == 0
-            && saved.kernel_sp == 0
-            && saved.trap_handler == 0;
+            && saved.kernel_token == kernel_token
+            && saved.kernel_sp == kernel_sp
+            && saved.trap_handler == trap_handler;
     }
     let user_activation =
         UserActivationProbe::new(&memory_set, elf_info.entry, stack_sp, trap_cx_bottom);
@@ -1123,6 +1138,9 @@ fn report_user_task_memory_probe(
         kernel_activation,
         token_probe,
         paging_probe,
+        kernel_token,
+        kernel_sp,
+        trap_handler,
     }
 }
 
@@ -1855,6 +1873,9 @@ struct UserTaskMemoryProbe {
     kernel_activation: UserActivationProbe,
     token_probe: Option<paging::TokenInstallProbe>,
     paging_probe: Option<paging::UserPagingProbe>,
+    kernel_token: usize,
+    kernel_sp: usize,
+    trap_handler: usize,
 }
 
 struct UserActivationProbe {
@@ -2002,10 +2023,13 @@ struct EarlyTrapContextPlan {
     prmd: usize,
     sp_reg: usize,
     tp_reg: usize,
+    kernel_token: usize,
+    kernel_sp: usize,
+    trap_handler: usize,
     entry_ok: bool,
     sp_ok: bool,
     tp_ok: bool,
-    kernel_meta_zero: bool,
+    kernel_meta_ok: bool,
     return_zero: bool,
 }
 
@@ -2142,7 +2166,7 @@ impl core::fmt::Display for UserTaskMemoryProbe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "areas={}=>{},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},stack_image={},argc={},argv0={},auxv={},context={},user_activation={},kernel_activation={}",
+            "areas={}=>{},ustack={:#x}..{:#x},trap_cx={:#x},stack_bottom={},stack_top={},trap_cx={},stack_image={},argc={},argv0={},auxv={},context={},kernel_token={:#x},kernel_sp={:#x},trap_handler={:#x},user_activation={},kernel_activation={}",
             self.areas_before_kernel_map,
             self.areas,
             self.ustack_bottom,
@@ -2156,6 +2180,9 @@ impl core::fmt::Display for UserTaskMemoryProbe {
             self.stack_argv0_ok,
             self.stack_auxv_ok,
             self.trap_context_matches,
+            self.kernel_token,
+            self.kernel_sp,
+            self.trap_handler,
             self.user_activation,
             self.kernel_activation
         )?;
@@ -2243,17 +2270,20 @@ impl core::fmt::Display for ElfTrapContextPlan<'_> {
         };
         write!(
             f,
-            "pc={:#x},sp={:#x},tp={:#x},prmd={:#x},sp_reg={},tp_reg={},entry_ok={},sp_ok={},tp_ok={},kernel_meta_zero={},return_zero={}",
+            "pc={:#x},sp={:#x},tp={:#x},prmd={:#x},sp_reg={},tp_reg={},kernel_token={:#x},kernel_sp={:#x},trap_handler={:#x},entry_ok={},sp_ok={},tp_ok={},kernel_meta_ok={},return_zero={}",
             plan.pc,
             plan.sp,
             plan.tp,
             plan.prmd,
             plan.sp_reg,
             plan.tp_reg,
+            plan.kernel_token,
+            plan.kernel_sp,
+            plan.trap_handler,
             plan.entry_ok,
             plan.sp_ok,
             plan.tp_ok,
-            plan.kernel_meta_zero,
+            plan.kernel_meta_ok,
             plan.return_zero
         )
     }
@@ -2479,7 +2509,16 @@ fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapCont
         usize::try_from(probe.interp_elf.entry.checked_add(EARLY_INTERP_LOAD_BASE)?).ok()?;
     let sp = usize::try_from(stack.sp).ok()?;
     let tp = usize::try_from(stack.tp).ok()?;
-    let mut context = trap_context::TrapContext::app_init_context(entry, sp, 0, 0, 0);
+    let kernel_token = crate::memory_set::kernel_token();
+    let kernel_sp = boot_stack_top_addr();
+    let trap_handler = trap::trap_handler_addr();
+    let mut context = trap_context::TrapContext::app_init_context(
+        entry,
+        sp,
+        kernel_token,
+        kernel_sp,
+        trap_handler,
+    );
     context.set_thread_pointer(tp);
     Some(EarlyTrapContextPlan {
         pc: context.pc(),
@@ -2488,12 +2527,15 @@ fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapCont
         prmd: context.prmd,
         sp_reg: trap_context::USER_SP_REG,
         tp_reg: trap_context::THREAD_POINTER_REG,
+        kernel_token: context.kernel_token,
+        kernel_sp: context.kernel_sp,
+        trap_handler: context.trap_handler,
         entry_ok: context.pc() == entry,
         sp_ok: context.r[trap_context::USER_SP_REG] == sp,
         tp_ok: context.r[trap_context::THREAD_POINTER_REG] == tp,
-        kernel_meta_zero: context.kernel_token == 0
-            && context.kernel_sp == 0
-            && context.trap_handler == 0,
+        kernel_meta_ok: context.kernel_token == kernel_token
+            && context.kernel_sp == kernel_sp
+            && context.trap_handler == trap_handler,
         return_zero: context.return_value() == 0,
     })
 }
@@ -2795,7 +2837,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
     let trap_context_ok = trap_context.entry_ok
         && trap_context.sp_ok
         && trap_context.tp_ok
-        && trap_context.kernel_meta_zero
+        && trap_context.kernel_meta_ok
         && trap_context.return_zero;
     let data_verified = probe.load_data.verified_bytes == probe.load_data.file_bytes
         && probe.interp_load_data.verified_bytes == probe.interp_load_data.file_bytes

@@ -193,6 +193,11 @@ pub fn trap_return() -> ! {
     platform::halt();
 }
 
+/// Return the LoongArch64 kernel trap handler entry address.
+pub fn trap_handler_addr() -> usize {
+    loongarch_trap_handler as *const () as usize
+}
+
 fn handle_user_probe_syscall(context: &mut TrapContext, syscall_id: usize, args: [usize; 6]) {
     match syscall_id {
         SYSCALL_WRITE => {
