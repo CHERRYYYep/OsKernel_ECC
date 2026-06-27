@@ -1,5 +1,6 @@
 //! RISC-V 64 architecture backend.
 
+pub mod context;
 pub mod paging;
 pub mod platform;
 pub mod sbi;

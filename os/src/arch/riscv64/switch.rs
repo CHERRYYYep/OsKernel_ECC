@@ -1,6 +1,6 @@
 //! RISC-V 64 task context switch entry.
 
-use crate::task::TaskContext;
+use super::context::TaskContext;
 use core::arch::global_asm;
 
 global_asm!(include_str!("../../task/switch.S"));

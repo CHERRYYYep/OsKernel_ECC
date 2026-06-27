@@ -171,7 +171,7 @@ os/src/arch/riscv64/switch.rs
 os/src/trap/trap.S
 os/src/trap/context.rs
 os/src/task/switch.S
-os/src/task/context.rs
+os/src/arch/riscv64/context.rs
 ```
 
 `TrapContext` 保存用户态 trap 现场，`TaskContext` 保存内核任务调度现场。trap 返回通过 trampoline 代码恢复用户寄存器和用户页表，context switch 通过 `__switch` 在内核栈之间切换。

@@ -9,7 +9,6 @@
 //! Be careful when you see [`__switch`]. Control flow around this function
 //! might not be what you expect.
 
-mod context;
 mod id;
 mod judge;
 mod manager;
@@ -29,7 +28,7 @@ use alloc::{sync::Arc, vec::Vec};
 use manager::fetch_task;
 use switch::__switch;
 
-pub use context::TaskContext;
+pub use crate::arch::context::TaskContext;
 pub use id::{init_idle_pid, kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
 pub use process::{MmapFileRegion, ProcessControlBlock, MAX_FD};
