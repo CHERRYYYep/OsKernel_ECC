@@ -149,8 +149,11 @@ TLB pair 写入 `CSR.TLBIDX`、`CSR.TLBEHI`、`CSR.TLBELO0` 和 `CSR.TLBELO1`，
 在地址翻译开启状态下通过 DMW UART 打印 `pg-probe-live`，随后恢复原 `CSR.CRMD` 并执行本地 `invtlb`。
 该受控探针只证明当前 early kernel 代码、数据和 UART 诊断路径能在预填 TLB 下短暂执行；它还没有把
 分页切换接入 `mm::init()`、软件 TLB refill、用户地址空间或调度路径。
-`activate_token()` 只校验并记录未来地址空间切换边界后执行本地 `invtlb`。共享的
-`MemorySet`、`PageTable`、RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
+`activate_token()` 当前会安装 LoongArch root token、page-walk CSR 和 DMW CSR，然后执行本地
+`invtlb`；它故意不设置 `CSR.CRMD.PG`，因为永久打开分页还需要完整 kernel mapping、可恢复 trap
+路径和后续用户态返回路径。early 启动日志会报告 `activate-token`，确认 `PGDL/PGDH`、page-walk CSR
+和 DMW CSR 与 early root token 匹配且 `PG` 仍保持关闭。共享的 `MemorySet`、`PageTable`、
+RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
 `CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer

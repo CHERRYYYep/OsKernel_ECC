@@ -320,6 +320,24 @@ struct EarlyTlbFillProbeReport {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ActivateTokenProbeReport {
+    token: usize,
+    root_addr: usize,
+    pgdl: usize,
+    pgdh: usize,
+    pwctl0: usize,
+    pwctl1: usize,
+    stlbpgsize: usize,
+    rvacfg: usize,
+    dmwin0: usize,
+    dmwin1: usize,
+    root_match: bool,
+    csr_match: bool,
+    dmw_match: bool,
+    paging_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TranslationProbeReport {
     attempted: bool,
     before_crmd: usize,
@@ -686,13 +704,14 @@ pub fn flush_tlb_all() {
     }
 }
 
-/// Record an address-space switch request.
+/// Install a LoongArch64 address-space root token.
 ///
-/// The early LoongArch64 backend does not yet program `CSR.PGDL`/`CSR.PGDH`,
-/// page-walk CSRs, or enable translated addressing, so this function is only a
-/// checked boundary for the future `mm::init` integration.
+/// This programs the root, page-walk and DMW CSRs used by the software refill
+/// path, then flushes stale local TLB entries. It intentionally does not set
+/// `CSR.CRMD.PG`; callers still need a fully mapped kernel, refill path and
+/// trap-return path before enabling translated execution permanently.
 pub fn activate_token(token: usize) {
-    let _root_ppn = token_ppn(token);
+    install_token_root(token, planned_page_walk_config());
     flush_tlb_all();
 }
 
@@ -709,13 +728,12 @@ pub fn report_status() {
     let hardware_walk = inspect_hardware_walk_capability();
     let refill_vector = inspect_tlb_refill_vector();
     let tlb_probe = inspect_early_tlb_fill_probe(&early_root);
+    let activate_probe = inspect_activate_token_probe(early_root.token, plan);
     let translation_ready = inspect_translation_enable_readiness(
         &early_root,
-        install,
-        plan,
+        activate_probe,
         &readiness,
         walk_layout,
-        after,
     );
     let translation_probe =
         inspect_translation_probe(&early_root, &translation_ready, &tlb_probe);
@@ -822,6 +840,17 @@ pub fn report_status() {
         install.rvacfg,
         install.dmwin0,
         install.dmwin1
+    ));
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] paging activate-token token={:#x} root={:#x} pgdl={:#x} pgdh={:#x} root_match={} csr_match={} dmw_match={} pg={}\n",
+        activate_probe.token,
+        activate_probe.root_addr,
+        activate_probe.pgdl,
+        activate_probe.pgdh,
+        activate_probe.root_match,
+        activate_probe.csr_match,
+        activate_probe.dmw_match,
+        activate_probe.paging_enabled
     ));
     platform::console_write_fmt(format_args!(
         "[kernel-la] paging csr-after pgdl={:#x} pgdh={:#x} pwctl0={:#x} pwctl1={:#x} stlbps={:#x} rvacfg={:#x} da={} pg={}\n",
@@ -1145,34 +1174,26 @@ fn inspect_linux_compat_pte_report(
 
 fn inspect_translation_enable_readiness(
     early_root: &EarlyRootTableReport,
-    install: EarlyPageWalkInstall,
-    plan: PageWalkConfig,
+    activate_probe: ActivateTokenProbeReport,
     readiness: &EarlyWalkReadiness,
     walk_layout: PageWalkLayoutReport,
-    after: PagingRegisters,
 ) -> TranslationEnableReadiness {
     extern "C" {
         fn loongarch_trap_entry();
     }
-    let root_addr = early_root.root_ppn << PAGE_SIZE_BITS;
     let eentry = read_csr::<CSR_EENTRY>();
-    let root_match = install.installed && after.pgdl == root_addr && after.pgdh == root_addr;
-    let csr_match = after.pwctl0 == plan.pwctl0
-        && after.pwctl1 == plan.pwctl1
-        && after.stlbpgsize == plan.stlbpgsize
-        && after.rvacfg == plan.rvacfg;
-    let dmw_match = after.dmwin0 == planned_dmwin0() && after.dmwin1 == planned_dmwin1();
     let eentry_match = eentry == loongarch_trap_entry as *const () as usize;
     let eentry_walk = software_walk_leaf(eentry).is_some();
     let report_walk = software_walk_leaf(report_status as *const () as usize).is_some();
     let enable_check_walk =
         software_walk_leaf(inspect_translation_enable_readiness as *const () as usize).is_some();
-    let target_crmd = (after.crmd | CRMD_PG) & !CRMD_DA;
+    let current_crmd = read_csr::<CSR_CRMD>();
+    let target_crmd = (current_crmd | CRMD_PG) & !CRMD_DA;
     let prerequisites_met = early_root.kernel_complete
         && walk_layout.matches_software_walk
-        && root_match
-        && csr_match
-        && dmw_match
+        && activate_probe.root_match
+        && activate_probe.csr_match
+        && activate_probe.dmw_match
         && eentry_match
         && eentry_walk
         && report_walk
@@ -1182,20 +1203,45 @@ fn inspect_translation_enable_readiness(
         && readiness.boot_stack_entry.is_some()
         && readiness.early_table_entry.is_some()
         && readiness.uart_entry.is_some()
-        && after.crmd & CRMD_PG == 0;
+        && current_crmd & CRMD_PG == 0;
     TranslationEnableReadiness {
-        current_crmd: after.crmd,
+        current_crmd,
         target_crmd,
         eentry,
-        root_addr,
-        root_match,
-        csr_match,
-        dmw_match,
+        root_addr: activate_probe.root_addr,
+        root_match: activate_probe.root_match,
+        csr_match: activate_probe.csr_match,
+        dmw_match: activate_probe.dmw_match,
         eentry_match,
         eentry_walk,
         report_walk,
         enable_check_walk,
         prerequisites_met,
+    }
+}
+
+fn inspect_activate_token_probe(token: usize, plan: PageWalkConfig) -> ActivateTokenProbeReport {
+    activate_token(token);
+    let registers = read_registers();
+    let root_addr = token_ppn(token) << PAGE_SIZE_BITS;
+    ActivateTokenProbeReport {
+        token,
+        root_addr,
+        pgdl: registers.pgdl,
+        pgdh: registers.pgdh,
+        pwctl0: registers.pwctl0,
+        pwctl1: registers.pwctl1,
+        stlbpgsize: registers.stlbpgsize,
+        rvacfg: registers.rvacfg,
+        dmwin0: registers.dmwin0,
+        dmwin1: registers.dmwin1,
+        root_match: registers.pgdl == root_addr && registers.pgdh == root_addr,
+        csr_match: registers.pwctl0 == plan.pwctl0
+            && registers.pwctl1 == plan.pwctl1
+            && registers.stlbpgsize == plan.stlbpgsize
+            && registers.rvacfg == plan.rvacfg,
+        dmw_match: registers.dmwin0 == planned_dmwin0() && registers.dmwin1 == planned_dmwin1(),
+        paging_enabled: registers.crmd & CRMD_PG != 0,
     }
 }
 
@@ -1307,7 +1353,22 @@ fn install_early_page_walk(
             installed: false,
         };
     }
-    let root_addr = early_root.root_ppn << PAGE_SIZE_BITS;
+    let install = install_token_root(make_token(early_root.root_ppn), plan);
+    EarlyPageWalkInstall {
+        pgdl: install.pgdl,
+        pgdh: install.pgdh,
+        pwctl0: install.pwctl0,
+        pwctl1: install.pwctl1,
+        stlbpgsize: install.stlbpgsize,
+        rvacfg: install.rvacfg,
+        dmwin0: install.dmwin0,
+        dmwin1: install.dmwin1,
+        installed: true,
+    }
+}
+
+fn install_token_root(token: usize, plan: PageWalkConfig) -> ActivateTokenProbeReport {
+    let root_addr = token_ppn(token) << PAGE_SIZE_BITS;
     let dmwin0 = planned_dmwin0();
     let dmwin1 = planned_dmwin1();
     compiler_fence(Ordering::Release);
@@ -1319,9 +1380,10 @@ fn install_early_page_walk(
     write_csr::<CSR_DMWIN1>(dmwin1);
     write_csr::<CSR_PGDL>(root_addr);
     write_csr::<CSR_PGDH>(root_addr);
-    flush_tlb_all();
     compiler_fence(Ordering::Acquire);
-    EarlyPageWalkInstall {
+    ActivateTokenProbeReport {
+        token,
+        root_addr,
         pgdl: root_addr,
         pgdh: root_addr,
         pwctl0: plan.pwctl0,
@@ -1330,7 +1392,10 @@ fn install_early_page_walk(
         rvacfg: plan.rvacfg,
         dmwin0,
         dmwin1,
-        installed: true,
+        root_match: true,
+        csr_match: true,
+        dmw_match: true,
+        paging_enabled: read_csr::<CSR_CRMD>() & CRMD_PG != 0,
     }
 }
 
