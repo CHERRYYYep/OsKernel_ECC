@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+#[macro_use]
+extern crate bitflags;
+
 use alloc::boxed::Box;
 use buddy_system_allocator::LockedHeap;
 use core::alloc::Layout;
@@ -20,24 +23,36 @@ macro_rules! println {
     };
 }
 
+macro_rules! info {
+    ($fmt: literal $(, $($arg: tt)+)?) => {
+        $crate::arch::platform::console_write_fmt(format_args!(concat!("[kernel-la] ", $fmt, "\n") $(, $($arg)+)?))
+    };
+}
+
 #[path = "../mm/address.rs"]
 pub mod address;
+#[path = "../arch/mod.rs"]
+mod arch;
 #[path = "../config.rs"]
 mod config;
 #[path = "../mm/frame_allocator.rs"]
 mod frame_allocator;
+#[path = "../mm/memory_set.rs"]
+mod memory_set;
+#[path = "../mm/page_table.rs"]
+mod page_table;
 #[path = "../mm/pte.rs"]
 pub mod pte;
 #[path = "../sync/up.rs"]
 mod sync;
-#[path = "../arch/mod.rs"]
-mod arch;
 #[path = "../timer.rs"]
 mod timer;
 
-use address::{PhysAddr, PhysPageNum, VirtAddr};
+use address::{PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum};
 use arch::{context, paging, pci, platform, switch, trap, trap_context};
-use frame_allocator::{frame_alloc, init_frame_allocator};
+use frame_allocator::{frame_alloc, init_frame_allocator, FrameTracker};
+use memory_set::MemorySet;
+use page_table::PageTable;
 use pte::{PTEFlags, PageTableEntry};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
@@ -89,6 +104,7 @@ pub extern "C" fn rust_main_la() -> ! {
     report_platform_plan();
     report_frame_allocator_plan();
     run_frame_allocator_probe();
+    run_kernel_memory_set_probe();
     report_address_plan();
     report_pte_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
@@ -183,6 +199,31 @@ fn run_frame_allocator_probe() {
         "[kernel-la] frame allocator probe first_ppn={first_ppn:#x} recycled_ppn={recycled_ppn:#x} recycled_match={}\n",
         first_ppn == recycled_ppn
     ));
+}
+
+fn run_kernel_memory_set_probe() {
+    platform::console_write_str("[kernel-la] kernel memory set probe begin\n");
+    let memory_set = MemorySet::new_kernel();
+    let token = memory_set.token();
+    let kernel_space_token = memory_set::kernel_token();
+    let area_count = memory_set.areas.len();
+    let shared_count = memory_set.areas.iter().filter(|area| area.shared).count();
+    let trampoline_mapped = memory_set
+        .translate(VirtAddr::from(config::TRAMPOLINE).floor())
+        .is_some();
+    let kernel_mapped = memory_set
+        .translate(VirtAddr::from(platform::KERNEL_BASE).floor())
+        .is_some();
+    let uart_mapped = memory_set
+        .translate(VirtAddr::from(platform::UART_BASE).floor())
+        .is_some();
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] kernel memory set probe token={token:#x} kernel_space_token={kernel_space_token:#x} areas={area_count} shared={shared_count} trampoline={} kernel={} uart={}\n",
+        trampoline_mapped,
+        kernel_mapped,
+        uart_mapped
+    ));
+    drop(memory_set);
 }
 
 fn run_generic_timer_probe() {

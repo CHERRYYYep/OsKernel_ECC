@@ -10,17 +10,21 @@ mod address;
 mod frame_allocator;
 mod heap_allocator;
 mod memory_set;
+mod memory_set_user;
 mod page_table;
+mod page_table_user;
 mod pte;
 
 use address::VPNRange;
 pub use address::{PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
 pub use frame_allocator::{frame_alloc, frame_dealloc, FrameTracker};
 pub use memory_set::remap_test;
-pub use memory_set::{kernel_token, ElfInfo, MapPermission, MemorySet, KERNEL_SPACE};
-pub use page_table::{
-    translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
-    UserBuffer, UserBufferIterator,
+pub use memory_set::{kernel_token, MapPermission, MemorySet, KERNEL_SPACE};
+pub use memory_set_user::ElfInfo;
+pub use page_table::PageTable;
+pub use page_table_user::{
+    translated_byte_buffer, translated_ref, translated_refmut, translated_str, UserBuffer,
+    UserBufferIterator,
 };
 use pte::PTEFlags;
 pub use pte::PageTableEntry;
