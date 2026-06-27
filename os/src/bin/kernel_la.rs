@@ -62,6 +62,7 @@ pub extern "C" fn rust_main_la() -> ! {
     loongarch64::paging::report_status();
     loongarch64::switch::report_status();
     loongarch64::switch::run_switch_probe();
+    loongarch64::switch::run_scheduler_probe();
     let ticks = loongarch64::platform::read_timer();
     loongarch64::platform::console_write_fmt(format_args!("[kernel-la] timer ticks={ticks}\n"));
     loongarch64::platform::set_timer(ticks + 1);

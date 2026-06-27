@@ -214,9 +214,12 @@ LoongArch64 context switch 当前已有 early probe：
 2. `os/src/arch/loongarch64/switch.S` 导出 `__switch`，保存并恢复 `$r1`、`$r3`、`$r22` 和 `$r23..$r31`。
 3. 当前 LoongArch64 启动路径会构造一个静态栈上的 kernel context，实际通过 `__switch` 切到
    probe 入口，再通过同一个 `__switch` 切回原内核栈，并用 stage 断言验证往返控制流。
-4. 该 probe 只验证 LoongArch LP64 callee-saved context switch ABI，尚未接入 `task::run_tasks`、
-   ready queue、用户态 trap return 或正式进程调度。
-5. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
+4. 启动路径还包含一个 LoongArch-only cooperative scheduler probe：两个静态 kernel task 进入
+   FIFO 顺序，分别 `yield` 回 idle context 后再被恢复一次，用 trace `0x1234` 验证多任务轮转和
+   context continuation。
+5. 这些 probe 只验证 LoongArch LP64 callee-saved context switch ABI 和最小调度控制流，尚未接入
+   通用 `task::run_tasks`、ready queue、用户态 trap return 或正式进程调度。
+6. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
 
 ## ABI 约定
 
