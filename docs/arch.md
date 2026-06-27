@@ -38,8 +38,10 @@ ELF。当前 `kernel-la` 可在 QEMU `virt` 上启动到 `rust_main_la()` 的早
 
 `make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
 `virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核已有 early PCI ECAM config-space
-扫描，可在 bus 0 发现 QEMU virtio-blk PCI function；但尚未初始化 virtio queue、未接入
-VFS 或用户 ELF 加载，所以该镜像只作为后续阶段的运行入口固化，不会被内核读取。
+扫描，可在 bus 0 发现 QEMU virtio-blk PCI function，解析 modern virtio-pci capability，
+并为 virtio-blk BAR4 分配 early MMIO window 后读取 common cfg。当前尚未执行设备 reset、
+feature negotiation、virtio queue 初始化、块读、VFS 接入或用户 ELF 加载，所以该镜像只作为
+后续阶段的运行入口固化，不会被内核读取。
 
 ## 地址空间
 

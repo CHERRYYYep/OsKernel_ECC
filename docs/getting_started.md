@@ -171,6 +171,7 @@ timeout 8s qemu-system-loongarch64 \
 [kernel-la] trap init done
 [kernel-la] paging status=Disabled
 [kernel-la] pci scan bus0 devices=3 virtio_blk=true
+[kernel-la] virtio-blk common base=0x40000000 device_features0=<features> num_queues=1 status=0x00
 [kernel-la] scheduler probe complete trace=0x1234
 [kernel-la] timer ticks=<nonzero counter>
 [kernel-la] timer set next=<counter> delta=<delta>
@@ -178,5 +179,6 @@ timeout 8s qemu-system-loongarch64 \
 ```
 
 这条路径使用 QEMU `virt` 的 PCI virtio-blk 设备挂载 `sdcard-la.img`，但当前 LoongArch64
-内核只做 early PCI config-space 扫描，尚未初始化 virtio-blk 队列、接入 VFS、加载用户 ELF
-或进入通用 syscall dispatch，因此不会读取磁盘、运行用户程序或进入 LTP。
+内核只做 early PCI config-space 扫描、BAR4 分配和 virtio common cfg 读取，尚未执行
+feature negotiation、virtio-blk 队列初始化、块读、VFS 接入、用户 ELF 加载或进入通用
+syscall dispatch，因此不会读取磁盘、运行用户程序或进入 LTP。

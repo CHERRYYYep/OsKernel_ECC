@@ -1,6 +1,6 @@
 //! Early PCI discovery helpers for QEMU LoongArch64 `virt`.
 
-use core::ptr::read_volatile;
+use core::ptr::{read_volatile, write_volatile};
 
 use super::platform;
 
@@ -32,6 +32,25 @@ const VIRTIO_VENDOR_ID: u16 = 0x1af4;
 const VIRTIO_BLOCK_DEVICE_ID: u16 = 0x1001;
 const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
 const PCI_SUBCLASS_BLOCK: u8 = 0x80;
+const PCI_STATUS_CAPABILITIES: u16 = 1 << 4;
+const PCI_COMMAND_IO: u16 = 1 << 0;
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
+const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+const PCI_CAP_VENDOR_SPECIFIC: u8 = 0x09;
+const PCI_CAP_POINTER_OFFSET: usize = 0x34;
+const PCI_CONFIG_SPACE_SIZE: usize = 0x1000;
+const PCI_CAPABILITY_MIN_OFFSET: u8 = 0x40;
+const PCI_CAPABILITY_WALK_LIMIT: usize = 32;
+const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+const VIRTIO_PCI_CAP_PCI_CFG: u8 = 5;
+const EARLY_VIRTIO_BLK_BAR4_BASE: usize = PCI_MMIO_BASE;
+const VIRTIO_COMMON_DEVICE_FEATURE_SELECT: usize = 0x00;
+const VIRTIO_COMMON_DEVICE_FEATURE: usize = 0x04;
+const VIRTIO_COMMON_NUM_QUEUES: usize = 0x12;
+const VIRTIO_COMMON_DEVICE_STATUS: usize = 0x14;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -44,8 +63,20 @@ struct PciDevice {
     subclass: u8,
     prog_if: u8,
     header_type: u8,
-    bar0: u32,
-    bar1: u32,
+    bars: [u32; 6],
+    status: u16,
+    capability_pointer: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct VirtioPciCapability {
+    offset: u8,
+    cfg_type: u8,
+    bar: u8,
+    id: u8,
+    bar_offset: u32,
+    length: u32,
+    notify_multiplier: Option<u32>,
 }
 
 /// Report early PCI config-space visibility on LoongArch64 QEMU `virt`.
@@ -82,16 +113,60 @@ pub fn report_status() {
                 info.subclass,
                 info.prog_if,
                 info.header_type,
-                info.bar0,
-                info.bar1,
+                info.bars[0],
+                info.bars[1],
                 is_virtio_blk
             ));
+            let mut capability_device = info;
+            if is_virtio_blk {
+                platform::console_write_fmt(format_args!(
+                    "[kernel-la] virtio-blk bars [{:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}, {:#010x}]\n",
+                    info.bars[0],
+                    info.bars[1],
+                    info.bars[2],
+                    info.bars[3],
+                    info.bars[4],
+                    info.bars[5]
+                ));
+                capability_device = probe_virtio_block_bar(device, info);
+            }
+            if info.status & PCI_STATUS_CAPABILITIES != 0 {
+                platform::console_write_fmt(format_args!(
+                    "[kernel-la] pci caps {:02x}:{:02x}.{} ptr={:#04x}\n",
+                    capability_device.bus,
+                    capability_device.device,
+                    capability_device.function,
+                    capability_device.capability_pointer
+                ));
+                report_capabilities(capability_device);
+            }
         }
     }
     platform::console_write_fmt(format_args!(
         "[kernel-la] pci scan bus0 devices={} virtio_blk={}\n",
         found_count, found_virtio_blk
     ));
+}
+
+fn probe_virtio_block_bar(device: u8, info: PciDevice) -> PciDevice {
+    let bar4_size = probe_bar_size(info, 4);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] virtio-blk bar4 size={:#x} planned_base={:#x}\n",
+        bar4_size, EARLY_VIRTIO_BLK_BAR4_BASE
+    ));
+    if bar4_size == 0 || bar4_size > PCI_MMIO_SIZE {
+        return info;
+    }
+    write_bar(info, 4, EARLY_VIRTIO_BLK_BAR4_BASE as u32);
+    enable_device_memory(info);
+    let updated = read_device(info.bus, device, info.function).unwrap();
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] virtio-blk configured bar4={:#010x} command={:#06x}\n",
+        updated.bars[4],
+        read_command(updated)
+    ));
+    report_virtio_common_cfg(updated);
+    updated
 }
 
 fn read_device(bus: u8, device: u8, function: u8) -> Option<PciDevice> {
@@ -101,6 +176,7 @@ fn read_device(bus: u8, device: u8, function: u8) -> Option<PciDevice> {
         return None;
     }
     let device_id = (id >> 16) as u16;
+    let command_status = read_config_u32(bus, device, function, 0x04);
     let class = read_config_u32(bus, device, function, 0x08);
     let header = read_config_u32(bus, device, function, 0x0c);
     Some(PciDevice {
@@ -113,9 +189,258 @@ fn read_device(bus: u8, device: u8, function: u8) -> Option<PciDevice> {
         subclass: (class >> 16) as u8,
         prog_if: (class >> 8) as u8,
         header_type: ((header >> 16) & 0xff) as u8,
-        bar0: read_config_u32(bus, device, function, 0x10),
-        bar1: read_config_u32(bus, device, function, 0x14),
+        bars: [
+            read_config_u32(bus, device, function, 0x10),
+            read_config_u32(bus, device, function, 0x14),
+            read_config_u32(bus, device, function, 0x18),
+            read_config_u32(bus, device, function, 0x1c),
+            read_config_u32(bus, device, function, 0x20),
+            read_config_u32(bus, device, function, 0x24),
+        ],
+        status: (command_status >> 16) as u16,
+        capability_pointer: read_config_u8(bus, device, function, PCI_CAP_POINTER_OFFSET) & !0x3,
     })
+}
+
+fn report_capabilities(device: PciDevice) {
+    let mut offset = device.capability_pointer;
+    let mut steps = 0usize;
+    while valid_capability_offset(offset) && steps < PCI_CAPABILITY_WALK_LIMIT {
+        let cap_id = read_config_u8(device.bus, device.device, device.function, offset as usize);
+        let next = read_config_u8(
+            device.bus,
+            device.device,
+            device.function,
+            offset as usize + 1,
+        ) & !0x3;
+        platform::console_write_fmt(format_args!(
+            "[kernel-la] pci cap {:02x}:{:02x}.{} off={:#04x} id={:#04x} next={:#04x}\n",
+            device.bus, device.device, device.function, offset, cap_id, next
+        ));
+        if cap_id == PCI_CAP_VENDOR_SPECIFIC {
+            if let Some(cap) = read_virtio_capability(device, offset) {
+                platform::console_write_fmt(format_args!(
+                    "[kernel-la] virtio-pci cap type={}({}) bar={} base={:#x} id={} off={:#x} len={:#x} notify_mult={}\n",
+                    cap.cfg_type,
+                    virtio_cap_name(cap.cfg_type),
+                    cap.bar,
+                    bar_base(device, cap.bar),
+                    cap.id,
+                    cap.bar_offset,
+                    cap.length,
+                    NotifyMultiplier(cap.notify_multiplier)
+                ));
+            }
+        }
+        if next == 0 || next == offset {
+            break;
+        }
+        offset = next;
+        steps += 1;
+    }
+    if steps >= PCI_CAPABILITY_WALK_LIMIT {
+        platform::console_write_fmt(format_args!(
+            "[kernel-la] pci cap walk stopped at limit for {:02x}:{:02x}.{}\n",
+            device.bus, device.device, device.function
+        ));
+    }
+}
+
+fn read_virtio_capability(device: PciDevice, offset: u8) -> Option<VirtioPciCapability> {
+    let cfg_type = read_config_u8(device.bus, device.device, device.function, offset as usize + 3);
+    let bar = read_config_u8(device.bus, device.device, device.function, offset as usize + 4);
+    let id = read_config_u8(device.bus, device.device, device.function, offset as usize + 5);
+    let bar_offset = read_config_u32(device.bus, device.device, device.function, offset as usize + 8);
+    let length = read_config_u32(
+        device.bus,
+        device.device,
+        device.function,
+        offset as usize + 12,
+    );
+    let notify_multiplier = if cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG {
+        Some(read_config_u32(
+            device.bus,
+            device.device,
+            device.function,
+            offset as usize + 16,
+        ))
+    } else {
+        None
+    };
+    Some(VirtioPciCapability {
+        offset,
+        cfg_type,
+        bar,
+        id,
+        bar_offset,
+        length,
+        notify_multiplier,
+    })
+}
+
+fn report_virtio_common_cfg(device: PciDevice) {
+    let Some(common) = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG) else {
+        platform::console_write_str("[kernel-la] virtio-blk common cfg missing\n");
+        return;
+    };
+    let base = bar_base(device, common.bar);
+    if base == 0 {
+        platform::console_write_str("[kernel-la] virtio-blk common cfg base unavailable\n");
+        return;
+    }
+    let cfg_base = base + common.bar_offset as usize;
+    write_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE_SELECT, 0);
+    let features = read_mmio_u32(cfg_base + VIRTIO_COMMON_DEVICE_FEATURE);
+    let num_queues = read_mmio_u16(cfg_base + VIRTIO_COMMON_NUM_QUEUES);
+    let status = read_mmio_u8(cfg_base + VIRTIO_COMMON_DEVICE_STATUS);
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] virtio-blk common base={:#x} device_features0={:#010x} num_queues={} status={:#04x}\n",
+        cfg_base, features, num_queues, status
+    ));
+}
+
+fn find_virtio_capability(device: PciDevice, cfg_type: u8) -> Option<VirtioPciCapability> {
+    let mut offset = device.capability_pointer;
+    let mut steps = 0usize;
+    while valid_capability_offset(offset) && steps < PCI_CAPABILITY_WALK_LIMIT {
+        let cap_id = read_config_u8(device.bus, device.device, device.function, offset as usize);
+        let next = read_config_u8(
+            device.bus,
+            device.device,
+            device.function,
+            offset as usize + 1,
+        ) & !0x3;
+        if cap_id == PCI_CAP_VENDOR_SPECIFIC {
+            if let Some(cap) = read_virtio_capability(device, offset) {
+                if cap.cfg_type == cfg_type {
+                    return Some(cap);
+                }
+            }
+        }
+        if next == 0 || next == offset {
+            break;
+        }
+        offset = next;
+        steps += 1;
+    }
+    None
+}
+
+fn valid_capability_offset(offset: u8) -> bool {
+    offset >= PCI_CAPABILITY_MIN_OFFSET && (offset as usize + 16) <= PCI_CONFIG_SPACE_SIZE
+}
+
+fn virtio_cap_name(cfg_type: u8) -> &'static str {
+    match cfg_type {
+        VIRTIO_PCI_CAP_COMMON_CFG => "common",
+        VIRTIO_PCI_CAP_NOTIFY_CFG => "notify",
+        VIRTIO_PCI_CAP_ISR_CFG => "isr",
+        VIRTIO_PCI_CAP_DEVICE_CFG => "device",
+        VIRTIO_PCI_CAP_PCI_CFG => "pci",
+        _ => "unknown",
+    }
+}
+
+fn bar_base(device: PciDevice, bar: u8) -> usize {
+    let Some(raw) = device.bars.get(bar as usize).copied() else {
+        return 0;
+    };
+    if raw & 0x1 != 0 {
+        PCI_IO_BASE + ((raw as usize) & !0x3)
+    } else if raw & 0x6 == 0x4 {
+        let high = device
+            .bars
+            .get(bar as usize + 1)
+            .copied()
+            .unwrap_or_default() as usize;
+        (high << 32) | ((raw as usize) & !0xf)
+    } else {
+        (raw as usize) & !0xf
+    }
+}
+
+fn probe_bar_size(device: PciDevice, bar: u8) -> usize {
+    let Some(offset) = bar_config_offset(bar) else {
+        return 0;
+    };
+    let old = read_config_u32(device.bus, device.device, device.function, offset);
+    let is_64_bit_memory = old & 0x1 == 0 && old & 0x6 == 0x4;
+    let next_offset = bar_config_offset(bar + 1);
+    let old_next = next_offset.map(|next| read_config_u32(device.bus, device.device, device.function, next));
+    write_config_u32(device.bus, device.device, device.function, offset, u32::MAX);
+    if is_64_bit_memory {
+        if let Some(next) = next_offset {
+            write_config_u32(device.bus, device.device, device.function, next, u32::MAX);
+        }
+    }
+    let mask = read_config_u32(device.bus, device.device, device.function, offset);
+    let high_mask = if is_64_bit_memory {
+        next_offset.map(|next| read_config_u32(device.bus, device.device, device.function, next))
+    } else {
+        None
+    };
+    write_config_u32(device.bus, device.device, device.function, offset, old);
+    if let (Some(next), Some(old_next)) = (next_offset, old_next) {
+        write_config_u32(device.bus, device.device, device.function, next, old_next);
+    }
+    if mask == 0 || mask == u32::MAX {
+        return 0;
+    }
+    if old & 0x1 != 0 {
+        (!(mask & !0x3)).wrapping_add(1) as usize
+    } else if is_64_bit_memory {
+        let full_mask = ((high_mask.unwrap_or_default() as u64) << 32) | ((mask & !0xf) as u64);
+        (!full_mask).wrapping_add(1) as usize
+    } else {
+        (!(mask & !0xf)).wrapping_add(1) as usize
+    }
+}
+
+fn write_bar(device: PciDevice, bar: u8, value: u32) {
+    if let Some(offset) = bar_config_offset(bar) {
+        write_config_u32(device.bus, device.device, device.function, offset, value);
+        if device.bars[bar as usize] & 0x1 == 0 && device.bars[bar as usize] & 0x6 == 0x4 {
+            if let Some(next) = bar_config_offset(bar + 1) {
+                write_config_u32(device.bus, device.device, device.function, next, 0);
+            }
+        }
+    }
+}
+
+fn bar_config_offset(bar: u8) -> Option<usize> {
+    if bar < 6 {
+        Some(0x10 + (bar as usize) * 4)
+    } else {
+        None
+    }
+}
+
+fn enable_device_memory(device: PciDevice) {
+    let command = read_command(device)
+        | PCI_COMMAND_IO
+        | PCI_COMMAND_MEMORY
+        | PCI_COMMAND_BUS_MASTER;
+    write_config_u16(device.bus, device.device, device.function, 0x04, command);
+}
+
+fn read_command(device: PciDevice) -> u16 {
+    read_config_u32(device.bus, device.device, device.function, 0x04) as u16
+}
+
+struct NotifyMultiplier(Option<u32>);
+
+impl core::fmt::Display for NotifyMultiplier {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(value) => write!(f, "{value}"),
+            None => f.write_str("n/a"),
+        }
+    }
+}
+
+fn read_config_u8(bus: u8, device: u8, function: u8, offset: usize) -> u8 {
+    let aligned = read_config_u32(bus, device, function, offset & !0x3);
+    ((aligned >> ((offset & 0x3) * 8)) & 0xff) as u8
 }
 
 fn read_config_u32(bus: u8, device: u8, function: u8, offset: usize) -> u32 {
@@ -128,5 +453,58 @@ fn read_config_u32(bus: u8, device: u8, function: u8, offset: usize) -> u32 {
         // SAFETY: `addr` is inside the QEMU `virt` ECAM window described by
         // the device tree, and PCI config space requires volatile accesses.
         read_volatile(addr as *const u32)
+    }
+}
+
+fn write_config_u16(bus: u8, device: u8, function: u8, offset: usize, value: u16) {
+    let old = read_config_u32(bus, device, function, offset & !0x3);
+    let shift = (offset & 0x2) * 8;
+    let mask = 0xffffu32 << shift;
+    let new = (old & !mask) | ((value as u32) << shift);
+    write_config_u32(bus, device, function, offset & !0x3, new);
+}
+
+fn write_config_u32(bus: u8, device: u8, function: u8, offset: usize, value: u32) {
+    let addr = PCI_ECAM_BASE
+        + ((bus as usize) << 20)
+        + ((device as usize) << 15)
+        + ((function as usize) << 12)
+        + offset;
+    unsafe {
+        // SAFETY: `addr` is inside the QEMU `virt` ECAM window described by
+        // the device tree, and PCI config space requires volatile accesses.
+        write_volatile(addr as *mut u32, value);
+    }
+}
+
+fn read_mmio_u8(addr: usize) -> u8 {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        read_volatile(addr as *const u8)
+    }
+}
+
+fn read_mmio_u16(addr: usize) -> u16 {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        read_volatile(addr as *const u16)
+    }
+}
+
+fn read_mmio_u32(addr: usize) -> u32 {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        read_volatile(addr as *const u32)
+    }
+}
+
+fn write_mmio_u32(addr: usize, value: u32) {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        write_volatile(addr as *mut u32, value);
     }
 }
