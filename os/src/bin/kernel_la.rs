@@ -16,6 +16,8 @@ use core::panic::PanicInfo;
 
 #[path = "../arch/mod.rs"]
 mod arch;
+#[path = "../timer.rs"]
+mod timer;
 
 use arch::{context, paging, pci, platform, switch, trap, trap_context};
 
@@ -70,9 +72,7 @@ pub extern "C" fn rust_main_la() -> ! {
     switch::report_status();
     switch::run_switch_probe();
     switch::run_scheduler_probe();
-    let ticks = platform::read_timer();
-    platform::console_write_fmt(format_args!("[kernel-la] timer ticks={ticks}\n"));
-    platform::set_timer(ticks + 1);
+    run_generic_timer_probe();
     switch::run_trap_return_context_probe();
 }
 
@@ -127,6 +127,16 @@ fn report_frame_allocator_plan() {
         "[kernel-la] frame allocator plan start={start:#x} end={end:#x} pages={pages} memory_end={:#x}\n",
         platform::MEMORY_END
     ));
+}
+
+fn run_generic_timer_probe() {
+    let ticks = timer::get_time();
+    let millis = timer::get_time_ms();
+    let micros = timer::get_time_us();
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] generic timer ticks={ticks} ms={millis} us={micros}\n"
+    ));
+    timer::set_next_trigger();
 }
 
 fn align_up(value: usize, align: usize) -> usize {

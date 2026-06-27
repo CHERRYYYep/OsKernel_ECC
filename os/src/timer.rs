@@ -1,13 +1,17 @@
-//! RISC-V timer-related functionality
+//! Timer-related functionality shared by architecture backends.
 
-use core::cmp::Ordering;
-
-use crate::arch::platform::{read_timer, set_timer};
-use crate::config::CLOCK_FREQ;
+use crate::arch::platform::{read_timer, set_timer, CLOCK_FREQ};
+#[cfg(not(target_arch = "loongarch64"))]
 use crate::sync::UPSafeCell;
+#[cfg(not(target_arch = "loongarch64"))]
 use crate::task::{current_task, wakeup_task, TaskControlBlock};
+#[cfg(not(target_arch = "loongarch64"))]
 use alloc::collections::BinaryHeap;
+#[cfg(not(target_arch = "loongarch64"))]
 use alloc::sync::Arc;
+#[cfg(not(target_arch = "loongarch64"))]
+use core::cmp::Ordering;
+#[cfg(not(target_arch = "loongarch64"))]
 use lazy_static::*;
 /// The number of ticks per second
 const TICKS_PER_SEC: usize = 100;
@@ -28,6 +32,7 @@ pub fn get_time_ms() -> usize {
 }
 
 /// get current time in microseconds
+#[cfg(not(target_arch = "loongarch64"))]
 pub fn get_time_us() -> usize {
     let raw = ((read_timer() as u128) * (MICRO_PER_SEC as u128) / (CLOCK_FREQ as u128)) as usize;
     let mut last = LAST_TIME_US.exclusive_access();
@@ -39,12 +44,19 @@ pub fn get_time_us() -> usize {
     *last
 }
 
+/// get current time in microseconds
+#[cfg(target_arch = "loongarch64")]
+pub fn get_time_us() -> usize {
+    ((read_timer() as u128) * (MICRO_PER_SEC as u128) / (CLOCK_FREQ as u128)) as usize
+}
+
 /// Set the next timer interrupt
 pub fn set_next_trigger() {
     set_timer(get_time() + CLOCK_FREQ / TICKS_PER_SEC);
 }
 
 /// condvar for timer
+#[cfg(not(target_arch = "loongarch64"))]
 pub struct TimerCondVar {
     /// The time when the timer expires, in milliseconds
     pub expire_ms: usize,
@@ -52,12 +64,16 @@ pub struct TimerCondVar {
     pub task: Arc<TaskControlBlock>,
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
 impl PartialEq for TimerCondVar {
     fn eq(&self, other: &Self) -> bool {
         self.expire_ms == other.expire_ms
     }
 }
+#[cfg(not(target_arch = "loongarch64"))]
 impl Eq for TimerCondVar {}
+
+#[cfg(not(target_arch = "loongarch64"))]
 impl PartialOrd for TimerCondVar {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         let a = -(self.expire_ms as isize);
@@ -66,12 +82,14 @@ impl PartialOrd for TimerCondVar {
     }
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
 impl Ord for TimerCondVar {
     fn cmp(&self, other: &Self) -> Ordering {
         self.partial_cmp(other).unwrap()
     }
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
 lazy_static! {
     /// TIMERS: global instance: set of timer condvars
     static ref TIMERS: UPSafeCell<BinaryHeap<TimerCondVar>> =
@@ -80,6 +98,7 @@ lazy_static! {
 }
 
 /// Add a timer
+#[cfg(not(target_arch = "loongarch64"))]
 pub fn add_timer(expire_ms: usize, task: Arc<TaskControlBlock>) {
     trace!(
         "kernel:pid[{}] add_timer",
@@ -90,6 +109,7 @@ pub fn add_timer(expire_ms: usize, task: Arc<TaskControlBlock>) {
 }
 
 /// Remove a timer
+#[cfg(not(target_arch = "loongarch64"))]
 pub fn remove_timer(task: Arc<TaskControlBlock>) {
     //trace!("kernel:pid[{}] remove_timer", current_task().unwrap().process.upgrade().unwrap().getpid());
     trace!("kernel: remove_timer");
@@ -106,6 +126,7 @@ pub fn remove_timer(task: Arc<TaskControlBlock>) {
 }
 
 /// Check if the timer has expired
+#[cfg(not(target_arch = "loongarch64"))]
 pub fn check_timer() {
     trace!(
         "kernel:pid[{}] check_timer",

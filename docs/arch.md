@@ -211,8 +211,10 @@ RISC-V SV39 PTE flags、`satp` 和 `sfence.vma` 路径保持不变。
 
 LoongArch64 timer 当前已能通过 `rdtime.d` 读取 architectural stable counter，并通过
 `CSR.TCFG`/`CSR.TICLR` 设置下一次本地 timer。早期启动路径尚未开启全局中断、timer
-interrupt dispatch 或 scheduler tick，所以该能力只验证 platform CSR 访问，不代表已经支持
-抢占调度。QEMU `virt` 的退出设备尚未接入，`shutdown()`、`exit_success()` 和
+interrupt dispatch 或 scheduler tick；当前 LoongArch early binary 已通过通用 `timer::get_time()`、
+`timer::get_time_ms()`、`timer::get_time_us()` 和 `timer::set_next_trigger()` 做只读/设置探针，
+但依赖 task wait queue 的 timer condvar 仍只在完整内核路径编译，不代表已经支持抢占调度。
+QEMU `virt` 的退出设备尚未接入，`shutdown()`、`exit_success()` 和
 `exit_failure()` 仍会打印 unsupported 日志后 halt，验证时依赖 `timeout` 结束模拟器。
 
 ## Trap 与上下文切换
