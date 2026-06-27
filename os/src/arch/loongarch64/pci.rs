@@ -116,13 +116,22 @@ const EARLY_STACK_WORD_SIZE: u64 = 8;
 const EARLY_STACK_RANDOM_SIZE: u64 = 16;
 const EARLY_STACK_ALIGN: u64 = 16;
 const EARLY_AUXV_PAIR_COUNT: u64 = 15;
+const EARLY_AT_NULL: u64 = 0;
 const EARLY_AT_PHDR: u64 = 3;
 const EARLY_AT_PHENT: u64 = 4;
 const EARLY_AT_PHNUM: u64 = 5;
 const EARLY_AT_PAGESZ: u64 = 6;
 const EARLY_AT_BASE: u64 = 7;
+const EARLY_AT_FLAGS: u64 = 8;
 const EARLY_AT_ENTRY: u64 = 9;
+const EARLY_AT_UID: u64 = 11;
+const EARLY_AT_EUID: u64 = 12;
+const EARLY_AT_GID: u64 = 13;
+const EARLY_AT_EGID: u64 = 14;
+const EARLY_AT_CLKTCK: u64 = 17;
+const EARLY_AT_SECURE: u64 = 23;
 const EARLY_AT_RANDOM: u64 = 25;
+const EARLY_AUXV_CLKTCK: u64 = 100;
 const EARLY_TLS_TP_OFFSET: u64 = 0;
 const MUSL_LIB_PREFIX: &[u8] = b"/musl/lib/";
 const MUSL_LIBC_PATH: &[u8] = b"/musl/lib/libc.so";
@@ -528,7 +537,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
     }
     match exit_probe {
         Some(probe) => platform::console_write_fmt(format_args!(
-            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} trap_context_plan={} layout_check={}\n",
+            "[kernel-la] ext4 path read path={} len={} regular={} dir={} elf_magic={} elf_machine={:#06x} loongarch={} entry={:#x} phnum={} load_count={} interp={} max_load_end={:#x} loads={} tls={} load_plan={} load_pages={} load_pte={} load_data={} interp_path={} interp_len={} interp_entry={:#x} interp_phnum={} interp_load_count={} interp_max_load_end={:#x} interp_loads={} interp_tls={} interp_plan={} interp_pages={} interp_pte={} interp_data={} combined_plan={} stack_plan={} stack_image_plan={} trap_context_plan={} layout_check={}\n",
             MUSL_BASIC_EXIT_PATH,
             probe.meta.len,
             probe.meta.is_regular,
@@ -581,6 +590,7 @@ fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u
             ElfLoadData(&probe.interp_load_data),
             ElfCombinedPlan(&probe),
             ElfStackPlan(&probe),
+            ElfStackImagePlan(&probe),
             ElfTrapContextPlan(&probe),
             ElfLayoutCheck(&probe)
         )),
@@ -1385,6 +1395,8 @@ struct ElfCombinedPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfStackPlan<'a>(&'a EarlyExt4FileProbe);
 
+struct ElfStackImagePlan<'a>(&'a EarlyExt4FileProbe);
+
 struct ElfTrapContextPlan<'a>(&'a EarlyExt4FileProbe);
 
 struct ElfLayoutCheck<'a>(&'a EarlyExt4FileProbe);
@@ -1416,11 +1428,33 @@ struct EarlyLayoutCheck {
     at_entry_in_app: bool,
     phdr_in_app: bool,
     stack_ok: bool,
+    stack_image_ok: bool,
     trap_context_ok: bool,
     data_verified: bool,
     pte_roundtrip: bool,
     app_pages: u64,
     interp_pages: u64,
+}
+
+struct EarlyStackImagePlan {
+    word_count: u64,
+    argc_addr: u64,
+    argv_base: u64,
+    argv_null: u64,
+    envp_base: u64,
+    envp_null: u64,
+    auxv_start: u64,
+    auxv_end: u64,
+    at_random_slot: u64,
+    at_null_slot: u64,
+    words_end: u64,
+    aux_keys: [u64; EARLY_AUXV_PAIR_COUNT as usize],
+    argc_ok: bool,
+    argv_ok: bool,
+    envp_ok: bool,
+    auxv_ok: bool,
+    random_ok: bool,
+    alignment_ok: bool,
 }
 
 struct EarlyTrapContextPlan {
@@ -1475,6 +1509,36 @@ impl core::fmt::Display for ElfStackPlan<'_> {
     }
 }
 
+impl core::fmt::Display for ElfStackImagePlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Some(plan) = compute_stack_image_plan(self.0) else {
+            return f.write_str("unavailable");
+        };
+        write!(
+            f,
+            "words={},argc@{:#x},argv={:#x}..{:#x},envp={:#x}..{:#x},auxv={:#x}..{:#x},aux_keys={:?},at_random@{:#x},at_null@{:#x},end={:#x},checks=argc:{},argv:{},envp:{},auxv:{},random:{},align:{}",
+            plan.word_count,
+            plan.argc_addr,
+            plan.argv_base,
+            plan.argv_null,
+            plan.envp_base,
+            plan.envp_null,
+            plan.auxv_start,
+            plan.auxv_end,
+            plan.aux_keys,
+            plan.at_random_slot,
+            plan.at_null_slot,
+            plan.words_end,
+            plan.argc_ok,
+            plan.argv_ok,
+            plan.envp_ok,
+            plan.auxv_ok,
+            plan.random_ok,
+            plan.alignment_ok
+        )
+    }
+}
+
 impl core::fmt::Display for ElfLayoutCheck<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Some(check) = compute_layout_check(self.0) else {
@@ -1482,12 +1546,13 @@ impl core::fmt::Display for ElfLayoutCheck<'_> {
         };
         write!(
             f,
-            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},trap_context={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
+            "ok={},entry_interp={},at_entry_app={},phdr_app={},stack={},stack_image={},trap_context={},data_verified={},pte_roundtrip={},app_pages={},interp_pages={}",
             check.ok,
             check.entry_in_interp,
             check.at_entry_in_app,
             check.phdr_in_app,
             check.stack_ok,
+            check.stack_image_ok,
             check.trap_context_ok,
             check.data_verified,
             check.pte_roundtrip,
@@ -1554,6 +1619,108 @@ impl core::fmt::Display for ElfCombinedPlan<'_> {
             heap_bottom
         )
     }
+}
+
+fn compute_stack_image_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyStackImagePlan> {
+    let stack = compute_stack_plan(probe)?;
+    let argc_addr = stack.sp;
+    let argv_base = argc_addr.checked_add(EARLY_STACK_WORD_SIZE)?;
+    let argv_null = argv_base.checked_add(stack.argc.checked_mul(EARLY_STACK_WORD_SIZE)?)?;
+    let envp_base = argv_null.checked_add(EARLY_STACK_WORD_SIZE)?;
+    let envp_null = envp_base.checked_add(stack.envc.checked_mul(EARLY_STACK_WORD_SIZE)?)?;
+    let auxv_start = envp_null.checked_add(EARLY_STACK_WORD_SIZE)?;
+    let auxv_bytes = EARLY_AUXV_PAIR_COUNT
+        .checked_mul(2)?
+        .checked_mul(EARLY_STACK_WORD_SIZE)?;
+    let auxv_end = auxv_start.checked_add(auxv_bytes)?;
+    let at_random_slot =
+        auxv_start.checked_add(13u64.checked_mul(2)?.checked_mul(EARLY_STACK_WORD_SIZE)?)?;
+    let at_null_slot =
+        auxv_start.checked_add(14u64.checked_mul(2)?.checked_mul(EARLY_STACK_WORD_SIZE)?)?;
+    let word_count = 1u64
+        .checked_add(stack.argc)?
+        .checked_add(1)?
+        .checked_add(stack.envc)?
+        .checked_add(1)?
+        .checked_add(EARLY_AUXV_PAIR_COUNT.checked_mul(2)?)?;
+    let auxv = [
+        (EARLY_AT_PHDR, stack.aux_phdr),
+        (EARLY_AT_PHENT, stack.aux_phent),
+        (EARLY_AT_PHNUM, stack.aux_phnum),
+        (EARLY_AT_PAGESZ, stack.aux_pagesz),
+        (EARLY_AT_BASE, stack.aux_base),
+        (EARLY_AT_FLAGS, 0),
+        (EARLY_AT_ENTRY, stack.aux_entry),
+        (EARLY_AT_UID, 0),
+        (EARLY_AT_EUID, 0),
+        (EARLY_AT_GID, 0),
+        (EARLY_AT_EGID, 0),
+        (EARLY_AT_CLKTCK, EARLY_AUXV_CLKTCK),
+        (EARLY_AT_SECURE, 0),
+        (EARLY_AT_RANDOM, stack.aux_random),
+        (EARLY_AT_NULL, 0),
+    ];
+    let mut aux_keys = [0u64; EARLY_AUXV_PAIR_COUNT as usize];
+    let mut auxv_values_ok = true;
+    for (index, (key, value)) in auxv.iter().enumerate() {
+        aux_keys[index] = *key;
+        auxv_values_ok &= match *key {
+            EARLY_AT_PHDR => *value == stack.aux_phdr,
+            EARLY_AT_PHENT => *value == stack.aux_phent,
+            EARLY_AT_PHNUM => *value == stack.aux_phnum,
+            EARLY_AT_PAGESZ => *value == EARLY_USER_PAGE_SIZE,
+            EARLY_AT_BASE => *value == EARLY_INTERP_LOAD_BASE,
+            EARLY_AT_FLAGS | EARLY_AT_UID | EARLY_AT_EUID | EARLY_AT_GID | EARLY_AT_EGID
+            | EARLY_AT_SECURE | EARLY_AT_NULL => *value == 0,
+            EARLY_AT_ENTRY => *value == probe.elf.entry,
+            EARLY_AT_CLKTCK => *value == EARLY_AUXV_CLKTCK,
+            EARLY_AT_RANDOM => *value == stack.random_addr,
+            _ => false,
+        };
+    }
+    Some(EarlyStackImagePlan {
+        word_count,
+        argc_addr,
+        argv_base,
+        argv_null,
+        envp_base,
+        envp_null,
+        auxv_start,
+        auxv_end,
+        at_random_slot,
+        at_null_slot,
+        words_end: auxv_end,
+        aux_keys,
+        argc_ok: stack.argc == 1 && argc_addr == stack.sp,
+        argv_ok: argv_base < argv_null
+            && argv_null < envp_base
+            && stack.argv0 >= stack.string_start
+            && stack.argv0 < stack.ustack_top,
+        envp_ok: envp_base < envp_null
+            && envp_null < auxv_start
+            && stack.env0 >= stack.string_start
+            && stack.env0 < stack.ustack_top,
+        auxv_ok: auxv_start == stack.auxv_start
+            && auxv_end <= stack.random_addr
+            && auxv_end
+                == stack
+                    .sp
+                    .checked_add(word_count.checked_mul(EARLY_STACK_WORD_SIZE)?)?
+            && stack.aux_phdr != 0
+            && stack.aux_phent != 0
+            && stack.aux_phnum != 0
+            && stack.aux_pagesz == EARLY_USER_PAGE_SIZE
+            && stack.aux_base == EARLY_INTERP_LOAD_BASE
+            && stack.aux_entry == probe.elf.entry
+            && auxv_values_ok,
+        random_ok: at_random_slot < at_null_slot
+            && at_null_slot.checked_add(EARLY_STACK_WORD_SIZE * 2)? <= auxv_end
+            && stack.aux_random == stack.random_addr
+            && stack.random_addr.checked_add(EARLY_STACK_RANDOM_SIZE)? <= stack.string_start,
+        alignment_ok: stack.sp % EARLY_STACK_ALIGN == 0
+            && auxv_start % EARLY_STACK_WORD_SIZE == 0
+            && stack.random_addr % EARLY_STACK_WORD_SIZE == 4,
+    })
 }
 
 fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapContextPlan> {
@@ -1680,6 +1847,13 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && stack.argv0 < stack.ustack_top
         && stack.env0 >= stack.string_start
         && stack.env0 < stack.ustack_top;
+    let stack_image = compute_stack_image_plan(probe)?;
+    let stack_image_ok = stack_image.argc_ok
+        && stack_image.argv_ok
+        && stack_image.envp_ok
+        && stack_image.auxv_ok
+        && stack_image.random_ok
+        && stack_image.alignment_ok;
     let trap_context = compute_trap_context_plan(probe)?;
     let trap_context_ok = trap_context.entry_ok
         && trap_context.sp_ok
@@ -1696,6 +1870,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         && at_entry_in_app
         && phdr_in_app
         && stack_ok
+        && stack_image_ok
         && trap_context_ok
         && data_verified
         && pte_roundtrip;
@@ -1705,6 +1880,7 @@ fn compute_layout_check(probe: &EarlyExt4FileProbe) -> Option<EarlyLayoutCheck> 
         at_entry_in_app,
         phdr_in_app,
         stack_ok,
+        stack_image_ok,
         trap_context_ok,
         data_verified,
         pte_roundtrip,
