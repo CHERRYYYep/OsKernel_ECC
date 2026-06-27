@@ -1,6 +1,7 @@
 //! Early PCI discovery helpers for QEMU LoongArch64 `virt`.
 
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::{read_volatile, write_bytes, write_volatile};
+use core::sync::atomic::{fence, Ordering};
 
 use super::platform;
 
@@ -54,14 +55,51 @@ const VIRTIO_COMMON_DRIVER_FEATURE: usize = 0x0c;
 const VIRTIO_COMMON_QUEUE_SELECT: usize = 0x16;
 const VIRTIO_COMMON_QUEUE_SIZE: usize = 0x18;
 const VIRTIO_COMMON_QUEUE_ENABLE: usize = 0x1c;
+const VIRTIO_COMMON_QUEUE_NOTIFY_OFF: usize = 0x1e;
+const VIRTIO_COMMON_QUEUE_DESC: usize = 0x20;
+const VIRTIO_COMMON_QUEUE_DRIVER: usize = 0x28;
+const VIRTIO_COMMON_QUEUE_DEVICE: usize = 0x30;
 const VIRTIO_COMMON_NUM_QUEUES: usize = 0x12;
 const VIRTIO_COMMON_DEVICE_STATUS: usize = 0x14;
 const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
 const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
+const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 const VIRTIO_FEATURE_VERSION_1_LOW: u32 = 0;
 const VIRTIO_FEATURE_VERSION_1_HIGH: u32 = 1;
 const VIRTIO_BLK_CONFIG_CAPACITY: usize = 0x00;
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_SECTOR_SIZE: usize = 512;
+const EXT4_SUPERBLOCK_SECTOR: u64 = 2;
+const EXT4_SUPERBLOCK_MAGIC_OFFSET_IN_SECTOR: usize = 0x38;
+const VIRTQ_DESC_F_NEXT: u16 = 1;
+const VIRTQ_DESC_F_WRITE: u16 = 2;
+const EARLY_VIRTQ_SIZE: u16 = 8;
+const EARLY_VIRTQ_POLL_LIMIT: usize = 1_000_000;
+
+#[repr(C, align(4096))]
+struct EarlyVirtqDescTable([u8; 16 * EARLY_VIRTQ_SIZE as usize]);
+
+#[repr(C, align(4096))]
+struct EarlyVirtqAvail([u8; 64]);
+
+#[repr(C, align(4096))]
+struct EarlyVirtqUsed([u8; 128]);
+
+#[repr(C, align(16))]
+struct EarlyVirtioBlockHeader([u8; 16]);
+
+#[repr(C, align(512))]
+struct EarlyVirtioBlockData([u8; VIRTIO_BLK_SECTOR_SIZE]);
+
+static mut EARLY_VIRTQ_DESC: EarlyVirtqDescTable =
+    EarlyVirtqDescTable([0; 16 * EARLY_VIRTQ_SIZE as usize]);
+static mut EARLY_VIRTQ_AVAIL: EarlyVirtqAvail = EarlyVirtqAvail([0; 64]);
+static mut EARLY_VIRTQ_USED: EarlyVirtqUsed = EarlyVirtqUsed([0; 128]);
+static mut EARLY_VIRTIO_BLK_HEADER: EarlyVirtioBlockHeader = EarlyVirtioBlockHeader([0; 16]);
+static mut EARLY_VIRTIO_BLK_DATA: EarlyVirtioBlockData =
+    EarlyVirtioBlockData([0; VIRTIO_BLK_SECTOR_SIZE]);
+static mut EARLY_VIRTIO_BLK_STATUS: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
@@ -258,10 +296,30 @@ fn report_capabilities(device: PciDevice) {
 }
 
 fn read_virtio_capability(device: PciDevice, offset: u8) -> Option<VirtioPciCapability> {
-    let cfg_type = read_config_u8(device.bus, device.device, device.function, offset as usize + 3);
-    let bar = read_config_u8(device.bus, device.device, device.function, offset as usize + 4);
-    let id = read_config_u8(device.bus, device.device, device.function, offset as usize + 5);
-    let bar_offset = read_config_u32(device.bus, device.device, device.function, offset as usize + 8);
+    let cfg_type = read_config_u8(
+        device.bus,
+        device.device,
+        device.function,
+        offset as usize + 3,
+    );
+    let bar = read_config_u8(
+        device.bus,
+        device.device,
+        device.function,
+        offset as usize + 4,
+    );
+    let id = read_config_u8(
+        device.bus,
+        device.device,
+        device.function,
+        offset as usize + 5,
+    );
+    let bar_offset = read_config_u32(
+        device.bus,
+        device.device,
+        device.function,
+        offset as usize + 8,
+    );
     let length = read_config_u32(
         device.bus,
         device.device,
@@ -314,7 +372,7 @@ fn report_virtio_common_cfg(device: PciDevice) {
         cfg_base, features0, features1, num_queues, queue0_size, queue0_enable, status
     ));
     report_virtio_block_config(device);
-    probe_virtio_feature_status(cfg_base);
+    probe_virtio_block_read(device, cfg_base, queue0_size);
 }
 
 fn report_virtio_block_config(device: PciDevice) {
@@ -337,32 +395,254 @@ fn report_virtio_block_config(device: PciDevice) {
     ));
 }
 
-fn probe_virtio_feature_status(common_base: usize) {
+fn probe_virtio_block_read(device: PciDevice, common_base: usize, queue0_size: u16) {
+    let Some(notify) = find_virtio_capability(device, VIRTIO_PCI_CAP_NOTIFY_CFG) else {
+        platform::console_write_str("[kernel-la] virtio-blk notify cfg missing\n");
+        return;
+    };
+    let notify_base = bar_base(device, notify.bar);
+    let notify_multiplier = notify.notify_multiplier.unwrap_or(0) as usize;
+    if notify_base == 0 {
+        platform::console_write_str("[kernel-la] virtio-blk notify base unavailable\n");
+        return;
+    }
     write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
     let reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
-    write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
+    write_mmio_u8(
+        common_base + VIRTIO_COMMON_DEVICE_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE,
+    );
     write_mmio_u8(
         common_base + VIRTIO_COMMON_DEVICE_STATUS,
         VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
     );
     write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
-    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE, VIRTIO_FEATURE_VERSION_1_LOW);
+    write_mmio_u32(
+        common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+        VIRTIO_FEATURE_VERSION_1_LOW,
+    );
     write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
-    write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE, VIRTIO_FEATURE_VERSION_1_HIGH);
+    write_mmio_u32(
+        common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+        VIRTIO_FEATURE_VERSION_1_HIGH,
+    );
     write_mmio_u8(
         common_base + VIRTIO_COMMON_DEVICE_STATUS,
         VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
     );
     let features_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    let accepted_version1 = features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0;
+    if !accepted_version1 || queue0_size < 3 {
+        write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+        platform::console_write_fmt(format_args!(
+            "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} final_reset={:#04x}\n",
+            reset_status, features_ok_status, accepted_version1, final_reset_status
+        ));
+        return;
+    }
+    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, EARLY_VIRTQ_SIZE);
+    let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
+    let desc_addr = early_virtq_desc_addr();
+    let avail_addr = early_virtq_avail_addr();
+    let used_addr = early_virtq_used_addr();
+    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DESC, desc_addr as u64);
+    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DRIVER, avail_addr as u64);
+    write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DEVICE, used_addr as u64);
+    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_ENABLE, 1);
+    write_mmio_u8(
+        common_base + VIRTIO_COMMON_DEVICE_STATUS,
+        VIRTIO_STATUS_ACKNOWLEDGE
+            | VIRTIO_STATUS_DRIVER
+            | VIRTIO_STATUS_FEATURES_OK
+            | VIRTIO_STATUS_DRIVER_OK,
+    );
+    let driver_ok_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
+    let notify_addr =
+        notify_base + notify.bar_offset as usize + queue_notify_off as usize * notify_multiplier;
+    let read_result = issue_virtio_block_read(notify_addr, EXT4_SUPERBLOCK_SECTOR);
     write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
     let final_reset_status = read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS);
     platform::console_write_fmt(format_args!(
-        "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} final_reset={:#04x}\n",
+        "[kernel-la] virtio-blk status reset={:#04x} features_ok={:#04x} accepted_version1={} driver_ok={:#04x} final_reset={:#04x}\n",
         reset_status,
         features_ok_status,
-        features_ok_status & VIRTIO_STATUS_FEATURES_OK != 0,
+        accepted_version1,
+        driver_ok_status,
         final_reset_status
     ));
+    match read_result {
+        Some(result) => platform::console_write_fmt(format_args!(
+            "[kernel-la] virtio-blk read sector={} used_id={} used_len={} req_status={:#04x} ext4_magic={:#06x} first16={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}\n",
+            EXT4_SUPERBLOCK_SECTOR,
+            result.used_id,
+            result.used_len,
+            result.status,
+            result.ext4_magic,
+            result.first16[0],
+            result.first16[1],
+            result.first16[2],
+            result.first16[3],
+            result.first16[4],
+            result.first16[5],
+            result.first16[6],
+            result.first16[7],
+            result.first16[8],
+            result.first16[9],
+            result.first16[10],
+            result.first16[11],
+            result.first16[12],
+            result.first16[13],
+            result.first16[14],
+            result.first16[15]
+        )),
+        None => platform::console_write_fmt(format_args!(
+            "[kernel-la] virtio-blk read sector={} timeout\n",
+            EXT4_SUPERBLOCK_SECTOR
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EarlyBlockReadResult {
+    used_id: u32,
+    used_len: u32,
+    status: u8,
+    ext4_magic: u16,
+    first16: [u8; 16],
+}
+
+fn issue_virtio_block_read(notify_addr: usize, sector: u64) -> Option<EarlyBlockReadResult> {
+    clear_early_virtq();
+    let header_addr = early_virtio_blk_header_addr();
+    let data_addr = early_virtio_blk_data_addr();
+    let status_addr = early_virtio_blk_status_addr();
+    write_le_u32(header_addr, VIRTIO_BLK_T_IN);
+    write_le_u32(header_addr + 4, 0);
+    write_le_u64(header_addr + 8, sector);
+    write_virtq_desc(0, header_addr as u64, 16, VIRTQ_DESC_F_NEXT, 1);
+    write_virtq_desc(
+        1,
+        data_addr as u64,
+        VIRTIO_BLK_SECTOR_SIZE as u32,
+        VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
+        2,
+    );
+    write_virtq_desc(2, status_addr as u64, 1, VIRTQ_DESC_F_WRITE, 0);
+    write_le_u16(early_virtq_avail_addr(), 0);
+    write_le_u16(early_virtq_avail_addr() + 2, 0);
+    write_le_u16(early_virtq_avail_addr() + 4, 0);
+    fence(Ordering::Release);
+    write_le_u16(early_virtq_avail_addr() + 2, 1);
+    fence(Ordering::Release);
+    write_mmio_u16(notify_addr, 0);
+    for _ in 0..EARLY_VIRTQ_POLL_LIMIT {
+        fence(Ordering::Acquire);
+        if read_le_u16(early_virtq_used_addr() + 2) != 0 {
+            let used_id = read_le_u32(early_virtq_used_addr() + 4);
+            let used_len = read_le_u32(early_virtq_used_addr() + 8);
+            let status = read_mmio_u8(status_addr);
+            let mut first16 = [0u8; 16];
+            for (index, byte) in first16.iter_mut().enumerate() {
+                *byte = read_mmio_u8(data_addr + index);
+            }
+            let ext4_magic = read_le_u16(data_addr + EXT4_SUPERBLOCK_MAGIC_OFFSET_IN_SECTOR);
+            return Some(EarlyBlockReadResult {
+                used_id,
+                used_len,
+                status,
+                ext4_magic,
+                first16,
+            });
+        }
+    }
+    None
+}
+
+fn clear_early_virtq() {
+    unsafe {
+        // SAFETY: These static buffers are private to the single-core
+        // LoongArch64 early virtio probe and are not shared with other code.
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTQ_DESC.0) as *mut u8,
+            0,
+            16 * EARLY_VIRTQ_SIZE as usize,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTQ_AVAIL.0) as *mut u8,
+            0,
+            64,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTQ_USED.0) as *mut u8,
+            0,
+            128,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_HEADER.0) as *mut u8,
+            0,
+            16,
+        );
+        write_bytes(
+            core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_DATA.0) as *mut u8,
+            0,
+            VIRTIO_BLK_SECTOR_SIZE,
+        );
+        write_volatile(core::ptr::addr_of_mut!(EARLY_VIRTIO_BLK_STATUS), 0xff);
+    }
+}
+
+fn write_virtq_desc(index: usize, addr: u64, len: u32, flags: u16, next: u16) {
+    let desc = early_virtq_desc_addr() + index * 16;
+    write_le_u64(desc, addr);
+    write_le_u32(desc + 8, len);
+    write_le_u16(desc + 12, flags);
+    write_le_u16(desc + 14, next);
+}
+
+fn early_virtq_desc_addr() -> usize {
+    unsafe {
+        // SAFETY: The early virtqueue buffer is private to this single-core
+        // probe; this helper only exposes its stable physical address.
+        core::ptr::addr_of!(EARLY_VIRTQ_DESC.0) as *const u8 as usize
+    }
+}
+
+fn early_virtq_avail_addr() -> usize {
+    unsafe {
+        // SAFETY: The early virtqueue buffer is private to this single-core
+        // probe; this helper only exposes its stable physical address.
+        core::ptr::addr_of!(EARLY_VIRTQ_AVAIL.0) as *const u8 as usize
+    }
+}
+
+fn early_virtq_used_addr() -> usize {
+    unsafe {
+        // SAFETY: The early virtqueue buffer is private to this single-core
+        // probe; this helper only exposes its stable physical address.
+        core::ptr::addr_of!(EARLY_VIRTQ_USED.0) as *const u8 as usize
+    }
+}
+
+fn early_virtio_blk_header_addr() -> usize {
+    unsafe {
+        // SAFETY: The request header is private to this single-core probe;
+        // this helper only exposes its stable physical address.
+        core::ptr::addr_of!(EARLY_VIRTIO_BLK_HEADER.0) as *const u8 as usize
+    }
+}
+
+fn early_virtio_blk_data_addr() -> usize {
+    unsafe {
+        // SAFETY: The request data buffer is private to this single-core
+        // probe; this helper only exposes its stable physical address.
+        core::ptr::addr_of!(EARLY_VIRTIO_BLK_DATA.0) as *const u8 as usize
+    }
+}
+
+fn early_virtio_blk_status_addr() -> usize {
+    core::ptr::addr_of!(EARLY_VIRTIO_BLK_STATUS) as *const u8 as usize
 }
 
 fn find_virtio_capability(device: PciDevice, cfg_type: u8) -> Option<VirtioPciCapability> {
@@ -432,7 +712,8 @@ fn probe_bar_size(device: PciDevice, bar: u8) -> usize {
     let old = read_config_u32(device.bus, device.device, device.function, offset);
     let is_64_bit_memory = old & 0x1 == 0 && old & 0x6 == 0x4;
     let next_offset = bar_config_offset(bar + 1);
-    let old_next = next_offset.map(|next| read_config_u32(device.bus, device.device, device.function, next));
+    let old_next =
+        next_offset.map(|next| read_config_u32(device.bus, device.device, device.function, next));
     write_config_u32(device.bus, device.device, device.function, offset, u32::MAX);
     if is_64_bit_memory {
         if let Some(next) = next_offset {
@@ -482,10 +763,8 @@ fn bar_config_offset(bar: u8) -> Option<usize> {
 }
 
 fn enable_device_memory(device: PciDevice) {
-    let command = read_command(device)
-        | PCI_COMMAND_IO
-        | PCI_COMMAND_MEMORY
-        | PCI_COMMAND_BUS_MASTER;
+    let command =
+        read_command(device) | PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER;
     write_config_u16(device.bus, device.device, device.function, 0x04, command);
 }
 
@@ -597,4 +876,32 @@ fn write_mmio_u32(addr: usize, value: u32) {
         // capability offset, and MMIO requires volatile accesses.
         write_volatile(addr as *mut u32, value);
     }
+}
+
+fn write_mmio_u64(addr: usize, value: u64) {
+    unsafe {
+        // SAFETY: The address comes from a probed PCI BAR and virtio-pci
+        // capability offset, and MMIO requires volatile accesses.
+        write_volatile(addr as *mut u64, value);
+    }
+}
+
+fn read_le_u16(addr: usize) -> u16 {
+    read_mmio_u16(addr).to_le()
+}
+
+fn read_le_u32(addr: usize) -> u32 {
+    read_mmio_u32(addr).to_le()
+}
+
+fn write_le_u16(addr: usize, value: u16) {
+    write_mmio_u16(addr, value.to_le());
+}
+
+fn write_le_u32(addr: usize, value: u32) {
+    write_mmio_u32(addr, value.to_le());
+}
+
+fn write_le_u64(addr: usize, value: u64) {
+    write_mmio_u64(addr, value.to_le());
 }
