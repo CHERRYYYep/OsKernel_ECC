@@ -1,6 +1,6 @@
 //! LoongArch64 task context layout for the future scheduler path.
 
-use super::trap::trap_return;
+use crate::trap::trap_return;
 
 /// LoongArch64 kernel task context.
 ///

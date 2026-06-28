@@ -10,10 +10,12 @@ extern crate alloc;
 
 #[macro_use]
 extern crate bitflags;
+#[macro_use]
+extern crate log;
 
 use alloc::boxed::Box;
-use buddy_system_allocator::LockedHeap;
-use core::alloc::Layout;
+use alloc::string::String;
+use alloc::vec;
 use core::arch::global_asm;
 use core::panic::PanicInfo;
 
@@ -29,43 +31,34 @@ macro_rules! info {
     };
 }
 
-#[path = "../mm/address.rs"]
-pub mod address;
 #[path = "../arch/mod.rs"]
-mod arch;
+pub mod arch;
 #[path = "../config.rs"]
 mod config;
-#[path = "../mm/frame_allocator.rs"]
-mod frame_allocator;
-#[path = "../mm/memory_set.rs"]
-mod memory_set;
-#[path = "../mm/memory_set_user.rs"]
-mod memory_set_user;
-#[path = "../mm/page_table.rs"]
-mod page_table;
-#[path = "../mm/pte.rs"]
-pub mod pte;
-#[path = "../sync/up.rs"]
-mod sync;
+#[path = "../drivers/mod.rs"]
+pub mod drivers;
+#[path = "../fs/mod.rs"]
+pub mod fs;
+#[path = "../mm/mod.rs"]
+pub mod mm;
+#[path = "../sync/mod.rs"]
+pub mod sync;
+#[path = "../syscall/mod.rs"]
+pub mod syscall;
+#[path = "../task/mod.rs"]
+pub mod task;
 #[path = "../timer.rs"]
 mod timer;
+#[path = "../trap/mod.rs"]
+pub mod trap;
 
-use address::{PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum};
-use arch::{context, paging, pci, platform, switch, trap, trap_context};
-use frame_allocator::{frame_alloc, init_frame_allocator, FrameTracker};
-use memory_set::MemorySet;
-use page_table::PageTable;
-use pte::{PTEFlags, PageTableEntry};
+use arch::{context, paging, pci, platform, switch, trap as la_trap, trap_context};
+use mm::{
+    frame_alloc, init_frame_allocator, kernel_token, MemorySet, PTEFlags, PageTableEntry, PhysAddr,
+    PhysPageNum, VirtAddr,
+};
 
 global_asm!(include_str!("../arch/loongarch64/entry.S"));
-
-const EARLY_HEAP_SIZE: usize = 4 * 1024 * 1024;
-
-#[global_allocator]
-static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
-
-#[link_section = ".bss.heap"]
-static mut EARLY_HEAP: [u8; EARLY_HEAP_SIZE] = [0; EARLY_HEAP_SIZE];
 
 /// Early LoongArch64 Rust entry.
 #[no_mangle]
@@ -110,19 +103,19 @@ pub extern "C" fn rust_main_la() -> ! {
     report_address_plan();
     report_pte_plan();
     platform::console_write_str("[kernel-la] trap init begin\n");
-    trap::init();
-    let _trap_smoke_entry: fn() -> ! = trap::trigger_test_exception;
+    la_trap::init();
+    let _trap_smoke_entry: fn() -> ! = la_trap::trigger_test_exception;
     platform::console_write_str("[kernel-la] trap init done\n");
     trap_context::report_status();
-    trap::run_recoverable_probe();
-    trap::run_user_probe();
+    la_trap::run_recoverable_probe();
+    la_trap::run_user_probe();
     paging::report_status();
     pci::report_status();
     switch::report_status();
     switch::run_switch_probe();
     switch::run_scheduler_probe();
     run_generic_timer_probe();
-    switch::run_trap_return_context_probe();
+    run_basic_exit_process();
 }
 
 fn clear_bss() {
@@ -141,12 +134,7 @@ fn clear_bss() {
 }
 
 fn init_heap() {
-    unsafe {
-        // SAFETY: `EARLY_HEAP` is a private `.bss.heap` buffer and heap
-        // initialization runs once during the single-core early boot path.
-        let heap_start = core::ptr::addr_of_mut!(EARLY_HEAP) as *mut u8 as usize;
-        HEAP_ALLOCATOR.lock().init(heap_start, EARLY_HEAP_SIZE);
-    }
+    mm::init_heap();
 }
 
 fn heap_smoke_test() {
@@ -207,7 +195,7 @@ fn run_kernel_memory_set_probe() {
     platform::console_write_str("[kernel-la] kernel memory set probe begin\n");
     let memory_set = MemorySet::new_kernel();
     let token = memory_set.token();
-    let kernel_space_token = memory_set::kernel_token();
+    let kernel_space_token = kernel_token();
     let area_count = memory_set.areas.len();
     let shared_count = memory_set.areas.iter().filter(|area| area.shared).count();
     let trampoline_mapped = memory_set
@@ -236,6 +224,32 @@ fn run_generic_timer_probe() {
         "[kernel-la] generic timer ticks={ticks} ms={millis} us={micros}\n"
     ));
     timer::set_next_trigger();
+}
+
+fn run_basic_exit_process() -> ! {
+    platform::console_write_str("[kernel-la] process launch begin path=/musl/basic/exit\n");
+    task::init_idle_pid();
+    let Some(image) = pci::load_basic_exit_image() else {
+        platform::console_write_str("[kernel-la] process launch load failed\n");
+        platform::halt();
+    };
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] process launch image app_len={} interp_len={}\n",
+        image.app.len(),
+        image.interp.len()
+    ));
+    let process = task::ProcessControlBlock::spawn_root(
+        &image.app,
+        vec![String::from(image.path)],
+        String::from("/"),
+    );
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] process launch pcb pid={} queued=true\n",
+        process.getpid()
+    ));
+    drop(process);
+    task::run_tasks();
+    platform::halt();
 }
 
 fn report_address_plan() {
@@ -283,14 +297,6 @@ fn report_pte_plan() {
 
 fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
-}
-
-#[alloc_error_handler]
-fn handle_alloc_error(layout: Layout) -> ! {
-    platform::console_write_fmt(format_args!(
-        "[kernel-la] heap allocation error: {layout:?}\n"
-    ));
-    platform::halt();
 }
 
 #[panic_handler]

@@ -164,23 +164,27 @@ impl VirtPageNum {
 impl PhysAddr {
     /// Get the immutable reference of physical address
     pub fn get_ref<T>(&self) -> &'static T {
-        unsafe { (self.0 as *const T).as_ref().unwrap() }
+        let kernel_addr = paging::phys_to_kernel_addr(self.0);
+        unsafe { (kernel_addr as *const T).as_ref().unwrap() }
     }
     /// Get the mutable reference of physical address
     pub fn get_mut<T>(&self) -> &'static mut T {
-        unsafe { (self.0 as *mut T).as_mut().unwrap() }
+        let kernel_addr = paging::phys_to_kernel_addr(self.0);
+        unsafe { (kernel_addr as *mut T).as_mut().unwrap() }
     }
 }
 impl PhysPageNum {
     /// Get the reference of page table(array of ptes)
     pub fn get_pte_array(&self) -> &'static mut [PageTableEntry] {
         let pa: PhysAddr = (*self).into();
-        unsafe { core::slice::from_raw_parts_mut(pa.0 as *mut PageTableEntry, paging::PTE_COUNT) }
+        let kernel_addr = paging::phys_to_kernel_addr(pa.0);
+        unsafe { core::slice::from_raw_parts_mut(kernel_addr as *mut PageTableEntry, paging::PTE_COUNT) }
     }
     /// Get the reference of page(array of bytes)
     pub fn get_bytes_array(&self) -> &'static mut [u8] {
         let pa: PhysAddr = (*self).into();
-        unsafe { core::slice::from_raw_parts_mut(pa.0 as *mut u8, 4096) }
+        let kernel_addr = paging::phys_to_kernel_addr(pa.0);
+        unsafe { core::slice::from_raw_parts_mut(kernel_addr as *mut u8, 4096) }
     }
     /// Get the mutable reference of physical address
     pub fn get_mut<T>(&self) -> &'static mut T {

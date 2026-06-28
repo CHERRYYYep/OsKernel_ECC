@@ -5,7 +5,11 @@
 /// user app's stack size
 pub const USER_STACK_SIZE: usize = 256 * 1024;
 /// kernel stack size
+#[cfg(not(target_arch = "loongarch64"))]
 pub const KERNEL_STACK_SIZE: usize = 4096 * 2;
+/// kernel stack size
+#[cfg(target_arch = "loongarch64")]
+pub const KERNEL_STACK_SIZE: usize = 4096 * 4;
 /// kernel heap size
 pub const KERNEL_HEAP_SIZE: usize = 0x400_0000;
 /// page size : 4KB

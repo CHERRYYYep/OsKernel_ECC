@@ -15,9 +15,9 @@ mod page_table;
 mod page_table_user;
 mod pte;
 
-use address::VPNRange;
-pub use address::{PhysAddr, PhysPageNum, StepByOne, VirtAddr, VirtPageNum};
-pub use frame_allocator::{frame_alloc, frame_dealloc, FrameTracker};
+pub use address::{PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum};
+pub use frame_allocator::{frame_alloc, frame_dealloc, init_frame_allocator, FrameTracker};
+pub use heap_allocator::init_heap;
 pub use memory_set::remap_test;
 pub use memory_set::{kernel_token, MapPermission, MemorySet, KERNEL_SPACE};
 pub use memory_set_user::ElfInfo;
@@ -26,7 +26,7 @@ pub use page_table_user::{
     translated_byte_buffer, translated_ref, translated_refmut, translated_str, UserBuffer,
     UserBufferIterator,
 };
-use pte::PTEFlags;
+pub use pte::PTEFlags;
 pub use pte::PageTableEntry;
 
 /// initiate heap allocator, frame allocator and kernel space

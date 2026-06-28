@@ -2,6 +2,8 @@
 
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+#[cfg(target_arch = "loongarch64")]
+use crate::mm::frame_alloc;
 use crate::mm::{MapPermission, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::UPSafeCell;
 use alloc::{
@@ -96,6 +98,28 @@ pub struct KernelStack(pub usize);
 pub fn kstack_alloc() -> KernelStack {
     let kstack_id = KSTACK_ALLOCATOR.exclusive_access().alloc();
     let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let page_count = KERNEL_STACK_SIZE / PAGE_SIZE;
+        let mut frames = Vec::new();
+        for _ in 0..page_count {
+            frames.push(frame_alloc().expect("failed to allocate LoongArch64 kernel stack frame"));
+        }
+        frames.sort_by_key(|frame| frame.ppn.0);
+        assert!(
+            frames
+                .windows(2)
+                .all(|pair| pair[1].ppn.0 == pair[0].ppn.0 + 1),
+            "LoongArch64 direct kernel stack requires contiguous physical frames"
+        );
+        KERNEL_SPACE.exclusive_access().insert_framed_area_with_frames(
+            kstack_bottom.into(),
+            kstack_top.into(),
+            MapPermission::R | MapPermission::W,
+            frames,
+        );
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
     KERNEL_SPACE.exclusive_access().insert_framed_area(
         kstack_bottom.into(),
         kstack_top.into(),
@@ -116,6 +140,20 @@ impl Drop for KernelStack {
 }
 
 impl KernelStack {
+    /// Return the direct physical top of the kernel stack for early LoongArch64 switching.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn get_direct_top(&self) -> usize {
+        let top = self.get_top();
+        let top_byte_va = VirtAddr::from(top - 1);
+        let ppn = KERNEL_SPACE
+            .exclusive_access()
+            .page_table
+            .translate(top_byte_va.floor())
+            .expect("kernel stack top must be mapped")
+            .ppn();
+        ppn.0 * PAGE_SIZE + PAGE_SIZE
+    }
+
     /// Push a variable of type T into the top of the KernelStack and return its raw pointer
     #[allow(unused)]
     pub fn push_on_top<T>(&self, value: T) -> *mut T

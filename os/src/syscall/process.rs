@@ -557,7 +557,10 @@ pub fn sys_clone(
             if tls != 0 {
                 new_trap_cx.set_thread_pointer(tls);
             }
+            #[cfg(not(target_arch = "loongarch64"))]
             new_trap_cx.set_kernel_sp(new_task.kstack.get_top());
+            #[cfg(target_arch = "loongarch64")]
+            new_trap_cx.set_kernel_sp(new_task.kstack.get_direct_top());
             new_trap_cx.set_return_value(0);
             if (flags & CLONE_CHILD_SETTID) != 0 && child_tid != 0 {
                 *translated_refmut(current_user_token(), child_tid as *mut i32) = linux_tid as i32;

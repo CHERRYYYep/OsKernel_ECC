@@ -65,9 +65,10 @@ impl Write for Console {
 }
 
 /// Write one byte to the LoongArch64 early UART.
-pub fn console_putchar(byte: u8) {
+pub fn console_putchar(byte: usize) {
+    let byte = byte as u8;
     if byte == b'\n' {
-        console_putchar(b'\r');
+        console_putchar(b'\r' as usize);
     }
     while unsafe { read_uart(UART_LSR) } & UART_LSR_THRE == 0 {
         core::hint::spin_loop();
@@ -77,10 +78,15 @@ pub fn console_putchar(byte: u8) {
     }
 }
 
+/// Read one byte from the LoongArch64 early UART.
+pub fn console_getchar() -> usize {
+    usize::MAX
+}
+
 /// Write a string to the LoongArch64 early UART.
 pub fn console_write_str(s: &str) {
     for byte in s.bytes() {
-        console_putchar(byte);
+        console_putchar(byte as usize);
     }
 }
 

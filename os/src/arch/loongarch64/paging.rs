@@ -602,6 +602,16 @@ pub const fn mask_phys_page_num(ppn: usize) -> usize {
     ppn & PTE_PPN_MASK
 }
 
+/// Convert a physical address to a kernel-accessible address.
+pub fn phys_to_kernel_addr(addr: usize) -> usize {
+    let pa = mask_phys_addr(addr);
+    if (read_csr::<CSR_CRMD>() & CRMD_PG) != 0 {
+        DMW1_BASE | pa
+    } else {
+        pa
+    }
+}
+
 /// Mask a virtual address to the supported LA64 canonical low bits.
 pub const fn mask_virt_addr(addr: usize) -> usize {
     addr & ((1usize << VA_WIDTH) - 1)
@@ -732,6 +742,16 @@ pub fn flush_tlb_all() {
 pub fn activate_token(token: usize) {
     install_token_root(token, planned_page_walk_config());
     flush_tlb_all();
+}
+
+/// Install a LoongArch64 address-space root token and enable translated access.
+pub fn activate_token_and_enable_paging(token: usize) {
+    install_token_root(token, planned_page_walk_config());
+    flush_tlb_all();
+    let target_crmd = (read_csr::<CSR_CRMD>() | CRMD_PG) & !CRMD_DA;
+    compiler_fence(Ordering::SeqCst);
+    write_csr::<CSR_CRMD>(target_crmd);
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Install a user token and restore a kernel token without enabling paging.

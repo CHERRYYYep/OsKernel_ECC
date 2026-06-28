@@ -43,6 +43,11 @@ pub const fn mask_phys_page_num(ppn: usize) -> usize {
     ppn & ((1usize << PPN_WIDTH) - 1)
 }
 
+/// Convert a physical address to the kernel address used to access it.
+pub const fn phys_to_kernel_addr(addr: usize) -> usize {
+    addr
+}
+
 /// Mask a virtual address to the SV39 canonical low bits.
 pub const fn mask_virt_addr(addr: usize) -> usize {
     addr & ((1usize << VA_WIDTH) - 1)

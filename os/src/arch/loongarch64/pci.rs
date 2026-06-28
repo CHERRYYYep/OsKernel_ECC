@@ -8,8 +8,8 @@ use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::{paging, platform, trap, trap_context};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
-use crate::memory_set::{MapPermission, MemorySet};
-use crate::memory_set_user::ElfInfo;
+use crate::mm::{MapPermission, MemorySet, VirtAddr};
+use crate::mm::ElfInfo;
 
 /// PCI ECAM base reported by the QEMU `virt` device tree.
 pub const PCI_ECAM_BASE: usize = 0x2000_0000;
@@ -189,6 +189,16 @@ static mut EARLY_USER_STACK_BYTES: EarlyUserStackBytes =
 static mut EARLY_USER_PAGE_BYTES: EarlyUserPageBytes =
     EarlyUserPageBytes([0; EARLY_USER_PAGE_SIZE as usize]);
 
+/// User program image loaded from the LoongArch64 ext4 test disk.
+pub struct EarlyUserImage {
+    /// Application ELF bytes.
+    pub app: Vec<u8>,
+    /// Interpreter ELF bytes.
+    pub interp: Vec<u8>,
+    /// Application path used for argv[0].
+    pub path: &'static str,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PciDevice {
     bus: u8,
@@ -283,6 +293,44 @@ pub fn report_status() {
         "[kernel-la] pci scan bus0 devices={} virtio_blk={}\n",
         found_count, found_virtio_blk
     ));
+}
+
+/// Load `/musl/basic/exit` and its interpreter from the LoongArch64 disk.
+pub fn load_basic_exit_image() -> Option<EarlyUserImage> {
+    let device = find_virtio_block_device()?;
+    let device = probe_virtio_block_bar(device.device, device);
+    let common = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG)?;
+    let base = bar_base(device, common.bar);
+    if base == 0 {
+        return None;
+    }
+    let common_base = base.checked_add(common.bar_offset as usize)?;
+    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+    let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
+    let block = EarlyVirtioBlockDevice::start(device, common_base, queue0_size)?;
+    let probe = probe_ext4_file(block)?;
+    let _ = reset_virtio_device(common_base);
+    Some(EarlyUserImage {
+        app: probe.app_bytes,
+        interp: probe.interp_bytes,
+        path: MUSL_BASIC_EXIT_PATH,
+    })
+}
+
+fn find_virtio_block_device() -> Option<PciDevice> {
+    for device in 0..32 {
+        let Some(info) = read_device(0, device, 0) else {
+            continue;
+        };
+        let is_virtio_blk = info.vendor_id == VIRTIO_VENDOR_ID
+            && (info.device_id == VIRTIO_BLOCK_DEVICE_ID
+                || (info.class_code == PCI_CLASS_MASS_STORAGE
+                    && info.subclass == PCI_SUBCLASS_BLOCK));
+        if is_virtio_blk {
+            return Some(info);
+        }
+    }
+    None
 }
 
 fn probe_virtio_block_bar(device: u8, info: PciDevice) -> PciDevice {
@@ -941,7 +989,7 @@ fn copy_user_stack_image_to_memory_set(
         let Some(src) = image.get(image_offset..image_offset + copy_len) else {
             return false;
         };
-        let Some(pte) = memory_set.translate(crate::address::VirtAddr::from(current).floor())
+        let Some(pte) = memory_set.translate(VirtAddr::from(current).floor())
         else {
             return false;
         };
@@ -966,7 +1014,7 @@ fn read_user_stack_bytes(memory_set: &MemorySet, addr: u64, len: usize) -> Optio
     while copied < len {
         let page_offset = current & (PAGE_SIZE - 1);
         let copy_len = (len - copied).min(PAGE_SIZE - page_offset);
-        let pte = memory_set.translate(crate::address::VirtAddr::from(current).floor())?;
+        let pte = memory_set.translate(VirtAddr::from(current).floor())?;
         out.extend_from_slice(&pte.ppn().get_bytes_array()[page_offset..page_offset + copy_len]);
         copied += copy_len;
         current += copy_len;
@@ -1026,12 +1074,12 @@ fn report_user_task_memory_probe(
         MapPermission::R | MapPermission::W,
     );
     let stack_bottom_mapped = memory_set
-        .translate(crate::address::VirtAddr::from(ustack_bottom).floor())
+        .translate(VirtAddr::from(ustack_bottom).floor())
         .is_some();
     let stack_top_mapped = memory_set
-        .translate(crate::address::VirtAddr::from(ustack_top - 1).floor())
+        .translate(VirtAddr::from(ustack_top - 1).floor())
         .is_some();
-    let trap_cx_pte = memory_set.translate(crate::address::VirtAddr::from(trap_cx_bottom).floor());
+    let trap_cx_pte = memory_set.translate(VirtAddr::from(trap_cx_bottom).floor());
     let trap_cx_mapped = trap_cx_pte.is_some();
     let stack_plan = compute_stack_plan(probe);
     let stack_image = compute_stack_image_plan(probe);
@@ -1076,7 +1124,7 @@ fn report_user_task_memory_probe(
         }
     }
     let mut trap_context_matches = false;
-    let kernel_token = crate::memory_set::kernel_token();
+    let kernel_token = crate::mm::kernel_token();
     let kernel_sp = boot_stack_top_addr();
     let trap_handler = trap::trap_handler_addr();
     if let Some(pte) = trap_cx_pte {
@@ -1105,7 +1153,7 @@ fn report_user_task_memory_probe(
     let token_probe = if kernel_activation.can_enable_paging {
         Some(paging::probe_install_restore_token(
             memory_set.token(),
-            crate::memory_set::kernel_token(),
+            crate::mm::kernel_token(),
         ))
     } else {
         None
@@ -1113,7 +1161,7 @@ fn report_user_task_memory_probe(
     let paging_probe = if kernel_activation.can_enable_paging {
         Some(paging::probe_user_paging_window(
             memory_set.token(),
-            crate::memory_set::kernel_token(),
+            crate::mm::kernel_token(),
             report_user_task_memory_probe as *const () as usize,
             elf_info.entry,
         ))
@@ -1904,7 +1952,7 @@ impl UserMemorySetMapped {
 
     fn is_mapped(memory_set: &MemorySet, va: usize) -> bool {
         memory_set
-            .translate(crate::address::VirtAddr::from(va).floor())
+            .translate(VirtAddr::from(va).floor())
             .is_some()
     }
 }
@@ -2509,7 +2557,7 @@ fn compute_trap_context_plan(probe: &EarlyExt4FileProbe) -> Option<EarlyTrapCont
         usize::try_from(probe.interp_elf.entry.checked_add(EARLY_INTERP_LOAD_BASE)?).ok()?;
     let sp = usize::try_from(stack.sp).ok()?;
     let tp = usize::try_from(stack.tp).ok()?;
-    let kernel_token = crate::memory_set::kernel_token();
+    let kernel_token = crate::mm::kernel_token();
     let kernel_sp = boot_stack_top_addr();
     let trap_handler = trap::trap_handler_addr();
     let mut context = trap_context::TrapContext::app_init_context(

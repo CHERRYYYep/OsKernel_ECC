@@ -174,6 +174,28 @@ impl MemorySet {
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
     }
+
+    /// Add a framed area backed by caller-provided frames in virtual-page order.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn insert_framed_area_with_frames(
+        &mut self,
+        start_va: VirtAddr,
+        end_va: VirtAddr,
+        permission: MapPermission,
+        frames: Vec<FrameTracker>,
+    ) {
+        let mut map_area = MapArea::new(start_va, end_va, MapType::Framed, permission);
+        let flags = PTEFlags::from_bits(permission.bits).unwrap();
+        let mut frames = frames.into_iter();
+        for vpn in map_area.vpn_range {
+            let frame = Arc::new(frames.next().expect("not enough frames for mapped area"));
+            let ppn = frame.ppn;
+            self.page_table.map(vpn, ppn, flags);
+            map_area.data_frames.insert(vpn, frame);
+        }
+        assert!(frames.next().is_none(), "too many frames for mapped area");
+        self.areas.push(map_area);
+    }
 }
 
 pub struct MapArea {

@@ -13,6 +13,7 @@ pub fn handle_alloc_error(layout: core::alloc::Layout) -> ! {
 
 static mut HEAP_SPACE: [u8; KERNEL_HEAP_SIZE] = [0; KERNEL_HEAP_SIZE];
 
+/// Initialize the global kernel heap allocator.
 pub fn init_heap() {
     unsafe {
         let heap_start = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut u8 as usize;

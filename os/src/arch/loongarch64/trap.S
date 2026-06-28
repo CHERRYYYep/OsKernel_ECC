@@ -1,7 +1,22 @@
     .section .text.trap, "ax"
     .globl loongarch_trap_entry
 loongarch_trap_entry:
+    csrwr $t0, 0x31
+    csrwr $t1, 0x32
+    csrrd $t0, 0x1
+    andi $t0, $t0, 0x3
+    ori $t1, $zero, 0x3
+    bne $t0, $t1, 1f
+    move $t1, $sp
+    csrrd $sp, 0x30
     addi.d $sp, $sp, -320
+    st.d $t1, $sp, 24
+    b 2f
+1:
+    addi.d $sp, $sp, -320
+    addi.d $t1, $sp, 320
+    st.d $t1, $sp, 24
+2:
     st.d $zero, $sp, 0
     st.d $ra, $sp, 8
     st.d $tp, $sp, 16
@@ -13,8 +28,10 @@ loongarch_trap_entry:
     st.d $a5, $sp, 72
     st.d $a6, $sp, 80
     st.d $a7, $sp, 88
+    csrrd $t0, 0x31
     st.d $t0, $sp, 96
-    st.d $t1, $sp, 104
+    csrrd $t0, 0x32
+    st.d $t0, $sp, 104
     st.d $t2, $sp, 112
     st.d $t3, $sp, 120
     st.d $t4, $sp, 128
@@ -34,8 +51,6 @@ loongarch_trap_entry:
     st.d $s7, $sp, 240
     st.d $s8, $sp, 248
 
-    addi.d $t0, $sp, 320
-    st.d $t0, $sp, 24
     csrrd $t0, 0x6
     csrrd $t1, 0x1
     csrrd $t2, 0x5
@@ -89,6 +104,8 @@ loongarch_trap_entry:
     .globl loongarch_restore_from_trap_context
 loongarch_restore_from_trap_context:
     move $t0, $a0
+    ld.d $t1, $t0, 296
+    csrwr $t1, 0x30
     ld.d $t1, $t0, 264
     csrwr $t1, 0x1
     ld.d $t1, $t0, 256
@@ -147,6 +164,7 @@ loongarch_user_probe_enter:
     st.d $ra, $t0, 0
 
     la.local $sp, LOONGARCH_USER_PROBE_STACK_END
+    csrwr $sp, 0x30
     csrrd $t0, 0x1
     ori $t1, $zero, 3
     bstrins.d $t0, $t1, 1, 0
@@ -256,7 +274,8 @@ loongarch_tlb_refill_entry:
     csrrd $t8, 0x88
     bstrins.d $t8, $zero, 47, 0
     add.d $t8, $t8, $t6
-    srli.d $t7, $t6, 12
+    csrrd $t7, 0x88
+    bstrins.d $t7, $zero, 47, 0
 
     move $t1, $t0
     bl 1f
@@ -296,10 +315,9 @@ loongarch_tlb_refill_entry:
     andi $t5, $t2, 1
     beqz $t5, 2f
 
-    srli.d $t3, $t2, 12
-    sub.d $t3, $t3, $t7
+    bstrpick.d $t3, $t2, 47, 12
     slli.d $t3, $t3, 12
-    add.d $t4, $t8, $t3
+    add.d $t4, $t7, $t3
     srli.d $t3, $t1, 27
     andi $t3, $t3, 0xff8
     add.d $t4, $t4, $t3
@@ -307,10 +325,9 @@ loongarch_tlb_refill_entry:
     andi $t5, $t2, 1
     beqz $t5, 2f
 
-    srli.d $t3, $t2, 12
-    sub.d $t3, $t3, $t7
+    bstrpick.d $t3, $t2, 47, 12
     slli.d $t3, $t3, 12
-    add.d $t4, $t8, $t3
+    add.d $t4, $t7, $t3
     srli.d $t3, $t1, 18
     andi $t3, $t3, 0xff8
     add.d $t4, $t4, $t3
@@ -318,10 +335,9 @@ loongarch_tlb_refill_entry:
     andi $t5, $t2, 1
     beqz $t5, 2f
 
-    srli.d $t3, $t2, 12
-    sub.d $t3, $t3, $t7
+    bstrpick.d $t3, $t2, 47, 12
     slli.d $t3, $t3, 12
-    add.d $t4, $t8, $t3
+    add.d $t4, $t7, $t3
     srli.d $t3, $t1, 9
     andi $t3, $t3, 0xff8
     add.d $t4, $t4, $t3

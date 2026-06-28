@@ -108,6 +108,10 @@ pub fn add_timer(expire_ms: usize, task: Arc<TaskControlBlock>) {
     timers.push(TimerCondVar { expire_ms, task });
 }
 
+/// Add a timer on LoongArch64.
+#[cfg(target_arch = "loongarch64")]
+pub fn add_timer(_expire_ms: usize, _task: alloc::sync::Arc<crate::task::TaskControlBlock>) {}
+
 /// Remove a timer
 #[cfg(not(target_arch = "loongarch64"))]
 pub fn remove_timer(task: Arc<TaskControlBlock>) {
@@ -124,6 +128,10 @@ pub fn remove_timer(task: Arc<TaskControlBlock>) {
     timers.append(&mut temp);
     trace!("kernel: remove_timer END");
 }
+
+/// Remove a timer on LoongArch64.
+#[cfg(target_arch = "loongarch64")]
+pub fn remove_timer(_task: alloc::sync::Arc<crate::task::TaskControlBlock>) {}
 
 /// Check if the timer has expired
 #[cfg(not(target_arch = "loongarch64"))]
@@ -143,3 +151,7 @@ pub fn check_timer() {
         }
     }
 }
+
+/// Check timer expirations on LoongArch64.
+#[cfg(target_arch = "loongarch64")]
+pub fn check_timer() {}
