@@ -297,6 +297,11 @@ pub fn report_status() {
 
 /// Load `/musl/basic/exit` and its interpreter from the LoongArch64 disk.
 pub fn load_basic_exit_image() -> Option<EarlyUserImage> {
+    load_user_image(MUSL_BASIC_EXIT_PATH)
+}
+
+/// Load a LoongArch64 user ELF and its interpreter from the test disk.
+pub fn load_user_image(path: &'static str) -> Option<EarlyUserImage> {
     let device = find_virtio_block_device()?;
     let device = probe_virtio_block_bar(device.device, device);
     let common = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG)?;
@@ -308,13 +313,37 @@ pub fn load_basic_exit_image() -> Option<EarlyUserImage> {
     write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
     let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
     let block = EarlyVirtioBlockDevice::start(device, common_base, queue0_size)?;
-    let probe = probe_ext4_file(block)?;
+    let probe = probe_ext4_file_at(block, path)?;
     let _ = reset_virtio_device(common_base);
     Some(EarlyUserImage {
         app: probe.app_bytes,
         interp: probe.interp_bytes,
-        path: MUSL_BASIC_EXIT_PATH,
+        path,
     })
+}
+
+/// Read a file from the LoongArch64 test disk through the early PCI block path.
+pub fn read_file(path: &str) -> Option<Vec<u8>> {
+    let device = find_virtio_block_device()?;
+    let device = probe_virtio_block_bar(device.device, device);
+    let common = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG)?;
+    let base = bar_base(device, common.bar);
+    if base == 0 {
+        return None;
+    }
+    let common_base = base.checked_add(common.bar_offset as usize)?;
+    write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+    let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
+    let block = EarlyVirtioBlockDevice::start(device, common_base, queue0_size)?;
+    let fs = Ext4::load(Box::new(EarlyExt4Reader { block })).ok()?;
+    let metadata = fs.metadata(path).ok()?;
+    if !metadata.file_type().is_regular_file() || metadata.is_dir() {
+        let _ = reset_virtio_device(common_base);
+        return None;
+    }
+    let bytes = read_ext4_file(&fs, path, metadata.len())?;
+    let _ = reset_virtio_device(common_base);
+    Some(bytes)
 }
 
 fn find_virtio_block_device() -> Option<PciDevice> {
@@ -912,9 +941,16 @@ impl EarlyInterpPath {
 }
 
 fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> {
+    probe_ext4_file_at(block, MUSL_BASIC_EXIT_PATH)
+}
+
+fn probe_ext4_file_at(
+    block: EarlyVirtioBlockDevice,
+    path: &'static str,
+) -> Option<EarlyExt4FileProbe> {
     let fs = Ext4::load(Box::new(EarlyExt4Reader { block })).ok()?;
-    let metadata = fs.metadata(MUSL_BASIC_EXIT_PATH).ok()?;
-    let app_bytes = read_ext4_file(&fs, MUSL_BASIC_EXIT_PATH, metadata.len())?;
+    let metadata = fs.metadata(path).ok()?;
+    let app_bytes = read_ext4_file(&fs, path, metadata.len())?;
     let meta = EarlyExt4Meta {
         len: metadata.len(),
         is_regular: metadata.file_type().is_regular_file(),
@@ -924,12 +960,12 @@ fn probe_ext4_file(block: EarlyVirtioBlockDevice) -> Option<EarlyExt4FileProbe> 
         return None;
     }
     let mut header = [0u8; ELF_HEADER_SIZE];
-    fs.read_at(MUSL_BASIC_EXIT_PATH, 0, &mut header).ok()?;
+    fs.read_at(path, 0, &mut header).ok()?;
     let mut first16 = [0u8; 16];
     first16.copy_from_slice(&header[..16]);
     let elf_machine = read_le_u16_from_bytes(&header, ELF_MACHINE_OFFSET)?;
-    let elf = probe_elf_path(&fs, MUSL_BASIC_EXIT_PATH)?;
-    let load_data = probe_elf_load_data(&fs, MUSL_BASIC_EXIT_PATH, &elf)?;
+    let elf = probe_elf_path(&fs, path)?;
+    let load_data = probe_elf_load_data(&fs, path, &elf)?;
     let interp_path = map_interp_path(elf.interp?)?;
     let interp_metadata = fs.metadata(interp_path.as_bytes()).ok()?;
     if !interp_metadata.file_type().is_regular_file() || interp_metadata.is_dir() {

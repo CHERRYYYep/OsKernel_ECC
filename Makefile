@@ -26,6 +26,7 @@ SMP ?= 1
 QEMU_RISCV ?= qemu-system-riscv64
 QEMU_LA ?= qemu-system-loongarch64
 LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
+LA_USER_PATH ?= /musl/basic/exit
 CARGO ?= cargo
 RUSTC ?= rustc
 export CARGO_BUILD_TARGET := $(TARGET)
@@ -55,6 +56,7 @@ build-rv:
 build-la:
 	@echo Platform: loongarch64-qemu
 	@RUSTC='$(RUSTC)' \
+		LA_USER_PATH='$(LA_USER_PATH)' \
 		CARGO_BUILD_TARGET='$(LA_TARGET)' \
 		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
 		$(CARGO) build \

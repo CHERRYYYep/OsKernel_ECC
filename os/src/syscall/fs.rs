@@ -37,6 +37,7 @@ const LINUX_O_CREAT: u32 = 0x040;
 const LINUX_O_TRUNC: u32 = 0x200;
 const LINUX_O_APPEND: u32 = 0x400;
 const LINUX_O_NONBLOCK: u32 = 0x800;
+#[cfg(not(target_arch = "loongarch64"))]
 const LINUX_O_DIRECTORY: u32 = 0x10000;
 const LINUX_O_NOATIME: u32 = 0x40000;
 const LINUX_O_CLOEXEC: u32 = 0x80000;
@@ -601,6 +602,7 @@ fn apply_umask(mode: u32, umask: u32) -> u32 {
     mode & 0o7777 & !(umask & 0o777)
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
 fn decode_open_flags(flags: u32) -> OpenFlags {
     let mut out = OpenFlags::empty();
     if (flags & LINUX_O_RDWR) != 0 {
@@ -1017,30 +1019,22 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     } else {
         path
     };
-    let open_flags = if is_tmpfile {
-        OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::TRUNC
-    } else {
-        decode_open_flags(flags)
-    };
-    let existed_before = if !is_tmpfile && (flags & LINUX_O_CREAT) != 0 {
-        open_file(path.as_str(), OpenFlags::RDONLY).is_some()
-    } else {
-        true
-    };
-    if let Some(inode) = open_file(path.as_str(), open_flags) {
-        if !existed_before {
-            let (uid, gid, umask) = {
-                let inner = process.inner_exclusive_access();
-                (inner.euid, inner.egid, inner.umask)
-            };
-            let mode = apply_umask(_mode, umask);
-            create_metadata(path.as_str(), mode);
-            let _ = chmod_path(path.as_str(), mode);
-            let _ = chown_path(path.as_str(), uid, gid);
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let wants_write = (flags
+            & (LINUX_O_WRONLY
+                | LINUX_O_RDWR
+                | LINUX_O_CREAT
+                | LINUX_O_TRUNC
+                | LINUX_O_APPEND
+                | LINUX_O_TMPFILE))
+            != 0;
+        if wants_write {
+            return EROFS;
         }
-        if (flags & LINUX_O_APPEND) != 0 {
-            let _ = inode.seek(0, 2);
-        }
+        let Some(file) = crate::fs::open_early_readonly_file(path.as_str()) else {
+            return ENOENT;
+        };
         let mut inner = process.inner_exclusive_access();
         let Some(fd) = inner.alloc_fd() else {
             return EMFILE;
@@ -1048,15 +1042,53 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
         while inner.fd_flags.len() <= fd {
             inner.fd_flags.push(0);
         }
-        inner.fd_flags[fd] = if is_tmpfile {
-            (flags & !0x3) | LINUX_O_RDWR
+        inner.fd_flags[fd] = flags;
+        inner.fd_table[fd] = Some(Arc::new(file));
+        return fd as isize;
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        let open_flags = if is_tmpfile {
+            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::TRUNC
         } else {
-            flags
+            decode_open_flags(flags)
         };
-        inner.fd_table[fd] = Some(inode);
-        fd as isize
-    } else {
-        -2
+        let existed_before = if !is_tmpfile && (flags & LINUX_O_CREAT) != 0 {
+            open_file(path.as_str(), OpenFlags::RDONLY).is_some()
+        } else {
+            true
+        };
+        if let Some(inode) = open_file(path.as_str(), open_flags) {
+            if !existed_before {
+                let (uid, gid, umask) = {
+                    let inner = process.inner_exclusive_access();
+                    (inner.euid, inner.egid, inner.umask)
+                };
+                let mode = apply_umask(_mode, umask);
+                create_metadata(path.as_str(), mode);
+                let _ = chmod_path(path.as_str(), mode);
+                let _ = chown_path(path.as_str(), uid, gid);
+            }
+            if (flags & LINUX_O_APPEND) != 0 {
+                let _ = inode.seek(0, 2);
+            }
+            let mut inner = process.inner_exclusive_access();
+            let Some(fd) = inner.alloc_fd() else {
+                return EMFILE;
+            };
+            while inner.fd_flags.len() <= fd {
+                inner.fd_flags.push(0);
+            }
+            inner.fd_flags[fd] = if is_tmpfile {
+                (flags & !0x3) | LINUX_O_RDWR
+            } else {
+                flags
+            };
+            inner.fd_table[fd] = Some(inode);
+            fd as isize
+        } else {
+            -2
+        }
     }
 }
 

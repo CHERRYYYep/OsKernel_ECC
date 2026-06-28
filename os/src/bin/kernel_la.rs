@@ -227,9 +227,15 @@ fn run_generic_timer_probe() {
 }
 
 fn run_basic_exit_process() -> ! {
-    platform::console_write_str("[kernel-la] process launch begin path=/musl/basic/exit\n");
+    const USER_PATH: &str = match option_env!("LA_USER_PATH") {
+        Some(path) => path,
+        None => "/musl/basic/exit",
+    };
+    platform::console_write_fmt(format_args!(
+        "[kernel-la] process launch begin path={USER_PATH}\n"
+    ));
     task::init_idle_pid();
-    let Some(image) = pci::load_basic_exit_image() else {
+    let Some(image) = pci::load_user_image(USER_PATH) else {
         platform::console_write_str("[kernel-la] process launch load failed\n");
         platform::halt();
     };
@@ -241,7 +247,7 @@ fn run_basic_exit_process() -> ! {
     let process = task::ProcessControlBlock::spawn_root(
         &image.app,
         vec![String::from(image.path)],
-        String::from("/"),
+        String::from(user_cwd(image.path)),
     );
     platform::console_write_fmt(format_args!(
         "[kernel-la] process launch pcb pid={} queued=true\n",
@@ -250,6 +256,13 @@ fn run_basic_exit_process() -> ! {
     drop(process);
     task::run_tasks();
     platform::halt();
+}
+
+fn user_cwd(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(index) => &path[..index],
+    }
 }
 
 fn report_address_plan() {
