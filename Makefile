@@ -13,8 +13,10 @@ LA_TOOLCHAIN ?= $(LA_RUST_SRC_VERSION)
 TARGET := $(RV_TARGET)
 MODE := release
 CARGO_TARGET_DIR ?= $(ROOT_DIR)target
-KERNEL_RV_ELF := $(CARGO_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
-KERNEL_LA_ELF := $(CARGO_TARGET_DIR)/$(LA_TARGET)/$(MODE)/kernel-la
+RV_TARGET_DIR ?= /tmp/osk-ecc-target-rv
+LA_TARGET_DIR ?= /tmp/osk-ecc-target-la
+KERNEL_RV_ELF := $(RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
+KERNEL_LA_ELF := $(LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/kernel-la
 KERNEL_RV := $(ROOT_DIR)kernel-$(RV_ARCH)
 KERNEL_LA := $(ROOT_DIR)kernel-$(LA_ARCH)
 KERNEL_ELF := $(KERNEL_RV_ELF)
@@ -52,6 +54,7 @@ kernel: build-rv
 build-rv:
 	@echo Platform: qemu
 	@RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(RV_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(RV_TARGET)' \
 		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
 		$(CARGO) build \
@@ -70,6 +73,7 @@ build-la:
 	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
 	@RUSTC='$(LA_RUSTC)' \
 		LA_USER_PATH='$(LA_USER_PATH)' \
+		CARGO_TARGET_DIR='$(LA_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(LA_TARGET)' \
 		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
 		$(LA_CARGO) build \
