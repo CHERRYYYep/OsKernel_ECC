@@ -47,6 +47,20 @@ CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS=-Cforce-frame-pointers=yes -Cl
 LoongArch64 构建使用 `loongarch64-unknown-none`、`-Zbuild-std=core,alloc,compiler_builtins`
 和 `os/src/linker-loongarch64.ld`。
 
+LoongArch64 的 `-Zbuild-std` 需要与当前 toolchain 匹配的 `rust-src`。为避免测评机网络环境
+不稳定导致 `rustup component add rust-src` 失败，仓库内已经 vendored
+`nightly-2025-01-18` 对应的源码：
+
+```text
+rustsysroot/src/nightly-2025-01-18/rust
+```
+
+`make kernel-la` 和 `make all` 会在构建前运行 `scripts/ensure-vendored-rust-src.sh`。
+如果当前 sysroot 已有 `rust-src`，脚本不会修改环境；如果缺失且 `rustc` release 为
+`1.86.0-nightly`，脚本会把仓库内的 vendored 源码软链接到当前 sysroot 的
+`lib/rustlib/src/rust`，使 `-Zbuild-std` 可以离线编译。若 toolchain 版本不匹配，脚本会报错，
+避免混用错误版本的 `rust-src`。
+
 构建产物：
 
 ```text
