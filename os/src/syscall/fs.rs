@@ -1,8 +1,10 @@
 use crate::fs::{
-    chmod_path, chown_path, create_metadata, dirent_type, ext4, file_metadata, is_busybox_applet_path,
+    chmod_path, chown_path, create_metadata, dirent_type, file_metadata, is_busybox_applet_path,
     link_path, list_root_entries, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
     rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
 };
+#[cfg(not(target_arch = "loongarch64"))]
+use crate::fs::ext4;
 use crate::mm::{
     translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
     UserBuffer, VirtAddr,
@@ -37,7 +39,6 @@ const LINUX_O_CREAT: u32 = 0x040;
 const LINUX_O_TRUNC: u32 = 0x200;
 const LINUX_O_APPEND: u32 = 0x400;
 const LINUX_O_NONBLOCK: u32 = 0x800;
-#[cfg(not(target_arch = "loongarch64"))]
 const LINUX_O_DIRECTORY: u32 = 0x10000;
 const LINUX_O_NOATIME: u32 = 0x40000;
 const LINUX_O_CLOEXEC: u32 = 0x80000;
@@ -632,6 +633,16 @@ fn inode_number(path: Option<&String>, fallback: u64) -> u64 {
     .unwrap_or(fallback)
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
+fn stat_ext4_metadata(path: &str) -> Option<ext4::Ext4Meta> {
+    ext4::ext4_metadata(path)
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn stat_ext4_metadata(_path: &str) -> Option<crate::fs::ext4::Ext4Meta> {
+    None
+}
+
 fn is_tty_path(path: &str) -> bool {
     matches!(
         path,
@@ -643,7 +654,7 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
     let path = file.path();
     let ext4_meta = path
         .as_ref()
-        .and_then(|path| ext4::ext4_metadata(path.as_str()));
+        .and_then(|path| stat_ext4_metadata(path.as_str()));
     let ino = inode_number(path.as_ref(), fallback_ino);
     let is_dir = ext4_meta
         .map(|meta| meta.is_dir)
@@ -1021,6 +1032,21 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     };
     #[cfg(target_arch = "loongarch64")]
     {
+        if let Some(inode) = crate::fs::open_early_dir(path.as_str()) {
+            let mut inner = process.inner_exclusive_access();
+            let Some(fd) = inner.alloc_fd() else {
+                return EMFILE;
+            };
+            while inner.fd_flags.len() <= fd {
+                inner.fd_flags.push(0);
+            }
+            inner.fd_flags[fd] = flags;
+            inner.fd_table[fd] = Some(Arc::new(inode));
+            return fd as isize;
+        }
+        if (flags & LINUX_O_DIRECTORY) != 0 {
+            return ENOENT;
+        }
         let wants_write = (flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) != 0;
         let wants_create = (flags & (LINUX_O_CREAT | LINUX_O_TMPFILE)) != 0;
         let wants_truncate = (flags & LINUX_O_TRUNC) != 0;
@@ -2820,6 +2846,10 @@ pub fn sys_unlinkat(dirfd: usize, name: *const u8, flags: u32) -> isize {
         if !inode.is_dir() {
             return -1;
         }
+    }
+    #[cfg(target_arch = "loongarch64")]
+    if crate::fs::remove_early_memory_file(path.as_str()) {
+        return 0;
     }
     if remove_path(path.as_str()) {
         0

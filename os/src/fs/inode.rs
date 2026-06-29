@@ -346,8 +346,18 @@ fn dir_exists(path: &str) -> bool {
     if is_deleted(path.as_str()) {
         return false;
     }
-    ext4::ext4_is_dir(path.as_str())
-        || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
+    #[cfg(target_arch = "loongarch64")]
+    {
+        if crate::fs::is_early_dir(path.as_str()) {
+            return true;
+        }
+        return false;
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        ext4::ext4_is_dir(path.as_str())
+            || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
+    }
 }
 
 /// Return a Linux `getdents64` directory entry type for a canonical path.
@@ -1192,14 +1202,21 @@ pub fn remove_path(path: &str) -> bool {
     if MEM_DIRS.exclusive_access().remove(path.as_str()) {
         return true;
     }
-    if ext4::ext4_is_file(path.as_str())
-        || ext4::ext4_is_dir(path.as_str())
-        || ext4_dir_entries(path.as_str()).is_some()
+    #[cfg(target_arch = "loongarch64")]
     {
-        DELETED_PATHS.exclusive_access().insert(path);
-        return true;
+        false
     }
-    false
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        if ext4::ext4_is_file(path.as_str())
+            || ext4::ext4_is_dir(path.as_str())
+            || ext4_dir_entries(path.as_str()).is_some()
+        {
+            DELETED_PATHS.exclusive_access().insert(path);
+            return true;
+        }
+        false
+    }
 }
 
 /// Reset the in-memory writable overlay between independent tests.

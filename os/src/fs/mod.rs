@@ -97,8 +97,14 @@ pub use inode::{
     rename_path, reset_overlay, resolve_symlink_path, symlink_path, OSInode, OpenFlags,
 };
 #[cfg(target_arch = "loongarch64")]
+pub use loongarch_early::is_known_dir as is_early_dir;
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch_early::open_dir as open_early_dir;
+#[cfg(target_arch = "loongarch64")]
 pub use loongarch_early::open_memory as open_early_memory_file;
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch_early::open_readonly as open_early_readonly_file;
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch_early::remove_memory as remove_early_memory_file;
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

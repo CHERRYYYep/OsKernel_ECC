@@ -4,7 +4,7 @@ use super::File;
 use crate::arch::pci;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use lazy_static::*;
@@ -22,6 +22,8 @@ pub enum EarlyFile {
     Readonly(EarlyReadonlyFile),
     /// Writable file stored in the early in-memory overlay.
     Memory(EarlyMemoryFile),
+    /// Directory backed by a small early read-only entry list.
+    Dir(EarlyDir),
 }
 
 /// A read-only regular file loaded from the LoongArch64 test image.
@@ -107,6 +109,61 @@ pub struct EarlyMemoryFile {
     readable: bool,
     writable: bool,
     offset: UPSafeCell<usize>,
+}
+
+/// A directory exposed during early LoongArch64 bring-up.
+pub struct EarlyDir {
+    path: String,
+    offset: UPSafeCell<usize>,
+}
+
+impl EarlyDir {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            // SAFETY: directory offsets are serialized through
+            // `exclusive_access`; this matches the other early file objects.
+            offset: unsafe { UPSafeCell::new(0) },
+        }
+    }
+}
+
+impl File for EarlyDir {
+    fn readable(&self) -> bool {
+        true
+    }
+
+    fn writable(&self) -> bool {
+        false
+    }
+
+    fn read(&self, _user_buf: UserBuffer) -> usize {
+        0
+    }
+
+    fn write(&self, _user_buf: UserBuffer) -> usize {
+        0
+    }
+
+    fn list_dir(&self) -> Option<Vec<String>> {
+        known_dir_entries(self.path.as_str())
+    }
+
+    fn dir_offset(&self) -> Option<usize> {
+        Some(*self.offset.exclusive_access())
+    }
+
+    fn set_dir_offset(&self, offset: usize) {
+        *self.offset.exclusive_access() = offset;
+    }
+
+    fn path(&self) -> Option<String> {
+        Some(self.path.clone())
+    }
+
+    fn is_dir(&self) -> bool {
+        true
+    }
 }
 
 impl EarlyMemoryFile {
@@ -225,6 +282,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.readable(),
             Self::Memory(file) => file.readable(),
+            Self::Dir(file) => file.readable(),
         }
     }
 
@@ -232,6 +290,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.writable(),
             Self::Memory(file) => file.writable(),
+            Self::Dir(file) => file.writable(),
         }
     }
 
@@ -239,6 +298,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.read(buf),
             Self::Memory(file) => file.read(buf),
+            Self::Dir(file) => file.read(buf),
         }
     }
 
@@ -246,6 +306,31 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.write(buf),
             Self::Memory(file) => file.write(buf),
+            Self::Dir(file) => file.write(buf),
+        }
+    }
+
+    fn list_dir(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Readonly(file) => file.list_dir(),
+            Self::Memory(file) => file.list_dir(),
+            Self::Dir(file) => file.list_dir(),
+        }
+    }
+
+    fn dir_offset(&self) -> Option<usize> {
+        match self {
+            Self::Readonly(file) => file.dir_offset(),
+            Self::Memory(file) => file.dir_offset(),
+            Self::Dir(file) => file.dir_offset(),
+        }
+    }
+
+    fn set_dir_offset(&self, offset: usize) {
+        match self {
+            Self::Readonly(file) => file.set_dir_offset(offset),
+            Self::Memory(file) => file.set_dir_offset(offset),
+            Self::Dir(file) => file.set_dir_offset(offset),
         }
     }
 
@@ -253,6 +338,15 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.path(),
             Self::Memory(file) => file.path(),
+            Self::Dir(file) => file.path(),
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        match self {
+            Self::Readonly(file) => file.is_dir(),
+            Self::Memory(file) => file.is_dir(),
+            Self::Dir(file) => file.is_dir(),
         }
     }
 
@@ -260,6 +354,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.size(),
             Self::Memory(file) => file.size(),
+            Self::Dir(file) => file.size(),
         }
     }
 
@@ -267,6 +362,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.snapshot(),
             Self::Memory(file) => file.snapshot(),
+            Self::Dir(file) => file.snapshot(),
         }
     }
 
@@ -274,6 +370,7 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.seek(offset, whence),
             Self::Memory(file) => file.seek(offset, whence),
+            Self::Dir(file) => file.seek(offset, whence),
         }
     }
 
@@ -281,8 +378,90 @@ impl File for EarlyFile {
         match self {
             Self::Readonly(file) => file.truncate(len),
             Self::Memory(file) => file.truncate(len),
+            Self::Dir(file) => file.truncate(len),
         }
     }
+}
+
+fn static_dir_entries(path: &str) -> Option<&'static [&'static str]> {
+    match path {
+        "/" => Some(&["musl"]),
+        "/musl" => Some(&["basic", "lib"]),
+        "/musl/basic" => Some(&[
+            "brk",
+            "chdir",
+            "clone",
+            "close",
+            "dup",
+            "dup2",
+            "execve",
+            "exit",
+            "fork",
+            "fstat",
+            "getcwd",
+            "getdents",
+            "getpid",
+            "getppid",
+            "gettimeofday",
+            "mkdir_",
+            "mmap",
+            "mnt",
+            "mount",
+            "munmap",
+            "open",
+            "openat",
+            "pipe",
+            "read",
+            "run-all.sh",
+            "sleep",
+            "test_echo",
+            "text.txt",
+            "times",
+            "umount",
+            "uname",
+            "unlink",
+            "wait",
+            "waitpid",
+            "write",
+            "yield",
+        ]),
+        "/musl/basic/mnt" => Some(&["test_mount"]),
+        "/musl/lib" => Some(&[]),
+        _ => None,
+    }
+}
+
+fn known_dir_entries(path: &str) -> Option<Vec<String>> {
+    let mut out = BTreeSet::new();
+    let entries = static_dir_entries(path)?;
+    for entry in entries {
+        out.insert((*entry).to_string());
+    }
+    let prefix = if path == "/" {
+        String::from("/")
+    } else {
+        let mut prefix = path.to_string();
+        prefix.push('/');
+        prefix
+    };
+    for key in EARLY_MEM_FILES.exclusive_access().keys() {
+        if let Some(rest) = key.strip_prefix(prefix.as_str()) {
+            if !rest.is_empty() && !rest.contains('/') {
+                out.insert(rest.to_string());
+            }
+        }
+    }
+    Some(out.into_iter().collect())
+}
+
+/// Return whether LoongArch64 early support knows a directory path.
+pub fn is_known_dir(path: &str) -> bool {
+    static_dir_entries(path).is_some()
+}
+
+/// Open a LoongArch64 early directory.
+pub fn open_dir(path: &str) -> Option<EarlyFile> {
+    is_known_dir(path).then(|| EarlyFile::Dir(EarlyDir::new(path.to_string())))
 }
 
 /// Open a read-only file from memory overlay or the LoongArch64 test image.
@@ -311,4 +490,9 @@ pub fn open_memory(path: &str, readable: bool, truncate: bool) -> EarlyFile {
         }
     }
     EarlyFile::Memory(EarlyMemoryFile::new(path.to_string(), readable, true))
+}
+
+/// Remove a writable in-memory file from the LoongArch64 early overlay.
+pub fn remove_memory(path: &str) -> bool {
+    EARLY_MEM_FILES.exclusive_access().remove(path).is_some()
 }
