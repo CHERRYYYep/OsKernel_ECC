@@ -40,9 +40,13 @@ cargo build --manifest-path os/Cargo.toml --release --locked
 
 ```text
 CARGO_BUILD_TARGET=riscv64gc-unknown-none-elf
-CARGO_TARGET_DIR=<repo>/target
+CARGO_TARGET_DIR=/tmp/osk-ecc-target-rv
 CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS=-Cforce-frame-pointers=yes -Clink-arg=-T<repo>/os/src/linker.ld
 ```
+
+RISC-V 默认先在独立的 `RV_TARGET_DIR=/tmp/osk-ecc-target-rv` 中构建，避免复用仓库内
+`target/` 中可能由不同容器或旧配置留下的产物。`make kernel-rv` 和 `make all` 完成后会把同一个
+ELF 同步到以下两个兼容路径：
 
 LoongArch64 构建使用 `loongarch64-unknown-none`、`-Zbuild-std=core,alloc,compiler_builtins`
 和 `os/src/linker-loongarch64.ld`。`Makefile` 会默认通过 rustup 选择

@@ -16,6 +16,7 @@ CARGO_TARGET_DIR ?= $(ROOT_DIR)target
 RV_TARGET_DIR ?= /tmp/osk-ecc-target-rv
 LA_TARGET_DIR ?= /tmp/osk-ecc-target-la
 KERNEL_RV_ELF := $(RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
+KERNEL_RV_COMPAT_ELF := $(CARGO_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 KERNEL_LA_ELF := $(LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/kernel-la
 KERNEL_RV := $(ROOT_DIR)kernel-$(RV_ARCH)
 KERNEL_LA := $(ROOT_DIR)kernel-$(LA_ARCH)
@@ -85,7 +86,9 @@ build-la:
 
 kernel-rv: build-rv
 	@rm -f $(KERNEL_RV)
+	@mkdir -p $(dir $(KERNEL_RV_COMPAT_ELF))
 	@cp $(KERNEL_RV_ELF) $(KERNEL_RV)
+	@cp $(KERNEL_RV_ELF) $(KERNEL_RV_COMPAT_ELF)
 
 kernel-la: build-la
 	@rm -f $(KERNEL_LA)
@@ -152,5 +155,5 @@ run-la: kernel-la
 
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
-	@rm -rf $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR)
+	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR)
 	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(ROOT_DIR)disk.img
