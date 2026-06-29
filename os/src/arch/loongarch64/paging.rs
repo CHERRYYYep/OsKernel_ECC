@@ -37,10 +37,14 @@ pub const PAGE_TABLE_LEVELS: usize = 4;
 /// Mask selecting one LoongArch64 VPN index.
 pub const VPN_INDEX_MASK: usize = PTE_COUNT - 1;
 
-/// Reserved high virtual address for the future LoongArch64 trap-return page.
-pub const TRAMPOLINE: usize = (1usize << VA_WIDTH) - PAGE_SIZE;
+/// Reserved user virtual address for the LoongArch64 trap-return page.
+///
+/// QEMU `virt` currently reports 47 usable virtual-address bits. Keep this
+/// below that architectural limit instead of using an all-ones RISC-V-style
+/// high address, which faults before the user trap context can be restored.
+pub const TRAMPOLINE: usize = (1usize << 47) - PAGE_SIZE;
 
-/// Reserved high virtual address for per-task LoongArch64 trap contexts.
+/// Reserved user virtual address for per-task LoongArch64 trap contexts.
 pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 
 /// Bit shift of the physical page number inside a LoongArch64 PTE.

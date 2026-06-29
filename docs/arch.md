@@ -156,8 +156,8 @@ page table levels:  4
 pte count/page:     512
 PA width:           48
 VA width:           48
-TRAMPOLINE:         0x0000_ffff_ffff_f000
-TRAP_CONTEXT_BASE:  0x0000_ffff_ffff_e000
+TRAMPOLINE:         0x0000_7fff_ffff_f000
+TRAP_CONTEXT_BASE:  0x0000_7fff_ffff_e000
 status:             Disabled
 ```
 
@@ -167,9 +167,9 @@ LoongArch64 硬件 PTE 位：`V`、`D`、`PLV`、`MAT`、`G`、`NR`、`NX` 和 `
 默认按 coherent cached 记录，MMIO 后续应使用 uncached MAT。中间 page-table entry 与 leaf
 mapping 分开编码：table entry 只记录下级页表 PPN 和 `V`，leaf entry 才记录权限、缓存属性和
 `NR`/`NX`。
-`TRAMPOLINE` 和 `TRAP_CONTEXT_BASE` 已作为 LoongArch64 高端用户虚拟地址保留边界接入通用
-`config.rs`；当前它们只用于让通用地址空间代码拥有架构常量，正式 LoongArch trap-return 映射和
-per-task trap context 页仍未接入 `MemorySet`。
+`TRAMPOLINE` 和 `TRAP_CONTEXT_BASE` 已作为 LoongArch64 用户虚拟地址保留边界接入通用
+`config.rs`；它们位于当前 QEMU `virt` 报告的 47-bit virtual address 范围内，避免使用
+RISC-V 风格 all-ones 高地址触发 LoongArch 地址异常。
 LoongArch64 early binary 还会通过通用 `mm/address.rs` 的 `VirtAddr`、`PhysAddr` 和
 `VirtPageNum::indexes()` 做地址换算探针，验证 kernel base、UART physical address 和 early
 用户栈样本地址在 LoongArch paging constants 下的页号、页内偏移和 VPN index。该探针只使用地址
