@@ -10,6 +10,7 @@ use ext4_view::{Ext4, Ext4Read, IoError};
 use lazy_static::*;
 
 const BLOCK_SIZE: usize = 512;
+const FILE_CACHE_LIMIT: usize = 24 * 1024 * 1024;
 
 lazy_static! {
     static ref EXT4_BOUNCE_BUFFER: UPSafeCell<[u8; BLOCK_SIZE]> =
@@ -20,6 +21,10 @@ lazy_static! {
     static ref EXT4_DIR_CACHE: UPSafeCell<
         alloc::collections::BTreeMap<String, Option<Vec<String>>>,
     > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
+    static ref EXT4_FILE_CACHE: UPSafeCell<
+        alloc::collections::BTreeMap<String, Option<Vec<u8>>>,
+    > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
+    static ref EXT4_FILE_CACHE_BYTES: UPSafeCell<usize> = unsafe { UPSafeCell::new(0) };
 }
 
 #[derive(Debug)]
@@ -151,11 +156,29 @@ pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
 
 /// Read an ext4 file from judge disk into memory.
 pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
+    let cache_key = norm(path);
+    if let Some(cached) = EXT4_FILE_CACHE
+        .exclusive_access()
+        .get(cache_key.as_str())
+        .cloned()
+    {
+        return cached;
+    }
     for p in path_variants(path) {
         if let Some(data) = with_ext4(|fs| fs.read(p.as_str()).ok()) {
+            let mut cached_bytes = EXT4_FILE_CACHE_BYTES.exclusive_access();
+            if cached_bytes.saturating_add(data.len()) <= FILE_CACHE_LIMIT {
+                *cached_bytes += data.len();
+                EXT4_FILE_CACHE
+                    .exclusive_access()
+                    .insert(cache_key, Some(data.clone()));
+            }
             return Some(data);
         }
     }
+    EXT4_FILE_CACHE
+        .exclusive_access()
+        .insert(cache_key, None);
     None
 }
 
