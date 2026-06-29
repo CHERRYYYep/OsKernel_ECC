@@ -152,4 +152,5 @@ run-la: kernel-la
 
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
-	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(ROOT_DIR)disk.img
+	@rm -rf $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR)
+	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(ROOT_DIR)disk.img
