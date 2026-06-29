@@ -18,15 +18,15 @@ fi
 SYSROOT="$("${RUSTC}" --print sysroot)"
 SYSROOT_SRC="${SYSROOT}/lib/rustlib/src/rust"
 
-if [ -f "${SYSROOT_SRC}/library/Cargo.lock" ]; then
-    exit 0
-fi
-
 RUSTC_RELEASE="$("${RUSTC}" --version --verbose | awk '/^release: / { print $2 }')"
 if [ "${RUSTC_RELEASE}" != "${EXPECTED_RELEASE}" ]; then
-    echo "missing rust-src for ${RUSTC_RELEASE}; vendored rust-src is for ${EXPECTED_RELEASE}" >&2
-    echo "install the matching rust-src component or update rustsysroot/src" >&2
+    echo "LoongArch offline build is pinned to ${EXPECTED_RELEASE}; current rustc is ${RUSTC_RELEASE}" >&2
+    echo "use the matching toolchain or update rustsysroot/src and third_party/cargo-vendor together" >&2
     exit 1
+fi
+
+if [ -f "${SYSROOT_SRC}/library/Cargo.lock" ]; then
+    exit 0
 fi
 
 if [ -e "${SYSROOT_SRC}" ] || [ -L "${SYSROOT_SRC}" ]; then

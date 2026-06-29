@@ -61,6 +61,17 @@ rustsysroot/src/nightly-2025-01-18/rust
 `lib/rustlib/src/rust`，使 `-Zbuild-std` 可以离线编译。若 toolchain 版本不匹配，脚本会报错，
 避免混用错误版本的 `rust-src`。
 
+仓库还包含 Cargo registry 依赖的离线副本：
+
+```text
+third_party/cargo-vendor
+```
+
+根目录 `.cargo/config.toml` 和 `os/.cargo/config.toml` 会把 `crates-io` 替换为这个本地目录。
+该目录同时覆盖内核自身的 crates.io 依赖，以及 LoongArch64 `-Zbuild-std` 编译标准库时
+`rust-src` 锁文件中需要的 registry 依赖。因此测评机即使没有 Cargo cache，也不应再出现
+`Fetch` 或 crates.io timeout。
+
 构建产物：
 
 ```text
