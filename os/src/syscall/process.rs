@@ -134,6 +134,18 @@ fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
 }
 
 fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
+    #[cfg(target_arch = "loongarch64")]
+    {
+        if let Some(name) = interp_path
+            .strip_prefix("/lib64/")
+            .or_else(|| interp_path.strip_prefix("/lib/"))
+        {
+            if name == "ld-linux-loongarch-lp64d.so.1" {
+                return String::from("/musl/lib/libc.so");
+            }
+            return format!("/musl/lib/{}", name);
+        }
+    }
     if let Some(name) = interp_path.strip_prefix("/lib/") {
         if exec_path.starts_with("/glibc/") {
             return format!("/glibc/lib/{}", name);
@@ -151,10 +163,51 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
     normalize_path(interp_path)
 }
 
+#[cfg(target_arch = "loongarch64")]
+fn read_exec_file(path: &str) -> Option<Vec<u8>> {
+    crate::arch::pci::read_file(path)
+}
+
+#[cfg(not(target_arch = "loongarch64"))]
+fn read_exec_file(path: &str) -> Option<Vec<u8>> {
+    open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all())
+}
+
 fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "loongarch64")]
+    if !loongarch_elf_needs_interp(elf_data) {
+        return None;
+    }
     let interp_path = elf_interp_path(elf_data)?;
     let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
-    open_file(mapped.as_str(), OpenFlags::RDONLY).map(|inode| inode.read_all())
+    read_exec_file(mapped.as_str())
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn loongarch_elf_needs_interp(elf_data: &[u8]) -> bool {
+    use xmas_elf::dynamic;
+    use xmas_elf::program::Type;
+    use xmas_elf::ElfFile;
+
+    let Ok(elf) = ElfFile::new(elf_data) else {
+        return true;
+    };
+    elf.program_iter()
+        .filter(|ph| matches!(ph.get_type(), Ok(Type::Dynamic)))
+        .flat_map(|ph| match ph.get_data(&elf) {
+            Ok(xmas_elf::program::SegmentData::Dynamic64(entries)) => entries.iter(),
+            _ => [].iter(),
+        })
+        .any(|entry| {
+            matches!(
+                entry.get_tag(),
+                Ok(dynamic::Tag::Needed)
+                    | Ok(dynamic::Tag::Rela)
+                    | Ok(dynamic::Tag::RelaSize)
+                    | Ok(dynamic::Tag::JmpRel)
+                    | Ok(dynamic::Tag::PltRelSize)
+            ) && entry.get_val().unwrap_or(0) != 0
+        })
 }
 
 #[repr(C)]
@@ -662,8 +715,8 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
             }
         }
     }
-    let app_inode = if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
-        app_inode
+    let mut all_data = if let Some(data) = read_exec_file(path.as_str()) {
+        data
     } else {
         let basename = raw_path.rsplit('/').next().unwrap_or(raw_path.as_str());
         let fallback = {
@@ -680,13 +733,12 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
         let Some(fallback) = fallback else {
             return -2;
         };
-        let Some(app_inode) = open_file(fallback.as_str(), OpenFlags::RDONLY) else {
+        let Some(data) = read_exec_file(fallback.as_str()) else {
             return -2;
         };
         path = fallback;
-        app_inode
+        data
     };
-    let mut all_data = app_inode.read_all();
     if all_data.is_empty() {
         return -8;
     }
@@ -705,10 +757,10 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
         let old_path = path.clone();
         let old_args = args_vec;
         path = resolve_interpreter_path(interpreter.as_str(), old_path.as_str());
-        let Some(interp_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+        let Some(interp_data) = read_exec_file(path.as_str()) else {
             return -2;
         };
-        all_data = interp_inode.read_all();
+        all_data = interp_data;
         if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
             return -8;
         }

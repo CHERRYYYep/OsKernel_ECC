@@ -270,7 +270,9 @@ fn handle_scheduled_user_syscall(
     crate::arch::paging::activate_token(crate::mm::kernel_token());
     let result = crate::syscall::syscall(syscall_id, args);
     let task_context = crate::task::current_trap_cx();
-    task_context.set_syscall_ret(result);
+    if syscall_id != crate::syscall::SYSCALL_EXEC || result < 0 {
+        task_context.set_syscall_ret(result);
+    }
     crate::trap::trap_return();
 }
 

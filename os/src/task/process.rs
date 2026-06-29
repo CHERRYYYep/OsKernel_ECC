@@ -15,6 +15,8 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(target_arch = "loongarch64")]
+use core::arch::asm;
 use core::cell::RefMut;
 use core::mem::size_of;
 
@@ -547,6 +549,10 @@ impl ProcessControlBlock {
         } else {
             MemorySet::from_elf(elf_data)
         };
+        #[cfg(target_arch = "loongarch64")]
+        let mut memory_set = memory_set;
+        #[cfg(target_arch = "loongarch64")]
+        memory_set.map_kernel_linear_for_probe();
         // substitute memory_set
         trace!("kernel: exec .. substitute memory_set");
         {
@@ -589,6 +595,7 @@ impl ProcessControlBlock {
         );
         trap_cx.set_thread_pointer(tp);
         *task_inner.get_trap_cx() = trap_cx;
+        sync_exec_code();
     }
 
     /// Only support processes with a single thread.
@@ -693,3 +700,17 @@ impl ProcessControlBlock {
         self.pid.0
     }
 }
+
+#[cfg(target_arch = "loongarch64")]
+fn sync_exec_code() {
+    unsafe {
+        // SAFETY: after `exec` installs freshly copied executable pages at
+        // virtual addresses that may have held the old image, LoongArch64
+        // needs a data barrier plus instruction barrier before returning to
+        // user mode so instruction fetch observes the new bytes.
+        asm!("dbar 0", "ibar 0", options(nostack));
+    }
+}
+
+#[cfg(not(target_arch = "loongarch64"))]
+fn sync_exec_code() {}
