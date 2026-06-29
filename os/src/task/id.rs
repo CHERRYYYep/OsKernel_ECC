@@ -3,7 +3,7 @@
 use super::ProcessControlBlock;
 use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 #[cfg(target_arch = "loongarch64")]
-use crate::mm::frame_alloc;
+use crate::mm::frame_alloc_contiguous;
 use crate::mm::{MapPermission, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::UPSafeCell;
 use alloc::{
@@ -101,17 +101,8 @@ pub fn kstack_alloc() -> KernelStack {
     #[cfg(target_arch = "loongarch64")]
     {
         let page_count = KERNEL_STACK_SIZE / PAGE_SIZE;
-        let mut frames = Vec::new();
-        for _ in 0..page_count {
-            frames.push(frame_alloc().expect("failed to allocate LoongArch64 kernel stack frame"));
-        }
-        frames.sort_by_key(|frame| frame.ppn.0);
-        assert!(
-            frames
-                .windows(2)
-                .all(|pair| pair[1].ppn.0 == pair[0].ppn.0 + 1),
-            "LoongArch64 direct kernel stack requires contiguous physical frames"
-        );
+        let frames = frame_alloc_contiguous(page_count)
+            .expect("failed to allocate contiguous LoongArch64 kernel stack frames");
         KERNEL_SPACE.exclusive_access().insert_framed_area_with_frames(
             kstack_bottom.into(),
             kstack_top.into(),

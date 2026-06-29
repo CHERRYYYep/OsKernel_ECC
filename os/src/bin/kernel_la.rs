@@ -235,6 +235,11 @@ fn run_basic_exit_process() -> ! {
         "[kernel-la] process launch begin path={USER_PATH}\n"
     ));
     task::init_idle_pid();
+    if USER_PATH.ends_with(".sh") {
+        task::add_script_initproc(USER_PATH);
+        task::run_tasks();
+        platform::halt();
+    }
     let Some(image) = pci::load_user_image(USER_PATH) else {
         platform::console_write_str("[kernel-la] process launch load failed\n");
         platform::halt();

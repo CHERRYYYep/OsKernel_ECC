@@ -95,8 +95,21 @@ fn strip_quotes(s: &str) -> &str {
 }
 
 fn read_text_file(path: &str) -> Option<String> {
-    let inode = open_file(path, OpenFlags::RDONLY)?;
-    String::from_utf8(inode.read_all()).ok()
+    String::from_utf8(read_regular_file(path)?).ok()
+}
+
+#[cfg(not(target_arch = "loongarch64"))]
+fn read_regular_file(path: &str) -> Option<Vec<u8>> {
+    open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all())
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn read_regular_file(path: &str) -> Option<Vec<u8>> {
+    crate::arch::pci::read_file(path)
+}
+
+fn regular_file_exists(path: &str) -> bool {
+    read_regular_file(path).is_some()
 }
 
 fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
@@ -127,7 +140,7 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
         }
         if exec_path.starts_with("/musl/") {
             let mapped = format!("/musl/lib/{}", name);
-            if open_file(mapped.as_str(), OpenFlags::RDONLY).is_some() {
+            if regular_file_exists(mapped.as_str()) {
                 return mapped;
             }
             if name == "ld-musl-riscv64.so.1" {
@@ -135,13 +148,16 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
             }
         }
     }
+    if interp_path == "/lib64/ld-linux-loongarch-lp64d.so.1" && exec_path.starts_with("/musl/") {
+        return String::from("/musl/lib/libc.so");
+    }
     canonicalize_path(interp_path)
 }
 
 fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
     let interp_path = elf_interp_path(elf_data)?;
     let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
-    open_file(mapped.as_str(), OpenFlags::RDONLY).map(|inode| inode.read_all())
+    read_regular_file(mapped.as_str())
 }
 
 fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
@@ -413,11 +429,10 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             expand_script(queue, path.as_str(), cwd);
             continue;
         }
-        let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
-            println!("#### OS COMP TEST EXEC FAIL {} ####", tokens[0]);
-            continue;
-        };
-        drop(inode);
+    if !regular_file_exists(path.as_str()) {
+        println!("#### OS COMP TEST EXEC FAIL {} ####", tokens[0]);
+        continue;
+    }
         let display = tokens[0]
             .strip_prefix("./")
             .unwrap_or(tokens[0])
@@ -636,11 +651,13 @@ fn spawn_next_action() -> bool {
                     println!("#### OS COMP TEST START {} ####", display);
                 }
                 reset_overlay();
-                let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
+                let Some(image) = read_regular_file(path.as_str()) else {
                     println!("#### OS COMP TEST EXEC FAIL {} ####", display);
                     continue;
                 };
-                let image = inode.read_all();
+                #[cfg(target_arch = "loongarch64")]
+                let proc = ProcessControlBlock::spawn_root(image.as_slice(), args, cwd);
+                #[cfg(not(target_arch = "loongarch64"))]
                 let proc =
                     if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
                         ProcessControlBlock::spawn_root_with_interp(
@@ -669,6 +686,29 @@ fn spawn_next_action() -> bool {
 
 pub fn add_initproc() {
     let queue = build_queue();
+    let mut state = JUDGE_STATE.exclusive_access();
+    state.queue = queue;
+    state.running = None;
+    drop(state);
+    if !spawn_next_action() {
+        exit_success();
+    }
+}
+
+/// Add a single script-backed judge queue as the first user workload.
+pub fn add_script_initproc(script_path: &str) {
+    let mut queue = VecDeque::new();
+    let mut cwd = script_path
+        .rsplit_once('/')
+        .map(|(parent, _)| {
+            if parent.is_empty() {
+                String::from("/")
+            } else {
+                parent.to_string()
+            }
+        })
+        .unwrap_or_else(|| String::from("/"));
+    expand_script(&mut queue, script_path, &mut cwd);
     let mut state = JUDGE_STATE.exclusive_access();
     state.queue = queue;
     state.running = None;

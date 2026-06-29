@@ -16,6 +16,8 @@ mod page_table_user;
 mod pte;
 
 pub use address::{PhysAddr, PhysPageNum, StepByOne, VPNRange, VirtAddr, VirtPageNum};
+#[cfg(target_arch = "loongarch64")]
+pub use frame_allocator::frame_alloc_contiguous;
 pub use frame_allocator::{frame_alloc, frame_dealloc, init_frame_allocator, FrameTracker};
 pub use heap_allocator::init_heap;
 pub use memory_set::remap_test;

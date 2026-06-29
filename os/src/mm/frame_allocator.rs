@@ -65,6 +65,20 @@ impl StackFrameAllocator {
         self.end = r.0;
         // trace!("last {} Physical Frames.", self.end - self.current);
     }
+
+    #[cfg(target_arch = "loongarch64")]
+    fn alloc_contiguous(&mut self, count: usize) -> Option<Vec<PhysPageNum>> {
+        if count == 0 || self.end.saturating_sub(self.current) < count {
+            return None;
+        }
+        let start = self.current;
+        self.current += count;
+        let mut out = Vec::new();
+        for ppn in start..self.current {
+            out.push(ppn.into());
+        }
+        Some(out)
+    }
 }
 impl FrameAllocator for StackFrameAllocator {
     fn new() -> Self {
@@ -119,6 +133,15 @@ pub fn frame_alloc() -> Option<FrameTracker> {
         .exclusive_access()
         .alloc()
         .map(FrameTracker::new)
+}
+
+/// Allocate physically contiguous frames in FrameTracker style.
+#[cfg(target_arch = "loongarch64")]
+pub fn frame_alloc_contiguous(count: usize) -> Option<Vec<FrameTracker>> {
+    FRAME_ALLOCATOR
+        .exclusive_access()
+        .alloc_contiguous(count)
+        .map(|ppns| ppns.into_iter().map(FrameTracker::new).collect())
 }
 
 /// Deallocate a physical page frame with a given ppn

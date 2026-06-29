@@ -247,6 +247,11 @@ pub fn add_initproc() {
     judge::add_initproc();
 }
 
+/// Add a single script-backed judge queue as the initial workload.
+pub fn add_script_initproc(script_path: &str) {
+    judge::add_script_initproc(script_path);
+}
+
 /// Add an interactive BusyBox shell as the first user process.
 pub fn add_shell_initproc() {
     judge::add_shell_initproc();
