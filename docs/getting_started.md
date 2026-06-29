@@ -45,7 +45,9 @@ CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS=-Cforce-frame-pointers=yes -Cl
 ```
 
 LoongArch64 构建使用 `loongarch64-unknown-none`、`-Zbuild-std=core,alloc,compiler_builtins`
-和 `os/src/linker-loongarch64.ld`。
+和 `os/src/linker-loongarch64.ld`。`Makefile` 会默认通过 rustup 选择
+`nightly-2025-01-18` 对应的 `cargo` 和 `rustc` 执行 LoongArch64 构建；如需使用其他安装路径，
+可以显式覆盖 `LA_CARGO` 和 `LA_RUSTC`。
 
 LoongArch64 的 `-Zbuild-std` 需要与当前 toolchain 匹配的 `rust-src`。为避免测评机网络环境
 不稳定导致 `rustup component add rust-src` 失败，仓库内已经 vendored

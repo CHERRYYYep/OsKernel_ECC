@@ -9,6 +9,7 @@ RV_TARGET := riscv64gc-unknown-none-elf
 LA_ARCH := la
 LA_TARGET := loongarch64-unknown-none
 LA_RUST_SRC_VERSION := nightly-2025-01-18
+LA_TOOLCHAIN ?= $(LA_RUST_SRC_VERSION)
 TARGET := $(RV_TARGET)
 MODE := release
 CARGO_TARGET_DIR ?= $(ROOT_DIR)target
@@ -31,6 +32,8 @@ LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
 LA_USER_PATH ?= /musl/basic/exit
 CARGO ?= cargo
 RUSTC ?= rustc
+LA_CARGO ?= $(shell rustup which --toolchain $(LA_TOOLCHAIN) cargo 2>/dev/null)
+LA_RUSTC ?= $(shell rustup which --toolchain $(LA_TOOLCHAIN) rustc 2>/dev/null)
 ENSURE_RUST_SRC := $(ROOT_DIR)scripts/ensure-vendored-rust-src.sh
 LA_RUST_SRC := $(ROOT_DIR)rustsysroot/src/$(LA_RUST_SRC_VERSION)/rust
 export CARGO_BUILD_TARGET := $(TARGET)
@@ -59,12 +62,17 @@ build-rv:
 
 build-la:
 	@echo Platform: loongarch64-qemu
-	@$(ENSURE_RUST_SRC) '$(RUSTC)' '$(LA_RUST_SRC)'
-	@RUSTC='$(RUSTC)' \
+	@if [ -z '$(LA_CARGO)' ] || [ -z '$(LA_RUSTC)' ]; then \
+		echo "missing LoongArch Rust toolchain: $(LA_TOOLCHAIN)"; \
+		echo "install it or override LA_CARGO and LA_RUSTC"; \
+		exit 1; \
+	fi
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@RUSTC='$(LA_RUSTC)' \
 		LA_USER_PATH='$(LA_USER_PATH)' \
 		CARGO_BUILD_TARGET='$(LA_TARGET)' \
 		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
-		$(CARGO) build \
+		$(LA_CARGO) build \
 		-Zbuild-std=core,alloc,compiler_builtins \
 		--manifest-path $(OS_DIR)/Cargo.toml \
 		--bin kernel-la \
