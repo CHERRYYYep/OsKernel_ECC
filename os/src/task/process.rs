@@ -218,6 +218,7 @@ impl ProcessControlBlock {
         let mut process_inner = process.inner_exclusive_access();
         process_inner.tasks.push(Some(Arc::clone(&task)));
         drop(process_inner);
+        crate::arch::sync_exec_code();
         insert_into_pid2process(process.getpid(), Arc::clone(process));
         add_task(task);
     }
@@ -491,6 +492,96 @@ impl ProcessControlBlock {
         process.inner_exclusive_access().pgid = process.getpid();
         Self::init_main_task(&process, ustack_base, elf_info, args);
         process
+    }
+
+    /// Spawn a child process directly from a validated ELF image (and optional
+    /// dynamic interpreter) without cloning the parent's user address space.
+    ///
+    /// Inherits parent credentials, working directory, process group, and
+    /// non-`O_CLOEXEC` file descriptors, resets signal handlers to default, and
+    /// only publishes the child to `PID2PROCESS` and the scheduler after its
+    /// address space, stack, and initial `TrapContext` are fully constructed.
+    pub fn spawn_child(
+        self: &Arc<Self>,
+        elf_data: &[u8],
+        interp_data: Option<&[u8]>,
+        args: Vec<String>,
+        exe_path: String,
+    ) -> Arc<Self> {
+        const LINUX_O_CLOEXEC: u32 = 0x80000;
+        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
+            MemorySet::from_elf_with_interp(elf_data, interp_data)
+        } else {
+            MemorySet::from_elf(elf_data)
+        };
+        let pid_handle = pid_alloc();
+        let pid_value = pid_handle.0;
+        let child = {
+            let mut parent = self.inner_exclusive_access();
+            let mut new_fd_table: Vec<Option<Arc<dyn File + Send + Sync>>> =
+                Vec::with_capacity(parent.fd_table.len());
+            let mut new_fd_flags: Vec<u32> = Vec::with_capacity(parent.fd_table.len());
+            for (fd, file_opt) in parent.fd_table.iter().enumerate() {
+                let flags = parent.fd_flags.get(fd).copied().unwrap_or(0);
+                if (flags & LINUX_O_CLOEXEC) != 0 {
+                    new_fd_table.push(None);
+                    new_fd_flags.push(0);
+                } else {
+                    new_fd_table.push(file_opt.clone());
+                    new_fd_flags.push(flags);
+                }
+            }
+            let child = Arc::new(Self {
+                pid: pid_handle,
+                // SAFETY: `UPSafeCell` upholds single-hart interior mutability
+                // invariants consistent with `ProcessControlBlock::new`/`fork`.
+                inner: unsafe {
+                    UPSafeCell::new(ProcessControlBlockInner {
+                        is_zombie: false,
+                        memory_set,
+                        parent: Some(Arc::downgrade(self)),
+                        children: Vec::new(),
+                        exit_code: 0,
+                        fd_table: new_fd_table,
+                        fd_flags: new_fd_flags,
+                        fd_limit: parent.fd_limit,
+                        cwd: parent.cwd.clone(),
+                        exe_path,
+                        priority: parent.priority,
+                        pgid: parent.pgid,
+                        uid: parent.uid,
+                        euid: parent.euid,
+                        suid: parent.suid,
+                        gid: parent.gid,
+                        egid: parent.egid,
+                        sgid: parent.sgid,
+                        umask: parent.umask,
+                        signals: SignalFlags::empty(),
+                        sigactions: [[0; 4]; 65],
+                        sigmask: parent.sigmask,
+                        robust_list: 0,
+                        alarm_deadline_us: None,
+                        time_namespace: parent.time_namespace_for_children,
+                        time_namespace_for_children: parent.time_namespace_for_children,
+                        heap_bottom: elf_info.heap_bottom,
+                        program_brk: elf_info.heap_bottom,
+                        next_mmap: 0x1000_0000,
+                        next_linux_tid: pid_value + 1,
+                        mmap_files: Vec::new(),
+                        tasks: Vec::new(),
+                        task_res_allocator: RecycleAllocator::new(),
+                        mutex_list: Vec::new(),
+                        semaphore_list: Vec::new(),
+                        condvar_list: Vec::new(),
+                        judge_root: false,
+                    })
+                },
+            });
+            parent.children.push(Arc::clone(&child));
+            child
+        };
+        Self::init_main_task(&child, ustack_base, elf_info, args);
+        child
     }
 
     /// Only support processes with a single thread.

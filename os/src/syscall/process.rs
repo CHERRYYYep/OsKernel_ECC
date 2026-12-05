@@ -1390,21 +1390,43 @@ pub fn sys_sbrk(addr: usize) -> isize {
     }
 }
 
-/// spawn syscall
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
+/// Spawn a child process directly from `path` using the shared ELF loader.
+///
+/// Validates the user path, executable ELF, and any required `PT_INTERP`
+/// before allocating a child PCB or scheduling a task, and builds the child's
+/// address space directly without cloning the parent's user memory.
+pub fn sys_spawn(path_ptr: *const u8) -> isize {
+    if path_ptr.is_null() {
+        return -14;
+    }
     let token = current_user_token();
-    let path = translated_str(token, _path);
-    let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
-        return -1;
+    if PageTable::from_token(token)
+        .translate_va(VirtAddr::from(path_ptr as usize))
+        .is_none()
+    {
+        return -14;
+    }
+    let raw_path = translated_str(token, path_ptr);
+    if raw_path.is_empty() {
+        return -2;
+    }
+    let path = resolve_exec_path(raw_path.as_str());
+    let loaded = match crate::task::elf_loader::load_elf_from_path(path.as_str()) {
+        Ok(loaded) => loaded,
+        Err(err) => return err.to_errno(),
     };
-    let all_data = app_inode.read_all();
+    let interp_slice = match &loaded.interp {
+        crate::task::elf_loader::ElfInterp::Loaded(interp) => Some(interp.as_slice()),
+        crate::task::elf_loader::ElfInterp::None => None,
+    };
     let current = current_process();
-    let child = current.fork();
-    let pid = child.getpid();
-    child.exec(all_data.as_slice(), Vec::new());
-    pid as isize
+    let child = current.spawn_child(
+        loaded.image.as_slice(),
+        interp_slice,
+        alloc::vec![path.clone()],
+        path,
+    );
+    child.getpid() as isize
 }
 
 /// set priority syscall
