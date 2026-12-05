@@ -1,14 +1,43 @@
-//! RISC-V 64 platform hooks for the current QEMU virt target.
+//! RISC-V 64 platform hooks and QEMU `virt` board definitions.
 
-/// Clock frequency used by timer code on the current QEMU virt platform.
-pub use crate::board::CLOCK_FREQ;
-/// Memory-mapped I/O ranges required by the current QEMU virt platform.
-pub use crate::board::MMIO;
+use core::arch::asm;
+
+/// Clock frequency used by timer code on the QEMU `virt` platform.
+pub const CLOCK_FREQ: usize = 12_500_000;
+
+/// Kernel stack size per task on RISC-V 64.
+pub const KERNEL_STACK_SIZE: usize = 4096 * 2;
 
 /// End of physical memory used by the RISC-V frame allocator.
 pub const MEMORY_END: usize = 0x8800_0000;
 
-use crate::board::QEMUExit;
+/// Memory-mapped I/O ranges required by the RISC-V QEMU `virt` platform.
+pub const MMIO: &[(usize, usize)] = &[
+    (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC in virt machine
+    (0x1000_0000, 0x00_1000), // UART0 in virt machine
+    (0x1000_1000, 0x00_1000), // Virtio Block (x0) in virt machine
+    (0x1000_2000, 0x00_1000), // Virtio Block (x1) in virt machine
+];
+
+const VIRT_TEST_ADDR: u64 = 0x10_0000;
+const EXIT_SUCCESS: u32 = 0x5555;
+const EXIT_FAILURE_FLAG: u32 = 0x3333;
+const EXIT_FAILURE: u32 = (1 << 16) | EXIT_FAILURE_FLAG;
+
+fn qemu_exit(code: u32) -> ! {
+    unsafe {
+        // SAFETY: `VIRT_TEST_ADDR` is mapped in `MMIO` and corresponds to the
+        // QEMU `virt` sifive_test finisher device.
+        asm!(
+            "sw {0}, 0({1})",
+            in(reg) code,
+            in(reg) VIRT_TEST_ADDR,
+        );
+        loop {
+            asm!("wfi", options(nomem, nostack));
+        }
+    }
+}
 
 /// Write one byte to the platform console.
 pub fn console_putchar(c: usize) {
@@ -37,10 +66,10 @@ pub fn shutdown() -> ! {
 
 /// Exit QEMU with a successful status on the current platform.
 pub fn exit_success() -> ! {
-    crate::board::QEMU_EXIT_HANDLE.exit_success()
+    qemu_exit(EXIT_SUCCESS)
 }
 
 /// Exit QEMU with a failure status on the current platform.
 pub fn exit_failure() -> ! {
-    crate::board::QEMU_EXIT_HANDLE.exit_failure()
+    qemu_exit(EXIT_FAILURE)
 }

@@ -18,10 +18,6 @@ extern crate alloc;
 #[macro_use]
 extern crate bitflags;
 
-#[cfg(target_arch = "riscv64")]
-#[path = "boards/qemu.rs"]
-mod board;
-
 pub mod arch;
 #[macro_use]
 mod console;
@@ -31,8 +27,6 @@ pub mod fs;
 pub mod lang_items;
 pub mod logging;
 pub mod mm;
-#[cfg(target_arch = "riscv64")]
-pub mod sbi;
 pub mod sync;
 pub mod syscall;
 pub mod task;

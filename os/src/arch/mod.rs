@@ -32,9 +32,6 @@ pub use riscv64::paging;
 pub use loongarch64::paging;
 
 #[cfg(target_arch = "riscv64")]
-pub use riscv64::sbi;
-
-#[cfg(target_arch = "riscv64")]
 pub use riscv64::switch;
 
 #[cfg(target_arch = "loongarch64")]

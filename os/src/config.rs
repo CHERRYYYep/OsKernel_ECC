@@ -1,26 +1,20 @@
-//! Constants in the kernel
+//! Architecture-independent kernel constants and platform re-exports.
 
-#[allow(unused)]
-
-/// user app's stack size
+/// User application stack size.
 pub const USER_STACK_SIZE: usize = 256 * 1024;
-/// kernel stack size
-#[cfg(not(target_arch = "loongarch64"))]
-pub const KERNEL_STACK_SIZE: usize = 4096 * 2;
-/// kernel stack size
-#[cfg(target_arch = "loongarch64")]
-pub const KERNEL_STACK_SIZE: usize = 4096 * 4;
-/// kernel heap size
+/// Kernel stack size per task (defined by the active architecture platform).
+pub use crate::arch::platform::KERNEL_STACK_SIZE;
+/// Kernel heap size.
 pub const KERNEL_HEAP_SIZE: usize = 0x400_0000;
-/// page size : 4KB
+/// Page size (4 KiB).
 pub use crate::arch::paging::PAGE_SIZE;
-/// page size bits: 12
+/// Page size shift bits.
 pub use crate::arch::paging::PAGE_SIZE_BITS;
-/// the virtual addr of trapoline
+/// Virtual address of the trap trampoline page.
 pub use crate::arch::paging::TRAMPOLINE;
-/// the virtual addr of trap context
+/// Base virtual address of per-task trap contexts.
 pub use crate::arch::paging::TRAP_CONTEXT_BASE;
-/// physical memory end address
+/// End of usable physical memory.
 pub use crate::arch::platform::MEMORY_END;
-/// qemu board info
+/// Platform clock frequency and MMIO ranges.
 pub use crate::arch::platform::{CLOCK_FREQ, MMIO};

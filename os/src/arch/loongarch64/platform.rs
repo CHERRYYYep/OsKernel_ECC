@@ -19,6 +19,9 @@ pub const UART_CLOCK_FREQ: usize = 100_000_000;
 /// Timer frequency used by generic timer code on QEMU `virt`.
 pub const CLOCK_FREQ: usize = 100_000_000;
 
+/// Kernel stack size per task on LoongArch64.
+pub const KERNEL_STACK_SIZE: usize = 4096 * 4;
+
 /// Low memory window reported by QEMU `virt` DTB.
 pub const LOW_MEMORY_BASE: usize = 0;
 
