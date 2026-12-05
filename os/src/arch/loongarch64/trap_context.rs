@@ -3,6 +3,9 @@
 /// Number of LoongArch64 general-purpose registers saved in a trap frame.
 pub const GENERAL_REG_COUNT: usize = 32;
 
+/// Number of LoongArch64 scalar floating-point registers saved in a trap frame.
+pub const FLOAT_REG_COUNT: usize = 32;
+
 /// Register index used by the LoongArch64 syscall ABI for the syscall number.
 pub const SYSCALL_ID_REG: usize = 11;
 
@@ -21,8 +24,8 @@ pub const THREAD_POINTER_REG: usize = 2;
 /// Offset from the LoongArch64 thread pointer to the static TLS block base.
 pub const TLS_TP_OFFSET: usize = 0;
 
-/// Size reserved by the LoongArch64 trap assembly for one trap frame.
-pub const TRAP_FRAME_SIZE: usize = 320;
+/// Size reserved by the LoongArch64 trap assembly for one trap frame (16-byte aligned).
+pub const TRAP_FRAME_SIZE: usize = 592;
 
 const PRMD_PPLV_USER: usize = 3;
 const PRMD_PIE: usize = 1 << 2;
@@ -30,10 +33,12 @@ const PRMD_USER_INIT: usize = PRMD_PPLV_USER | PRMD_PIE;
 
 /// LoongArch64 user trap context.
 ///
-/// The layout is intentionally separate from the RISC-V `TrapContext`. Future
-/// LoongArch64 trap assembly saves general registers in `r[0..32]`, then the
-/// exception return address, exception status, bad virtual address, and kernel
-/// re-entry metadata.
+/// Offsets are coupled to `trap.S`:
+/// - `0..256`: general-purpose registers `$r0..$r31`
+/// - `256..288`: `era`, `prmd`, `estat`, `badv`
+/// - `288..312`: `kernel_token`, `kernel_sp`, `trap_handler`
+/// - `312..568`: scalar floating-point registers `$f0..$f31`
+/// - `568..584`: `fcsr` (`$fcsr0`) and `fcc` (`$fcc0..$fcc7` in bits `0..7`)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TrapContext {
@@ -53,7 +58,26 @@ pub struct TrapContext {
     pub kernel_sp: usize,
     /// Kernel trap handler entry address.
     pub trap_handler: usize,
+    /// Scalar floating-point registers `$f0..$f31`.
+    pub f: [usize; FLOAT_REG_COUNT],
+    /// Floating-point control and status register `$fcsr0`.
+    pub fcsr: usize,
+    /// Floating-point condition flags `$fcc0..$fcc7` packed in bits `0..7`.
+    pub fcc: usize,
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(TrapContext, era) == 256);
+    assert!(core::mem::offset_of!(TrapContext, prmd) == 264);
+    assert!(core::mem::offset_of!(TrapContext, estat) == 272);
+    assert!(core::mem::offset_of!(TrapContext, badv) == 280);
+    assert!(core::mem::offset_of!(TrapContext, kernel_sp) == 296);
+    assert!(core::mem::offset_of!(TrapContext, f) == 312);
+    assert!(core::mem::offset_of!(TrapContext, fcsr) == 568);
+    assert!(core::mem::offset_of!(TrapContext, fcc) == 576);
+    assert!(core::mem::size_of::<TrapContext>() <= TRAP_FRAME_SIZE);
+    assert!(TRAP_FRAME_SIZE % 16 == 0);
+};
 
 impl TrapContext {
     /// Build an initial LoongArch64 user trap context.
@@ -73,6 +97,9 @@ impl TrapContext {
             kernel_token,
             kernel_sp,
             trap_handler,
+            f: [0; FLOAT_REG_COUNT],
+            fcsr: 0,
+            fcc: 0,
         };
         context.r[USER_SP_REG] = sp;
         context

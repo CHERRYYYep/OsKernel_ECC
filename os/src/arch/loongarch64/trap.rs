@@ -236,6 +236,9 @@ fn save_user_trap_context(context: &TrapContext) {
     task_context.prmd = context.prmd;
     task_context.estat = context.estat;
     task_context.badv = context.badv;
+    task_context.f = context.f;
+    task_context.fcsr = context.fcsr;
+    task_context.fcc = context.fcc;
 }
 
 fn handle_scheduled_user_trap(
