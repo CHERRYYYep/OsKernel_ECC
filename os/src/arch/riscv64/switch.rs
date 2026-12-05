@@ -3,7 +3,7 @@
 use super::context::TaskContext;
 use core::arch::global_asm;
 
-global_asm!(include_str!("../../task/switch.S"));
+global_asm!(include_str!("switch.S"));
 
 extern "C" {
     /// Switch to the context of `next_task_cx_ptr`, saving the current context

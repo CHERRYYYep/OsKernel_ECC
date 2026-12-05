@@ -1,7 +1,8 @@
-//! LoongArch64 architecture backend skeleton.
-//!
-//! This backend is intentionally minimal at the current stage. It only
-//! contains enough platform description for building a real LoongArch64 ELF.
+//! LoongArch64 architecture backend.
+
+use core::arch::global_asm;
+
+global_asm!(include_str!("entry.S"));
 
 pub mod platform;
 pub mod context;

@@ -25,7 +25,7 @@ use crate::arch::trap::{Exception, Interrupt, Trap};
 
 /// Initialize trap handling
 pub fn init() {
-    set_kernel_trap_entry();
+    arch_trap::init();
 }
 /// set trap entry for traps happen in kernel(supervisor) mode
 fn set_kernel_trap_entry() {

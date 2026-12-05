@@ -1,22 +1,8 @@
-//! The main module and entrypoint
+//! The main module and unified dual-architecture kernel entrypoint.
 //!
-//! Various facilities of the kernels are implemented as submodules. The most
-//! important ones are:
-//!
-//! - [`trap`]: Handles all cases of switching from userspace to the kernel
-//! - [`task`]: Task management
-//! - [`syscall`]: System call handling and implementation
-//! - [`mm`]: Address map using SV39
-//! - [`sync`]: Wrap a static data structure inside it so that we are able to access it without any `unsafe`.
-//! - [`fs`]: Separate user from file system with some structures
-//!
-//! The operating system also starts in this module. Kernel code starts
-//! executing from `entry.asm`, after which [`rust_main()`] is called to
-//! initialize various pieces of functionality. (See its source code for
-//! details.)
-//!
-//! We then call [`task::run_tasks()`] and for the first time go to
-//! userspace.
+//! Architecture-specific startup assembly (`entry.S`) and linker scripts live
+//! symmetrically under `src/arch/<target_arch>/`, and transfer control to
+//! [`rust_main()`].
 
 #![deny(missing_docs)]
 #![deny(warnings)]
@@ -32,6 +18,7 @@ extern crate alloc;
 #[macro_use]
 extern crate bitflags;
 
+#[cfg(target_arch = "riscv64")]
 #[path = "boards/qemu.rs"]
 mod board;
 
@@ -44,6 +31,7 @@ pub mod fs;
 pub mod lang_items;
 pub mod logging;
 pub mod mm;
+#[cfg(target_arch = "riscv64")]
 pub mod sbi;
 pub mod sync;
 pub mod syscall;
@@ -51,9 +39,8 @@ pub mod task;
 pub mod timer;
 pub mod trap;
 
-use core::arch::global_asm;
-
-global_asm!(include_str!("entry.asm"));
+use alloc::string::String;
+use alloc::vec;
 
 fn clear_bss() {
     extern "C" {
@@ -61,15 +48,59 @@ fn clear_bss() {
         fn ebss();
     }
     unsafe {
+        // SAFETY: `sbss` and `ebss` are defined by the active architecture
+        // linker script and delimit `.bss` after `.bss.stack`.
         let start = sbss as *const () as usize;
         let end = ebss as *const () as usize;
         core::slice::from_raw_parts_mut(start as *mut u8, end - start).fill(0);
     }
 }
 
+fn user_cwd(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(index) => &path[..index],
+    }
+}
+
+fn run_init_tasks() -> ! {
+    task::init_idle_pid();
+    if option_env!("OSKERNEL_RUN_SHELL").is_some() {
+        task::add_shell_initproc();
+    } else if let Some(user_path) = option_env!("LA_USER_PATH").filter(|path| !path.is_empty()) {
+        if user_path.ends_with(".sh") {
+            task::add_script_initproc(user_path);
+        } else {
+            let Some(inode) = fs::open_file(user_path, fs::OpenFlags::RDONLY) else {
+                println!("[kernel] failed to open user binary: {}", user_path);
+                arch::platform::exit_failure();
+            };
+            let image = inode.read_all();
+            let args = vec![String::from(user_path)];
+            let cwd = String::from(user_cwd(user_path));
+            let process =
+                if let Some(interp) = task::read_elf_interp_for_exec(user_path, image.as_slice()) {
+                    task::ProcessControlBlock::spawn_root_with_interp(
+                        image.as_slice(),
+                        interp.as_slice(),
+                        args,
+                        cwd,
+                    )
+                } else {
+                    task::ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
+                };
+            process.inner_exclusive_access().exe_path = String::from(user_path);
+        }
+    } else {
+        task::add_initproc();
+    }
+    task::run_tasks();
+    arch::platform::exit_success();
+}
+
+/// The unified Rust kernel entrypoint invoked by `arch/<target_arch>/entry.S`.
 #[no_mangle]
-/// the rust entry-point of os
-pub fn rust_main() -> ! {
+pub extern "C" fn rust_main() -> ! {
     clear_bss();
     println!("[kernel] Hello, world!");
     logging::init();
@@ -78,12 +109,5 @@ pub fn rust_main() -> ! {
     trap::init();
     trap::enable_timer_interrupt();
     timer::set_next_trigger();
-    task::init_idle_pid();
-    if option_env!("OSKERNEL_RUN_SHELL").is_some() {
-        task::add_shell_initproc();
-    } else {
-        task::add_initproc();
-    }
-    task::run_tasks();
-    panic!("Unreachable in rust_main!");
+    run_init_tasks();
 }

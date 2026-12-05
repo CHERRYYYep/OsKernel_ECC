@@ -17,12 +17,12 @@ RV_TARGET_DIR ?= /tmp/osk-ecc-target-rv
 LA_TARGET_DIR ?= /tmp/osk-ecc-target-la
 KERNEL_RV_ELF := $(RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 KERNEL_RV_COMPAT_ELF := $(CARGO_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
-KERNEL_LA_ELF := $(LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/kernel-la
+KERNEL_LA_ELF := $(LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
 KERNEL_RV := $(ROOT_DIR)kernel-$(RV_ARCH)
 KERNEL_LA := $(ROOT_DIR)kernel-$(LA_ARCH)
 KERNEL_ELF := $(KERNEL_RV_ELF)
-LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker.ld
-LA_LINKER_SCRIPT := $(abspath $(OS_DIR))/src/linker-loongarch64.ld
+LINKER_SCRIPT := $(abspath $(OS_DIR))/src/arch/riscv64/linker.ld
+LA_LINKER_SCRIPT := $(abspath $(OS_DIR))/src/arch/loongarch64/linker.ld
 RUN_TARGET_DIR ?= /tmp/osk-ecc-run-target
 RUN_KERNEL_ELF := $(RUN_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 RUN_KERNEL_RV ?= /tmp/osk-ecc-run-kernel-rv
@@ -80,7 +80,7 @@ build-la:
 		$(LA_CARGO) build \
 		-Zbuild-std=core,alloc,compiler_builtins \
 		--manifest-path $(OS_DIR)/Cargo.toml \
-		--bin kernel-la \
+		--bin os \
 		--release \
 		--locked
 

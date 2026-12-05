@@ -10,7 +10,12 @@ use riscv::register::{
 
 pub use riscv::register::scause::{Exception, Interrupt, Trap};
 
-global_asm!(include_str!("../../trap/trap.S"));
+global_asm!(include_str!("trap.S"));
+
+/// Initialize RISC-V 64 trap handling.
+pub fn init() {
+    set_kernel_trap_entry();
+}
 
 /// Set the trap entry used while executing in supervisor mode.
 pub fn set_kernel_trap_entry() {

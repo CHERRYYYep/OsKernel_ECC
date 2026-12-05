@@ -10,10 +10,6 @@ edition = "2021"
 name = "os"
 path = "src/main.rs"
 
-[[bin]]
-name = "kernel-la"
-path = "src/bin/kernel_la.rs"
-
 [dependencies]
 riscv = { path = "../third_party/riscv", features = ["inline-asm"] }
 lazy_static = { version = "1.4.0", features = ["spin_no_std"] }

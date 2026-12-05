@@ -2,7 +2,7 @@
     .globl _start
 _start:
     la.local $sp, boot_stack_top
-    bl rust_main_la
+    bl rust_main
 
 1:
     idle 0
