@@ -2,6 +2,9 @@
 
 use core::arch::asm;
 
+/// Machine string reported by `uname`.
+pub const UTS_MACHINE: &[u8] = b"riscv64\0";
+
 /// Clock frequency used by timer code on the QEMU `virt` platform.
 pub const CLOCK_FREQ: usize = 12_500_000;
 

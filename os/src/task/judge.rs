@@ -151,41 +151,13 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
     canonicalize_path(interp_path)
 }
 
-#[cfg(target_arch = "loongarch64")]
-fn loongarch_elf_needs_interp(elf_data: &[u8]) -> bool {
-    use xmas_elf::dynamic;
-    use xmas_elf::program::Type;
-    use xmas_elf::ElfFile;
-
-    let Ok(elf) = ElfFile::new(elf_data) else {
-        return true;
-    };
-    elf.program_iter()
-        .filter(|ph| matches!(ph.get_type(), Ok(Type::Dynamic)))
-        .flat_map(|ph| match ph.get_data(&elf) {
-            Ok(xmas_elf::program::SegmentData::Dynamic64(entries)) => entries.iter(),
-            _ => [].iter(),
-        })
-        .any(|entry| {
-            matches!(
-                entry.get_tag(),
-                Ok(dynamic::Tag::Needed)
-                    | Ok(dynamic::Tag::Rela)
-                    | Ok(dynamic::Tag::RelaSize)
-                    | Ok(dynamic::Tag::JmpRel)
-                    | Ok(dynamic::Tag::PltRelSize)
-            ) && entry.get_val().unwrap_or(0) != 0
-        })
-}
-
 /// Read the ELF interpreter image for `exec_path` if dynamic loading is required.
 pub fn read_elf_interp_for_exec(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
     read_elf_interp(exec_path, elf_data)
 }
 
 fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
-    #[cfg(target_arch = "loongarch64")]
-    if !loongarch_elf_needs_interp(elf_data) {
+    if !crate::arch::elf_needs_interp(elf_data) {
         return None;
     }
     let interp_path = elf_interp_path(elf_data)?;

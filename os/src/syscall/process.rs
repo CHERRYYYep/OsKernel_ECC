@@ -162,40 +162,12 @@ fn read_exec_file(path: &str) -> Option<Arc<Vec<u8>>> {
 }
 
 fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Arc<Vec<u8>>> {
-    #[cfg(target_arch = "loongarch64")]
-    if !loongarch_elf_needs_interp(elf_data) {
+    if !crate::arch::elf_needs_interp(elf_data) {
         return None;
     }
     let interp_path = elf_interp_path(elf_data)?;
     let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
     read_exec_file(mapped.as_str())
-}
-
-#[cfg(target_arch = "loongarch64")]
-fn loongarch_elf_needs_interp(elf_data: &[u8]) -> bool {
-    use xmas_elf::dynamic;
-    use xmas_elf::program::Type;
-    use xmas_elf::ElfFile;
-
-    let Ok(elf) = ElfFile::new(elf_data) else {
-        return true;
-    };
-    elf.program_iter()
-        .filter(|ph| matches!(ph.get_type(), Ok(Type::Dynamic)))
-        .flat_map(|ph| match ph.get_data(&elf) {
-            Ok(xmas_elf::program::SegmentData::Dynamic64(entries)) => entries.iter(),
-            _ => [].iter(),
-        })
-        .any(|entry| {
-            matches!(
-                entry.get_tag(),
-                Ok(dynamic::Tag::Needed)
-                    | Ok(dynamic::Tag::Rela)
-                    | Ok(dynamic::Tag::RelaSize)
-                    | Ok(dynamic::Tag::JmpRel)
-                    | Ok(dynamic::Tag::PltRelSize)
-            ) && entry.get_val().unwrap_or(0) != 0
-        })
 }
 
 #[repr(C)]
@@ -598,10 +570,7 @@ pub fn sys_clone(
             if tls != 0 {
                 new_trap_cx.set_thread_pointer(tls);
             }
-            #[cfg(not(target_arch = "loongarch64"))]
             new_trap_cx.set_kernel_sp(new_task.kstack.get_top());
-            #[cfg(target_arch = "loongarch64")]
-            new_trap_cx.set_kernel_sp(new_task.kstack.get_direct_top());
             new_trap_cx.set_return_value(0);
             if (flags & CLONE_CHILD_SETTID) != 0 && child_tid != 0 {
                 *translated_refmut(current_user_token(), child_tid as *mut i32) = linux_tid as i32;
@@ -1988,10 +1957,6 @@ pub fn sys_uname(buf: *mut u8) -> isize {
     if buf.is_null() {
         return -1;
     }
-    #[cfg(target_arch = "loongarch64")]
-    const UTS_MACHINE: &[u8] = b"loongarch64\0";
-    #[cfg(not(target_arch = "loongarch64"))]
-    const UTS_MACHINE: &[u8] = b"riscv64\0";
     // struct utsname: 6 fields x 65 bytes
     let mut out = [0u8; 390];
     let fields: [&[u8]; 6] = [
@@ -1999,7 +1964,7 @@ pub fn sys_uname(buf: *mut u8) -> isize {
         b"rCore\0",
         b"5.10.0\0",
         b"5.10.0\0",
-        UTS_MACHINE,
+        crate::arch::platform::UTS_MACHINE,
         b"local\0",
     ];
     for (i, field) in fields.iter().enumerate() {

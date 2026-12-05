@@ -16,20 +16,18 @@ loongarch64-unknown-none
 
 当前抽象层按 `target_arch` 在 `os/src/arch/mod.rs` 分发，保持 RISC-V 64 路径零回归并复用全部上层内存、调度、VFS 与系统调用子系统：
 
-1. `os/src/arch/mod.rs` 按 `target_arch = "riscv64"` / `"loongarch64"` 暴露 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch` 以及 `arch::patch_user_exec_pages`。
-2. `os/src/arch/riscv64/` 封装 OpenSBI、QEMU virt MMIO、SV39 页表、trap 入口与 `__switch`。
-3. `os/src/arch/loongarch64/` 封装 ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表与软件 TLB refill、PLV0/PLV3 trap 与 `rt_sigreturn` trampoline、`__switch` 以及 QEMU 8.x `ll.{w,d}` 缺陷探测。
+1. `os/src/arch/mod.rs` 按 `target_arch = "riscv64"` / `"loongarch64"` 暴露 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch`、`arch::sync_exec_code`、`arch::syscall_clone_args`、`arch::elf_needs_interp` 以及 `arch::patch_user_exec_pages`。
+2. `os/src/arch/riscv64/` 封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、OpenSBI、QEMU virt 板级常量与退出设备、SV39 页表、trap 与上下文切换。
+3. `os/src/arch/loongarch64/` 对称封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表与软件 TLB refill、PLV0/PLV3 trap 与 `rt_sigreturn` trampoline，以及 QEMU 8.x `ll.{w,d}` 缺陷探测。
 
-为了降低迁移风险，`os/src/config.rs`、`os/src/sbi.rs`、`os/src/task/switch.rs` 等旧入口仍保留
-兼容 re-export，但这些兼容入口也通过 `arch` 层转发，不再直接绑定单一架构路径。
-上层新代码应优先通过 `arch` 层访问架构和平台功能。
+双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`），`os/src/config.rs` 与 `os/src/task/switch.rs` 通过 `arch` 层转发，不再保留 `os/src/bin/kernel_la.rs`、`os/src/boards/qemu.rs` 或 `os/src/sbi.rs`。
 
 ## 构建产物
 
-根目录 `make all` 会同时生成 `kernel-rv` 与 `kernel-la`：
+根目录 `make all` 使用同一 `--bin os` 分别针对双架构目标编译，产出 `kernel-rv` 与 `kernel-la`：
 
 - `kernel-rv`：RISC-V 64 完整评测内核，默认进入 `task::add_initproc()` 自动评测。
-- `kernel-la`：LoongArch64 完整评测内核（`os/src/bin/kernel_la.rs`），默认同样进入 `task::add_initproc()` 自动评测，并在结束后通过 ACPI GED 正常关机；支持通过 `LA_USER_PATH` 指定单脚本/单 ELF，通过 `OSKERNEL_RUN_SHELL=1` 进入交互 shell，或通过 `LA_VERBOSE_PROBES=1` 打开早期硬件探针输出。
+- `kernel-la`：LoongArch64 完整评测内核，默认同样进入 `task::add_initproc()` 自动评测，并在结束后通过 ACPI GED 正常关机；支持通过 `LA_USER_PATH` 指定单脚本/单 ELF，或通过 `OSKERNEL_RUN_SHELL=1` 进入交互 shell。
 
 `make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
 `virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核已有 early PCI ECAM config-space
@@ -101,7 +99,7 @@ TRAP_CONTEXT_BASE = TRAMPOLINE - PAGE_SIZE
 
 ## QEMU virt 平台
 
-板级基础常量保留在 `os/src/boards/qemu.rs`，上层通过 `arch::platform` 使用。当前依赖的主要设备包括：
+板级基础常量已收敛至 `os/src/arch/riscv64/platform.rs` 与 `os/src/arch/loongarch64/platform.rs`，上层统一通过 `arch::platform` 使用。RISC-V 依赖的主要设备包括：
 
 1. SBI console，用于字符输入输出。
 2. SBI timer，用于时钟中断。
@@ -234,9 +232,9 @@ QEMU `virt` 的退出设备尚未接入，`shutdown()`、`exit_success()` 和
 ```text
 os/src/arch/riscv64/trap.rs
 os/src/arch/riscv64/switch.rs
-os/src/trap/trap.S
+os/src/arch/riscv64/trap.S
 os/src/arch/riscv64/trap_context.rs
-os/src/task/switch.S
+os/src/arch/riscv64/switch.S
 os/src/arch/riscv64/context.rs
 ```
 

@@ -94,9 +94,9 @@ impl MemorySet {
         memory_set
     }
 
-    /// Map kernel executable/data/RAM ranges into this address space without user permission.
-    #[cfg(target_arch = "loongarch64")]
-    pub fn map_kernel_linear_for_probe(&mut self) {
+    /// Map architecture-required kernel sections into a newly built user address space.
+    pub(super) fn map_user_kernel_mappings(&mut self) {
+        #[cfg(target_arch = "loongarch64")]
         self.map_kernel_linear_sections();
     }
 

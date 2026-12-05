@@ -92,3 +92,47 @@ pub fn patch_user_exec_pages(pages: &mut [&mut [u8]]) {
         }
     }
 }
+
+/// Synchronize data and instruction caches after `exec` populates new user code.
+pub fn sync_exec_code() {
+    unsafe {
+        // SAFETY: `dbar 0` + `ibar 0` ensures newly copied user executable
+        // pages are visible to instruction fetch before returning to PLV3.
+        core::arch::asm!("dbar 0", "ibar 0", options(nostack));
+    }
+}
+
+/// Normalize architecture-specific `clone(2)` argument order to
+/// `(flags, stack, ptid, tls, ctid)`.
+pub const fn syscall_clone_args(args: [usize; 6]) -> (usize, usize, usize, usize, usize) {
+    // LoongArch64 musl `__clone` passes `ctid` in `$a3` and `tls` in `$a4`.
+    (args[0], args[1], args[2], args[4], args[3])
+}
+
+/// Return whether a LoongArch64 ELF with `PT_INTERP` actually needs dynamic
+/// interpreter loading (some static PIE binaries carry an empty `PT_DYNAMIC`).
+pub fn elf_needs_interp(elf_data: &[u8]) -> bool {
+    use xmas_elf::dynamic;
+    use xmas_elf::program::Type;
+    use xmas_elf::ElfFile;
+
+    let Ok(elf) = ElfFile::new(elf_data) else {
+        return true;
+    };
+    elf.program_iter()
+        .filter(|ph| matches!(ph.get_type(), Ok(Type::Dynamic)))
+        .flat_map(|ph| match ph.get_data(&elf) {
+            Ok(xmas_elf::program::SegmentData::Dynamic64(entries)) => entries.iter(),
+            _ => [].iter(),
+        })
+        .any(|entry| {
+            matches!(
+                entry.get_tag(),
+                Ok(dynamic::Tag::Needed)
+                    | Ok(dynamic::Tag::Rela)
+                    | Ok(dynamic::Tag::RelaSize)
+                    | Ok(dynamic::Tag::JmpRel)
+                    | Ok(dynamic::Tag::PltRelSize)
+            ) && entry.get_val().unwrap_or(0) != 0
+        })
+}

@@ -11,10 +11,10 @@ OsKernel_ECC 是一个使用 Rust 编写的教学型操作系统内核，支持 
 ### 构建与运行
 
 - 根目录 `Makefile` 是最终评测入口，`make all` 会构建 release 内核并生成 `kernel-rv` 与 `kernel-la`。
-- RISC-V 默认 target 为 `riscv64gc-unknown-none-elf`（链接脚本 `os/src/linker.ld`）；LoongArch64 target 为 `loongarch64-unknown-none`（链接脚本 `os/src/linker-loongarch64.ld`）。
+- RISC-V 默认 target 为 `riscv64gc-unknown-none-elf`（链接脚本 `os/src/arch/riscv64/linker.ld`）；LoongArch64 target 为 `loongarch64-unknown-none`（链接脚本 `os/src/arch/loongarch64/linker.ld`）；双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`）。
 - 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL` 和 `LA_USER_PATH`，产出的 `kernel-rv` 与 `kernel-la` 均默认进入自动 judge 流程（`task::add_initproc()`），评测完成后分别通过 QEMU exit / ACPI GED 正常关机。
 - `make run` 会设置 `OSKERNEL_RUN_SHELL=1` 并使用 QEMU `virt` 启动 RISC-V 交互 shell（`/musl/busybox sh -i`），默认挂载根目录下的 `sdcard-rv.img`。
-- `make run-la` 会挂载 `sdcard-la.img` 运行 `kernel-la`；可通过 `LA_USER_PATH=/musl/basic_testcode.sh` 指定单个测试脚本/ELF，或设置 `OSKERNEL_RUN_SHELL=1` 进入交互 shell，或设置 `LA_VERBOSE_PROBES=1` 输出早期硬件探针日志。
+- `make run-la` 会挂载 `sdcard-la.img` 运行 `kernel-la`；可通过 `LA_USER_PATH=/musl/basic_testcode.sh` 指定单个测试脚本/ELF，或设置 `OSKERNEL_RUN_SHELL=1` 进入交互 shell。
 
 ### 架构边界
 
@@ -101,11 +101,9 @@ OsKernel_ECC/
 │   ├── Cargo.toml
 │   ├── .cargo/config.toml      # RISC-V target 配置
 │   └── src/
-│       ├── main.rs             # Rust 内核入口 rust_main
-│       ├── arch/               # 架构抽象层，目前包含 riscv64 和早期 loongarch64 后端
-│       ├── entry.asm           # 裸机入口与启动栈
-│       ├── linker.ld           # 内核链接脚本
-│       ├── boards/qemu.rs      # QEMU virt 板级常量和退出接口
+│       ├── main.rs             # 双架构统一 Rust 内核入口 rust_main
+│       ├── arch/               # 对称双架构后端：riscv64/ 与 loongarch64/（各自含 entry.S、linker.ld、trap.S、switch.S、platform、paging 等）
+│       ├── config.rs           # 架构无关常量与 arch::platform/paging 转发
 │       ├── drivers/            # virtio-blk 驱动
 │       ├── fs/                 # 文件抽象、ext4 读取、overlay、pipe、stdio
 │       ├── mm/                 # 地址类型、frame allocator、页表、MemorySet

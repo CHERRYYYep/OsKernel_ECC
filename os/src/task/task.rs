@@ -68,12 +68,7 @@ impl TaskControlBlock {
         let res = TaskUserRes::new(Arc::clone(&process), ustack_base, alloc_user_res);
         let trap_cx_ppn = res.trap_cx_ppn();
         let kstack = kstack_alloc();
-        #[cfg(not(target_arch = "loongarch64"))]
         let kstack_top = kstack.get_top();
-        #[cfg(target_arch = "loongarch64")]
-        let task_context_stack_top = kstack.get_direct_top();
-        #[cfg(not(target_arch = "loongarch64"))]
-        let task_context_stack_top = kstack_top;
         Self {
             process: Arc::downgrade(&process),
             kstack,
@@ -82,7 +77,7 @@ impl TaskControlBlock {
                     res: Some(res),
                     clear_child_tid: 0,
                     trap_cx_ppn,
-                    task_cx: TaskContext::goto_trap_return(task_context_stack_top),
+                    task_cx: TaskContext::goto_trap_return(kstack_top),
                     task_status: TaskStatus::Ready,
                     exit_code: None,
                     signal_trap_cx: None,

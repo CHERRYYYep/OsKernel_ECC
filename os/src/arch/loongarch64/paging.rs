@@ -284,6 +284,12 @@ pub fn activate_token(token: usize) {
     flush_tlb_all();
 }
 
+/// Prepare the kernel address space during early boot.
+///
+/// LoongArch64 remains in `DA=1` direct addressing until the first user
+/// `trap_return` enables `CRMD.PG`.
+pub fn init_kernel_space(_token: usize) {}
+
 /// Install a LoongArch64 address-space root token and enable translated access.
 pub fn activate_token_and_enable_paging(token: usize) {
     install_token_root(token, planned_page_walk_config());

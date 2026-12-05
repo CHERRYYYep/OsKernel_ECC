@@ -120,3 +120,8 @@ pub fn activate_token(token: usize) {
     satp::write(token);
     flush_tlb_all();
 }
+
+/// Activate the kernel address space during early boot.
+pub fn init_kernel_space(token: usize) {
+    activate_token(token);
+}

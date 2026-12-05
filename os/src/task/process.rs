@@ -15,8 +15,6 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-#[cfg(target_arch = "loongarch64")]
-use core::arch::asm;
 use core::cell::RefMut;
 use core::mem::size_of;
 
@@ -204,10 +202,7 @@ impl ProcessControlBlock {
         let task_inner = task.inner_exclusive_access();
         let trap_cx = task_inner.get_trap_cx();
         let ustack_top = task_inner.res.as_ref().unwrap().ustack_top();
-        #[cfg(not(target_arch = "loongarch64"))]
         let kstack_top = task.kstack.get_top();
-        #[cfg(target_arch = "loongarch64")]
-        let kstack_top = task.kstack.get_direct_top();
         drop(task_inner);
         let (user_sp, _argc, _argv_base, tp) =
             Self::push_args(process, args, None, ustack_top, elf_info);
@@ -443,10 +438,6 @@ impl ProcessControlBlock {
         } else {
             MemorySet::from_elf(elf_data)
         };
-        #[cfg(target_arch = "loongarch64")]
-        let mut memory_set = memory_set;
-        #[cfg(target_arch = "loongarch64")]
-        memory_set.map_kernel_linear_for_probe();
         let pid_handle = pid_alloc();
         let pid_value = pid_handle.0;
         let process = Arc::new(Self {
@@ -549,10 +540,6 @@ impl ProcessControlBlock {
         } else {
             MemorySet::from_elf(elf_data)
         };
-        #[cfg(target_arch = "loongarch64")]
-        let mut memory_set = memory_set;
-        #[cfg(target_arch = "loongarch64")]
-        memory_set.map_kernel_linear_for_probe();
         // substitute memory_set
         trace!("kernel: exec .. substitute memory_set");
         {
@@ -582,10 +569,7 @@ impl ProcessControlBlock {
         );
         // initialize trap_cx
         trace!("kernel: exec .. initialize trap_cx");
-        #[cfg(not(target_arch = "loongarch64"))]
         let kstack_top = task.kstack.get_top();
-        #[cfg(target_arch = "loongarch64")]
-        let kstack_top = task.kstack.get_direct_top();
         let mut trap_cx = TrapContext::app_init_context(
             elf_info.entry,
             user_sp,
@@ -595,7 +579,7 @@ impl ProcessControlBlock {
         );
         trap_cx.set_thread_pointer(tp);
         *task_inner.get_trap_cx() = trap_cx;
-        sync_exec_code();
+        crate::arch::sync_exec_code();
     }
 
     /// Only support processes with a single thread.
@@ -685,10 +669,7 @@ impl ProcessControlBlock {
         // modify kstack_top in trap_cx of this thread
         let task_inner = task.inner_exclusive_access();
         let trap_cx = task_inner.get_trap_cx();
-        #[cfg(not(target_arch = "loongarch64"))]
         trap_cx.set_kernel_sp(task.kstack.get_top());
-        #[cfg(target_arch = "loongarch64")]
-        trap_cx.set_kernel_sp(task.kstack.get_direct_top());
         drop(task_inner);
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         // add this thread to scheduler
@@ -700,17 +681,3 @@ impl ProcessControlBlock {
         self.pid.0
     }
 }
-
-#[cfg(target_arch = "loongarch64")]
-fn sync_exec_code() {
-    unsafe {
-        // SAFETY: after `exec` installs freshly copied executable pages at
-        // virtual addresses that may have held the old image, LoongArch64
-        // needs a data barrier plus instruction barrier before returning to
-        // user mode so instruction fetch observes the new bytes.
-        asm!("dbar 0", "ibar 0", options(nostack));
-    }
-}
-
-#[cfg(not(target_arch = "loongarch64"))]
-fn sync_exec_code() {}

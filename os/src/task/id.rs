@@ -131,20 +131,6 @@ impl Drop for KernelStack {
 }
 
 impl KernelStack {
-    /// Return the direct physical top of the kernel stack for early LoongArch64 switching.
-    #[cfg(target_arch = "loongarch64")]
-    pub fn get_direct_top(&self) -> usize {
-        let top = self.get_top();
-        let top_byte_va = VirtAddr::from(top - 1);
-        let ppn = KERNEL_SPACE
-            .exclusive_access()
-            .page_table
-            .translate(top_byte_va.floor())
-            .expect("kernel stack top must be mapped")
-            .ppn();
-        ppn.0 * PAGE_SIZE + PAGE_SIZE
-    }
-
     /// Push a variable of type T into the top of the KernelStack and return its raw pointer
     #[allow(unused)]
     pub fn push_on_top<T>(&self, value: T) -> *mut T
@@ -158,9 +144,21 @@ impl KernelStack {
         }
         ptr_mut
     }
-    /// return the top of the kernel stack
+    /// Return the active top address of this kernel stack for context switching and trap entry.
     pub fn get_top(&self) -> usize {
         let (_, kernel_stack_top) = kernel_stack_position(self.0);
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let top_byte_va = VirtAddr::from(kernel_stack_top - 1);
+            let ppn = KERNEL_SPACE
+                .exclusive_access()
+                .page_table
+                .translate(top_byte_va.floor())
+                .expect("kernel stack top must be mapped")
+                .ppn();
+            return ppn.0 * PAGE_SIZE + PAGE_SIZE;
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
         kernel_stack_top
     }
 }

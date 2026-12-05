@@ -4,6 +4,9 @@ use core::arch::asm;
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
 
+/// Machine string reported by `uname`.
+pub const UTS_MACHINE: &[u8] = b"loongarch64\0";
+
 /// QEMU virt kernel base used by the LoongArch64 linker script.
 pub const KERNEL_BASE: usize = 0x9000_0000;
 

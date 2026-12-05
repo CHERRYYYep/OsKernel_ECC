@@ -476,6 +476,7 @@ impl MemorySet {
             );
             user_stack_base = tls_base + tls_len + PAGE_SIZE;
         }
+        memory_set.map_user_kernel_mappings();
         (
             memory_set,
             user_stack_base,

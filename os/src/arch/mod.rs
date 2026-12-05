@@ -58,3 +58,34 @@ pub fn patch_user_exec_pages(_pages: &mut [&mut [u8]]) {}
 /// user pages.
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::patch_user_exec_pages;
+
+/// Synchronize instruction fetch after `exec` replaces user code (RISC-V
+/// executes `fence.i` in `jump_to_restore`).
+#[cfg(target_arch = "riscv64")]
+pub fn sync_exec_code() {}
+
+/// Synchronize instruction fetch after `exec` replaces user code.
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::sync_exec_code;
+
+/// Normalize `clone(2)` syscall registers to `(flags, stack, ptid, tls, ctid)`.
+#[cfg(target_arch = "riscv64")]
+pub const fn syscall_clone_args(args: [usize; 6]) -> (usize, usize, usize, usize, usize) {
+    (args[0], args[1], args[2], args[3], args[4])
+}
+
+/// Normalize `clone(2)` syscall registers to `(flags, stack, ptid, tls, ctid)`.
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::syscall_clone_args;
+
+/// Return whether an ELF with `PT_INTERP` requires loading its dynamic
+/// interpreter on the active architecture.
+#[cfg(target_arch = "riscv64")]
+pub fn elf_needs_interp(_elf_data: &[u8]) -> bool {
+    true
+}
+
+/// Return whether an ELF with `PT_INTERP` requires loading its dynamic
+/// interpreter on the active architecture.
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::elf_needs_interp;
