@@ -65,24 +65,28 @@ fn run_init_tasks() -> ! {
         if user_path.ends_with(".sh") {
             task::add_script_initproc(user_path);
         } else {
-            let Some(inode) = fs::open_file(user_path, fs::OpenFlags::RDONLY) else {
-                println!("[kernel] failed to open user binary: {}", user_path);
-                arch::platform::exit_failure();
+            let loaded = match task::elf_loader::load_elf_from_path(user_path) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    println!("[kernel] failed to load user binary {}: {:?}", user_path, err);
+                    arch::platform::exit_failure();
+                }
             };
-            let image = inode.read_all();
             let args = vec![String::from(user_path)];
             let cwd = String::from(user_cwd(user_path));
-            let process =
-                if let Some(interp) = task::read_elf_interp_for_exec(user_path, image.as_slice()) {
+            let process = match loaded.interp {
+                task::elf_loader::ElfInterp::Loaded(interp) => {
                     task::ProcessControlBlock::spawn_root_with_interp(
-                        image.as_slice(),
+                        loaded.image.as_slice(),
                         interp.as_slice(),
                         args,
                         cwd,
                     )
-                } else {
-                    task::ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
-                };
+                }
+                task::elf_loader::ElfInterp::None => {
+                    task::ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+                }
+            };
             process.inner_exclusive_access().exe_path = String::from(user_path);
         }
     } else {

@@ -9,6 +9,7 @@
 //! Be careful when you see [`__switch`]. Control flow around this function
 //! might not be what you expect.
 
+pub mod elf_loader;
 mod id;
 mod judge;
 mod manager;
@@ -252,11 +253,6 @@ pub fn add_script_initproc(script_path: &str) {
 /// Add an interactive BusyBox shell as the first user process.
 pub fn add_shell_initproc() {
     judge::add_shell_initproc();
-}
-
-/// Read the ELF interpreter image for `exec_path` if dynamic loading is required.
-pub fn read_elf_interp_for_exec(exec_path: &str, elf_data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
-    judge::read_elf_interp_for_exec(exec_path, elf_data)
 }
 
 /// Check if the current task has any signal to handle

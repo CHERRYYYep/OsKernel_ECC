@@ -112,62 +112,8 @@ fn resolve_interpreter_path(raw_path: &str, script_path: &str) -> String {
     resolve_exec_path(resolved.as_str())
 }
 
-fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
-    let elf = xmas_elf::ElfFile::new(elf_data).ok()?;
-    for i in 0..elf.header.pt2.ph_count() {
-        let ph = elf.program_header(i).ok()?;
-        if ph.get_type().ok()? != xmas_elf::program::Type::Interp {
-            continue;
-        }
-        let start = ph.offset() as usize;
-        let end = start.checked_add(ph.file_size() as usize)?;
-        let bytes = elf_data.get(start..end)?;
-        let nul = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(bytes.len());
-        return core::str::from_utf8(&bytes[..nul])
-            .ok()
-            .map(ToString::to_string);
-    }
-    None
-}
-
-fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
-    if let Some(name) = interp_path
-        .strip_prefix("/lib64/")
-        .or_else(|| interp_path.strip_prefix("/lib/"))
-    {
-        if exec_path.starts_with("/glibc/") {
-            return format!("/glibc/lib/{}", name);
-        }
-        if exec_path.starts_with("/musl/") {
-            let mapped = format!("/musl/lib/{}", name);
-            if open_file(mapped.as_str(), OpenFlags::RDONLY).is_some() {
-                return mapped;
-            }
-            if name.starts_with("ld-musl-riscv64")
-                || name.starts_with("ld-musl-loongarch")
-                || name == "ld-linux-loongarch-lp64d.so.1"
-            {
-                return String::from("/musl/lib/libc.so");
-            }
-        }
-    }
-    normalize_path(interp_path)
-}
-
 fn read_exec_file(path: &str) -> Option<Arc<Vec<u8>>> {
     open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all_arc())
-}
-
-fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Arc<Vec<u8>>> {
-    if !crate::arch::elf_needs_interp(elf_data) {
-        return None;
-    }
-    let interp_path = elf_interp_path(elf_data)?;
-    let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
-    read_exec_file(mapped.as_str())
 }
 
 #[repr(C)]
@@ -733,6 +679,10 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
     } else if all_data.len() < 4 || &all_data[..4] != b"\x7fELF" {
         return -8;
     }
+    let loaded = match crate::task::elf_loader::load_elf_from_bytes(path.as_str(), all_data) {
+        Ok(loaded) => loaded,
+        Err(err) => return err.to_errno(),
+    };
     let process = current_process();
     {
         let mut inner = process.inner_exclusive_access();
@@ -743,21 +693,30 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
     } else {
         Some(envs_vec)
     };
-    if let Some(interp_data) = read_elf_interp(path.as_str(), all_data.as_slice()) {
-        if let Some(envs) = envs {
-            process.exec_with_interp_env(
-                all_data.as_slice(),
-                interp_data.as_slice(),
-                args_vec,
-                envs,
-            );
-        } else {
-            process.exec_with_interp(all_data.as_slice(), interp_data.as_slice(), args_vec);
+    match loaded.interp {
+        crate::task::elf_loader::ElfInterp::Loaded(interp_data) => {
+            if let Some(envs) = envs {
+                process.exec_with_interp_env(
+                    loaded.image.as_slice(),
+                    interp_data.as_slice(),
+                    args_vec,
+                    envs,
+                );
+            } else {
+                process.exec_with_interp(
+                    loaded.image.as_slice(),
+                    interp_data.as_slice(),
+                    args_vec,
+                );
+            }
         }
-    } else if let Some(envs) = envs {
-        process.exec_with_env(all_data.as_slice(), args_vec, envs);
-    } else {
-        process.exec(all_data.as_slice(), args_vec);
+        crate::task::elf_loader::ElfInterp::None => {
+            if let Some(envs) = envs {
+                process.exec_with_env(loaded.image.as_slice(), args_vec, envs);
+            } else {
+                process.exec(loaded.image.as_slice(), args_vec);
+            }
+        }
     }
     // Linux ELF entry receives argc/argv on the user stack. Keep a0 zero so
     // glibc does not treat argc as the rtld_fini callback at process exit.

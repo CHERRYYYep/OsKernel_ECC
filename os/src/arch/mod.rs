@@ -77,15 +77,3 @@ pub const fn syscall_clone_args(args: [usize; 6]) -> (usize, usize, usize, usize
 /// Normalize `clone(2)` syscall registers to `(flags, stack, ptid, tls, ctid)`.
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::syscall_clone_args;
-
-/// Return whether an ELF with `PT_INTERP` requires loading its dynamic
-/// interpreter on the active architecture.
-#[cfg(target_arch = "riscv64")]
-pub fn elf_needs_interp(_elf_data: &[u8]) -> bool {
-    true
-}
-
-/// Return whether an ELF with `PT_INTERP` requires loading its dynamic
-/// interpreter on the active architecture.
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch64::elf_needs_interp;

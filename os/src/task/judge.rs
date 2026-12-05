@@ -103,66 +103,7 @@ fn read_regular_file(path: &str) -> Option<Vec<u8>> {
 }
 
 fn regular_file_exists(path: &str) -> bool {
-    read_regular_file(path).is_some()
-}
-
-fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
-    let elf = xmas_elf::ElfFile::new(elf_data).ok()?;
-    for i in 0..elf.header.pt2.ph_count() {
-        let ph = elf.program_header(i).ok()?;
-        if ph.get_type().ok()? != xmas_elf::program::Type::Interp {
-            continue;
-        }
-        let start = ph.offset() as usize;
-        let end = start.checked_add(ph.file_size() as usize)?;
-        let bytes = elf_data.get(start..end)?;
-        let nul = bytes
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(bytes.len());
-        return core::str::from_utf8(&bytes[..nul])
-            .ok()
-            .map(ToString::to_string);
-    }
-    None
-}
-
-fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
-    if let Some(name) = interp_path
-        .strip_prefix("/lib64/")
-        .or_else(|| interp_path.strip_prefix("/lib/"))
-    {
-        if exec_path.starts_with("/glibc/") {
-            return format!("/glibc/lib/{}", name);
-        }
-        if exec_path.starts_with("/musl/") {
-            let mapped = format!("/musl/lib/{}", name);
-            if regular_file_exists(mapped.as_str()) {
-                return mapped;
-            }
-            if name.starts_with("ld-musl-riscv64")
-                || name.starts_with("ld-musl-loongarch")
-                || name == "ld-linux-loongarch-lp64d.so.1"
-            {
-                return String::from("/musl/lib/libc.so");
-            }
-        }
-    }
-    canonicalize_path(interp_path)
-}
-
-/// Read the ELF interpreter image for `exec_path` if dynamic loading is required.
-pub fn read_elf_interp_for_exec(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
-    read_elf_interp(exec_path, elf_data)
-}
-
-fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
-    if !crate::arch::elf_needs_interp(elf_data) {
-        return None;
-    }
-    let interp_path = elf_interp_path(elf_data)?;
-    let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
-    read_regular_file(mapped.as_str())
+    open_file(path, OpenFlags::RDONLY).is_some()
 }
 
 fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
@@ -659,21 +600,26 @@ fn spawn_next_action() -> bool {
                     println!("#### OS COMP TEST START {} ####", display);
                 }
                 reset_overlay();
-                let Some(image) = read_regular_file(path.as_str()) else {
-                    println!("#### OS COMP TEST EXEC FAIL {} ####", display);
-                    continue;
+                let loaded = match super::elf_loader::load_elf_from_path(path.as_str()) {
+                    Ok(loaded) => loaded,
+                    Err(err) => {
+                        println!("#### OS COMP TEST EXEC FAIL {} ({:?}) ####", display, err);
+                        continue;
+                    }
                 };
-                let proc =
-                    if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
+                let proc = match loaded.interp {
+                    super::elf_loader::ElfInterp::Loaded(interp_image) => {
                         ProcessControlBlock::spawn_root_with_interp(
-                            image.as_slice(),
+                            loaded.image.as_slice(),
                             interp_image.as_slice(),
                             args,
                             cwd,
                         )
-                    } else {
-                        ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
-                    };
+                    }
+                    super::elf_loader::ElfInterp::None => {
+                        ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+                    }
+                };
                 proc.inner_exclusive_access().exe_path = path;
                 let pid = proc.getpid();
                 let mut state = JUDGE_STATE.exclusive_access();
@@ -716,21 +662,26 @@ pub fn add_script_initproc(script_path: &str) {
 pub fn add_shell_initproc() {
     let path = String::from("/musl/busybox");
     let cwd = String::from("/musl");
-    let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
-        println!("[kernel] shell init failed: missing /musl/busybox");
-        exit_failure();
+    let loaded = match super::elf_loader::load_elf_from_path(path.as_str()) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            println!("[kernel] shell init failed for {}: {:?}", path, err);
+            exit_failure();
+        }
     };
-    let image = inode.read_all();
     let args = vec![String::from("busybox"), String::from("sh"), String::from("-i")];
-    let proc = if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
-        ProcessControlBlock::spawn_root_with_interp(
-            image.as_slice(),
-            interp_image.as_slice(),
-            args,
-            cwd,
-        )
-    } else {
-        ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
+    let proc = match loaded.interp {
+        super::elf_loader::ElfInterp::Loaded(interp_image) => {
+            ProcessControlBlock::spawn_root_with_interp(
+                loaded.image.as_slice(),
+                interp_image.as_slice(),
+                args,
+                cwd,
+            )
+        }
+        super::elf_loader::ElfInterp::None => {
+            ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+        }
     };
     proc.inner_exclusive_access().exe_path = path;
     let pid = proc.getpid();
