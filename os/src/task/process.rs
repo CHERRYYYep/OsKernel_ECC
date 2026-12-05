@@ -8,7 +8,7 @@ use super::{pid_alloc, PidHandle};
 use crate::arch::trap_context::TLS_TP_OFFSET;
 use crate::fs::{File, Stdin, Stdout};
 use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
-use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
+use crate::sync::UPSafeCell;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::format;
 use alloc::string::String;
@@ -76,8 +76,6 @@ pub struct ProcessControlBlockInner {
     pub cwd: String,
     /// executable path used by readlinkat("/proc/self/exe")
     pub exe_path: String,
-    /// Scheduling priority hint. Lower values mean higher priority.
-    pub priority: isize,
     /// Process group id for POSIX process-group compatibility.
     pub pgid: usize,
     /// Real user id used by Linux credential syscalls.
@@ -122,12 +120,6 @@ pub struct ProcessControlBlockInner {
     pub tasks: Vec<Option<Arc<TaskControlBlock>>>,
     /// task resource allocator
     pub task_res_allocator: RecycleAllocator,
-    /// mutex list
-    pub mutex_list: Vec<Option<Arc<dyn Mutex>>>,
-    /// semaphore list
-    pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
-    /// condvar list
-    pub condvar_list: Vec<Option<Arc<Condvar>>>,
     /// top-level init/test process managed by the kernel runner
     pub managed_root: bool,
 }
@@ -378,7 +370,6 @@ impl ProcessControlBlock {
                     fd_limit: MAX_FD,
                     cwd: String::from("/"),
                     exe_path: String::new(),
-                    priority: 2,
                     pgid: 0,
                     uid: 0,
                     euid: 0,
@@ -401,9 +392,6 @@ impl ProcessControlBlock {
                     mmap_files: Vec::new(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
-                    mutex_list: Vec::new(),
-                    semaphore_list: Vec::new(),
-                    condvar_list: Vec::new(),
                     managed_root: false,
                 })
             },
@@ -459,7 +447,6 @@ impl ProcessControlBlock {
                     fd_limit: MAX_FD,
                     cwd,
                     exe_path: String::new(),
-                    priority: 2,
                     pgid: 0,
                     uid: 0,
                     euid: 0,
@@ -482,9 +469,6 @@ impl ProcessControlBlock {
                     mmap_files: Vec::new(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
-                    mutex_list: Vec::new(),
-                    semaphore_list: Vec::new(),
-                    condvar_list: Vec::new(),
                     managed_root: true,
                 })
             },
@@ -547,7 +531,6 @@ impl ProcessControlBlock {
                         fd_limit: parent.fd_limit,
                         cwd: parent.cwd.clone(),
                         exe_path,
-                        priority: parent.priority,
                         pgid: parent.pgid,
                         uid: parent.uid,
                         euid: parent.euid,
@@ -570,9 +553,6 @@ impl ProcessControlBlock {
                         mmap_files: Vec::new(),
                         tasks: Vec::new(),
                         task_res_allocator: RecycleAllocator::new(),
-                        mutex_list: Vec::new(),
-                        semaphore_list: Vec::new(),
-                        condvar_list: Vec::new(),
                         managed_root: false,
                     })
                 },
@@ -707,7 +687,6 @@ impl ProcessControlBlock {
                     fd_limit: parent.fd_limit,
                     cwd: parent.cwd.clone(),
                     exe_path: parent.exe_path.clone(),
-                    priority: parent.priority,
                     pgid: parent.pgid,
                     uid: parent.uid,
                     euid: parent.euid,
@@ -730,9 +709,6 @@ impl ProcessControlBlock {
                     mmap_files: parent.mmap_files.clone(),
                     tasks: Vec::new(),
                     task_res_allocator: RecycleAllocator::new(),
-                    mutex_list: Vec::new(),
-                    semaphore_list: Vec::new(),
-                    condvar_list: Vec::new(),
                     managed_root: false,
                 })
             },

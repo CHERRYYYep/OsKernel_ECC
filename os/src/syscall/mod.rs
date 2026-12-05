@@ -208,8 +208,6 @@ pub const SYSCALL_FORK: usize = 220;
 pub const SYSCALL_EXEC: usize = 221;
 /// waitpid syscall
 pub const SYSCALL_WAITPID: usize = 260;
-/// set priority syscall
-pub const SYSCALL_SET_PRIORITY: usize = 140;
 /// setpgid syscall
 pub const SYSCALL_SETPGID: usize = 154;
 /// getpgid syscall
@@ -236,32 +234,8 @@ pub const SYSCALL_DUP: usize = 23;
 pub const SYSCALL_DUP3: usize = 24;
 /// pipe syscall
 pub const SYSCALL_PIPE: usize = 59;
-/// thread_create syscall
-pub const SYSCALL_THREAD_CREATE: usize = 460;
 /// faccessat2 syscall
 pub const SYSCALL_FACCESSAT2: usize = 439;
-/// waittid syscall
-pub const SYSCALL_WAITTID: usize = 462;
-/// mutex_create syscall
-pub const SYSCALL_MUTEX_CREATE: usize = 463;
-/// mutex_lock syscall
-pub const SYSCALL_MUTEX_LOCK: usize = 464;
-/// mutex_unlock syscall
-pub const SYSCALL_MUTEX_UNLOCK: usize = 466;
-/// semaphore_create syscall
-pub const SYSCALL_SEMAPHORE_CREATE: usize = 467;
-/// semaphore_up syscall
-pub const SYSCALL_SEMAPHORE_UP: usize = 468;
-/// enable deadlock detect syscall
-pub const SYSCALL_ENABLE_DEADLOCK_DETECT: usize = 469;
-/// semaphore_down syscall
-pub const SYSCALL_SEMAPHORE_DOWN: usize = 470;
-/// condvar_create syscall
-pub const SYSCALL_CONDVAR_CREATE: usize = 471;
-/// condvar_signal syscall
-pub const SYSCALL_CONDVAR_SIGNAL: usize = 472;
-/// condvar_wait syscall
-pub const SYSCALL_CONDVAR_WAIT: usize = 473;
 
 const ENOSYS: isize = -38;
 
@@ -444,20 +418,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_GETRANDOM => sys_getrandom(args[0] as *mut u8, args[1], args[2]),
         SYSCALL_MEMBARRIER => sys_membarrier(args[0] as i32, args[1] as u32),
         SYSCALL_SBRK => sys_sbrk(args[0]),
-        SYSCALL_SET_PRIORITY => sys_set_priority(args[0] as isize),
         SYSCALL_SPAWN => sys_spawn(args[0] as *const u8),
-        SYSCALL_THREAD_CREATE => sys_thread_create(args[0], args[1]),
-        SYSCALL_WAITTID => sys_waittid(args[0]) as isize,
-        SYSCALL_MUTEX_CREATE => sys_mutex_create(args[0] == 1),
-        SYSCALL_MUTEX_LOCK => sys_mutex_lock(args[0]),
-        SYSCALL_MUTEX_UNLOCK => sys_mutex_unlock(args[0]),
-        SYSCALL_SEMAPHORE_CREATE => sys_semaphore_create(args[0]),
-        SYSCALL_SEMAPHORE_UP => sys_semaphore_up(args[0]),
-        SYSCALL_ENABLE_DEADLOCK_DETECT => sys_enable_deadlock_detect(args[0]),
-        SYSCALL_SEMAPHORE_DOWN => sys_semaphore_down(args[0]),
-        SYSCALL_CONDVAR_CREATE => sys_condvar_create(),
-        SYSCALL_CONDVAR_SIGNAL => sys_condvar_signal(args[0]),
-        SYSCALL_CONDVAR_WAIT => sys_condvar_wait(args[0], args[1]),
         SYSCALL_KILL => sys_kill(args[0] as isize, args[1] as u32),
         SYSCALL_TKILL => sys_tkill(args[0], args[1] as u32),
         SYSCALL_TGKILL => sys_tgkill(args[0], args[1], args[2] as u32),

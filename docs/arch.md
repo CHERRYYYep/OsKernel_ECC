@@ -20,14 +20,13 @@ loongarch64-unknown-none
 2. `os/src/arch/riscv64/` 封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、OpenSBI、QEMU virt 板级常量与退出设备、SV39 页表、trap 与上下文切换。
 3. `os/src/arch/loongarch64/` 对称封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表（用户空间共享 `KERNEL_SPACE` 的只供内核访问 `L1[2]` 子树 `[0x8000_0000, 0xc000_0000)`）与软件 TLB refill、PLV0/PLV3 trap（含每任务标量 FPU `$f0..$f31`/`$fcsr0`/`$fcc0..$fcc7` 保存与恢复）与 `rt_sigreturn` trampoline，以及可关闭、可观测的 QEMU `virt` 8.x `ll.{w,d}` 兼容选项（可通过 `OSKERNEL_DISABLE_QEMU_LA_LL_WORKAROUND=1` 关闭）。
 
-双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`）以及统一 ELF 加载器 `os/src/task/elf_loader.rs`（评测镜像路径别名与空 `PT_DYNAMIC` 例外收敛在 `JudgeCompatConfig`，可通过 `OSKERNEL_DISABLE_JUDGE_ELF_COMPAT=1` 关闭），`os/src/config.rs` 与 `os/src/task/switch.rs` 通过 `arch` 层转发，不再保留 `os/src/bin/kernel_la.rs`、`os/src/boards/qemu.rs` 或 `os/src/sbi.rs`。
+双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`）以及统一 ELF 加载器 `os/src/task/elf_loader.rs`（VFS 库路径别名、虚拟 BusyBox 命令条目与空 `PT_DYNAMIC` 例外统一收敛在 `config::RootfsCompatConfig`，可通过 `OSKERNEL_STRICT_ROOTFS=1` 关闭），`os/src/config.rs` 与 `os/src/task/switch.rs` 通过 `arch` 层转发，不再保留 `os/src/bin/kernel_la.rs`、`os/src/boards/qemu.rs` 或 `os/src/sbi.rs`。
 
 ## 构建产物
 
 根目录 `make all` 使用同一 `--bin os` 分别针对双架构目标编译，产出 `kernel-rv` 与 `kernel-la`：
 
-- `kernel-rv`：RISC-V 64 完整评测内核，默认进入 `task::add_initproc()` 自动评测。
-- `kernel-la`：LoongArch64 完整评测内核，默认同样进入 `task::add_initproc()` 自动评测，并在结束后通过 ACPI GED 正常关机；支持通过 `LA_USER_PATH` 指定单脚本/单 ELF，或通过 `OSKERNEL_RUN_SHELL=1` 进入交互 shell。
+- `kernel-rv` / `kernel-la`：默认启动交互式 `/musl/busybox sh`（`make run` / `make run-la`）；支持通过 `OSKERNEL_INIT=/path` 指定单脚本或单 ELF 作为首进程，通过 `OSKERNEL_RUN_TESTS=1`（或 `make test-rv` / `make test-la`）启动可选的内置回归测试套件 `os/src/task/test_runner.rs`。
 
 `make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
 `virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核已有 early PCI ECAM config-space

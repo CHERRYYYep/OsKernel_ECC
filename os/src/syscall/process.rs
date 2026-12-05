@@ -1429,17 +1429,6 @@ pub fn sys_spawn(path_ptr: *const u8) -> isize {
     child.getpid() as isize
 }
 
-/// set priority syscall
-///
-/// YOUR JOB: Set task priority
-pub fn sys_set_priority(_prio: isize) -> isize {
-    if _prio < 2 {
-        return -1;
-    }
-    current_process().inner_exclusive_access().priority = _prio;
-    _prio
-}
-
 const ID_KEEP: u32 = u32::MAX;
 
 /// getuid syscall
