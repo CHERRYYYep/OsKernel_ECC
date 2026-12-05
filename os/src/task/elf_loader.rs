@@ -8,6 +8,7 @@
 //! - Missing or invalid ELF / interpreter always returns an explicit
 //!   [`ElfLoadError`] instead of silently falling back to static execution.
 
+use crate::config::RootfsCompatConfig;
 use crate::fs::{open_file, OpenFlags};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -19,33 +20,6 @@ use xmas_elf::ElfFile;
 
 const ENOENT: isize = -2;
 const ENOEXEC: isize = -8;
-
-/// Explicit compatibility knobs for the competition ext4 root images
-/// (`sdcard-rv.img` / `sdcard-la.img`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JudgeCompatConfig {
-    /// Rewrite `/lib/*` and `/lib64/*` interpreter requests for binaries under
-    /// `/glibc/` and `/musl/` to the corresponding image library directory.
-    pub root_lib_aliases: bool,
-    /// Ignore `PT_INTERP` on static binaries under `/glibc/` or `/musl/` whose
-    /// `PT_DYNAMIC` carries no `DT_NEEDED` and no non-zero relocations
-    /// (observed in `sdcard-la.img` `basic/*` tests).
-    pub ignore_empty_dynamic_interp: bool,
-}
-
-impl JudgeCompatConfig {
-    /// Default compatibility configuration for the current build.
-    ///
-    /// Set `OSKERNEL_DISABLE_JUDGE_ELF_COMPAT=1` at compile time to enforce
-    /// strict Linux paths without judge-image aliases or exceptions.
-    pub const fn current() -> Self {
-        let enabled = option_env!("OSKERNEL_DISABLE_JUDGE_ELF_COMPAT").is_none();
-        Self {
-            root_lib_aliases: enabled,
-            ignore_empty_dynamic_interp: enabled,
-        }
-    }
-}
 
 /// Resolved dynamic interpreter state for a validated ELF image.
 pub enum ElfInterp {
@@ -104,15 +78,15 @@ pub fn load_elf_from_bytes(
     exec_path: &str,
     image: Arc<Vec<u8>>,
 ) -> Result<LoadedElf, ElfLoadError> {
-    load_elf_with_config(exec_path, image, JudgeCompatConfig::current())
+    load_elf_with_config(exec_path, image, RootfsCompatConfig::current())
 }
 
 /// Validate an ELF executable and load its interpreter under an explicit
-/// [`JudgeCompatConfig`].
+/// [`RootfsCompatConfig`].
 pub fn load_elf_with_config(
     exec_path: &str,
     image: Arc<Vec<u8>>,
-    compat: JudgeCompatConfig,
+    compat: RootfsCompatConfig,
 ) -> Result<LoadedElf, ElfLoadError> {
     if image.len() < 4 || &image[..4] != b"\x7fELF" {
         return Err(ElfLoadError::InvalidFormat);
@@ -209,7 +183,7 @@ fn is_judge_empty_dynamic_elf(elf: &ElfFile, exec_path: &str) -> bool {
     !needs_dynamic_loader
 }
 
-fn resolve_interp_path(exec_path: &str, interp_path: &str, compat: JudgeCompatConfig) -> String {
+fn resolve_interp_path(exec_path: &str, interp_path: &str, compat: RootfsCompatConfig) -> String {
     if compat.root_lib_aliases {
         if let Some(name) = interp_path
             .strip_prefix("/lib64/")

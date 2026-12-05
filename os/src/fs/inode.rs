@@ -758,8 +758,12 @@ fn busybox_applet_name(path: &str) -> bool {
     )
 }
 
-/// Return whether a path is a synthetic BusyBox applet entry.
+/// Return whether a path is a synthetic BusyBox applet entry under the active
+/// [`crate::config::RootfsCompatConfig`].
 pub fn is_busybox_applet_path(path: &str) -> bool {
+    if !crate::config::RootfsCompatConfig::current().synthetic_busybox_applets {
+        return false;
+    }
     let path = canonicalize_path(path);
     let parent = path
         .rsplit_once('/')
@@ -1031,6 +1035,9 @@ fn current_abi_lib_root() -> &'static str {
 }
 
 fn resolve_abi_lib_path(path: &str) -> String {
+    if !crate::config::RootfsCompatConfig::current().root_lib_aliases {
+        return path.to_string();
+    }
     match path {
         "/lib/ld-linux-riscv64-lp64d.so.1" => {
             String::from("/glibc/lib/ld-linux-riscv64-lp64d.so.1")
