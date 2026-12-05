@@ -1,6 +1,6 @@
 use crate::fs::{
     chmod_path, chown_path, create_metadata, dirent_type, file_metadata, is_busybox_applet_path,
-    link_path, list_root_entries, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
+    link_path, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
     rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
 };
 use crate::fs::ext4;
@@ -2247,30 +2247,6 @@ pub fn sys_mknodat(dirfd: usize, path: *const u8, mode: u32, _dev: u32) -> isize
     let _ = chmod_path(path.as_str(), mode_perm);
     let _ = chown_path(path.as_str(), uid, gid);
     0
-}
-
-/// list root directory entries into user buffer as '\n' separated text
-pub fn sys_list_root(buf: *mut u8, len: usize) -> isize {
-    let token = current_user_token();
-    let mut user_buf = translated_byte_buffer(token, buf, len);
-    let mut written = 0usize;
-    for name in list_root_entries().iter() {
-        for &b in name.as_bytes().iter().chain(core::iter::once(&b'\n')) {
-            if written >= len {
-                return written as isize;
-            }
-            let mut offset = written;
-            for slice in user_buf.iter_mut() {
-                if offset < slice.len() {
-                    slice[offset] = b;
-                    break;
-                }
-                offset -= slice.len();
-            }
-            written += 1;
-        }
-    }
-    written as isize
 }
 
 const LINUX_DIRENT64_HDR_LEN: usize = 8 + 8 + 2 + 1;

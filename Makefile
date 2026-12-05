@@ -32,7 +32,7 @@ SMP ?= 1
 QEMU_RISCV ?= qemu-system-riscv64
 QEMU_LA ?= qemu-system-loongarch64
 LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
-LA_USER_PATH ?=
+OSKERNEL_INIT ?=
 CARGO ?= cargo
 RUSTC ?= rustc
 LA_CARGO ?= $(shell rustup which --toolchain $(LA_TOOLCHAIN) cargo 2>/dev/null)
@@ -55,6 +55,7 @@ kernel: build-rv
 build-rv:
 	@echo Platform: qemu
 	@RUSTC='$(RUSTC)' \
+		OSKERNEL_INIT='$(OSKERNEL_INIT)' \
 		CARGO_TARGET_DIR='$(RV_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(RV_TARGET)' \
 		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
@@ -73,7 +74,7 @@ build-la:
 	fi
 	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
 	@RUSTC='$(LA_RUSTC)' \
-		LA_USER_PATH='$(LA_USER_PATH)' \
+		OSKERNEL_INIT='$(OSKERNEL_INIT)' \
 		CARGO_TARGET_DIR='$(LA_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(LA_TARGET)' \
 		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \

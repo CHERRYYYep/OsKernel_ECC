@@ -61,7 +61,7 @@ fn run_init_tasks() -> ! {
     task::init_idle_pid();
     if option_env!("OSKERNEL_RUN_SHELL").is_some() {
         task::add_shell_initproc();
-    } else if let Some(user_path) = option_env!("LA_USER_PATH").filter(|path| !path.is_empty()) {
+    } else if let Some(user_path) = option_env!("OSKERNEL_INIT").filter(|path| !path.is_empty()) {
         if user_path.ends_with(".sh") {
             task::add_script_initproc(user_path);
         } else {

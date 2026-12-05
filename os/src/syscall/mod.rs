@@ -50,8 +50,6 @@ pub const SYSCALL_PREAD64: usize = 67;
 pub const SYSCALL_PWRITE64: usize = 68;
 /// sendfile syscall
 pub const SYSCALL_SENDFILE: usize = 71;
-/// pselect6 syscall
-pub const SYSCALL_PSELECT6: usize = 72;
 /// ppoll syscall
 pub const SYSCALL_PPOLL: usize = 73;
 /// writev syscall
@@ -262,10 +260,8 @@ pub const SYSCALL_SEMAPHORE_DOWN: usize = 470;
 pub const SYSCALL_CONDVAR_CREATE: usize = 471;
 /// condvar_signal syscall
 pub const SYSCALL_CONDVAR_SIGNAL: usize = 472;
-/// condvar_wait syscallca
+/// condvar_wait syscall
 pub const SYSCALL_CONDVAR_WAIT: usize = 473;
-/// list root dir entries
-pub const SYSCALL_LIST_ROOT: usize = 474;
 
 const ENOSYS: isize = -38;
 
@@ -326,7 +322,6 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_PREAD64 => sys_pread64(args[0], args[1] as *const u8, args[2], args[3]),
         SYSCALL_PWRITE64 => sys_pwrite64(args[0], args[1] as *const u8, args[2], args[3]),
         SYSCALL_SENDFILE => sys_sendfile(args[0], args[1], args[2], args[3]),
-        SYSCALL_PSELECT6 => 0,
         SYSCALL_PPOLL => sys_ppoll(args[0] as *mut u8, args[1], args[2], args[3], args[4]),
         SYSCALL_WRITEV => sys_writev(args[0], args[1] as *const usize, args[2]),
         SYSCALL_READLINKAT => {
@@ -463,7 +458,6 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_CONDVAR_CREATE => sys_condvar_create(),
         SYSCALL_CONDVAR_SIGNAL => sys_condvar_signal(args[0]),
         SYSCALL_CONDVAR_WAIT => sys_condvar_wait(args[0], args[1]),
-        SYSCALL_LIST_ROOT => sys_list_root(args[0] as *mut u8, args[1]),
         SYSCALL_KILL => sys_kill(args[0] as isize, args[1] as u32),
         SYSCALL_TKILL => sys_tkill(args[0], args[1] as u32),
         SYSCALL_TGKILL => sys_tgkill(args[0], args[1], args[2] as u32),
