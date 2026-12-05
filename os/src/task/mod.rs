@@ -226,6 +226,7 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         drop(process_inner);
         if is_judge_root {
             if !judge::spawn_after_exit() {
+                crate::arch::log_compat_summary();
                 if exit_code != 0 {
                     crate::arch::platform::exit_failure();
                 } else {

@@ -1412,28 +1412,6 @@ impl File for OSInode {
         let mut out = BTreeSet::new();
         if let Some(entries) = ext4_dir_entries(path.as_str()) {
             for entry in entries {
-                if matches!(path.as_str(), "/glibc" | "/musl")
-                    && !matches!(
-                        entry.as_str(),
-                        "basic"
-                            | "basic_testcode.sh"
-                            | "busybox"
-                            | "busybox_cmd.txt"
-                            | "busybox_testcode.sh"
-                            | "entry-dynamic.exe"
-                            | "entry-static.exe"
-                            | "libctest_testcode.sh"
-                            | "ltp"
-                            | "ltp_testcode.sh"
-                            | "lua"
-                            | "lua_testcode.sh"
-                            | "run-dynamic.sh"
-                            | "run-static.sh"
-                            | "runtest.exe"
-                    )
-                {
-                    continue;
-                }
                 let full = if path == "/" {
                     format!("/{}", entry)
                 } else {

@@ -16,11 +16,11 @@ loongarch64-unknown-none
 
 当前抽象层按 `target_arch` 在 `os/src/arch/mod.rs` 分发，保持 RISC-V 64 路径零回归并复用全部上层内存、调度、VFS 与系统调用子系统：
 
-1. `os/src/arch/mod.rs` 按 `target_arch = "riscv64"` / `"loongarch64"` 暴露 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch`、`arch::sync_exec_code`、`arch::syscall_clone_args`、`arch::elf_needs_interp` 以及 `arch::patch_user_exec_pages`。
+1. `os/src/arch/mod.rs` 按 `target_arch = "riscv64"` / `"loongarch64"` 暴露 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch`、`arch::sync_exec_code`、`arch::syscall_clone_args`、`arch::patch_user_exec_pages` 与 `arch::log_compat_summary`。
 2. `os/src/arch/riscv64/` 封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、OpenSBI、QEMU virt 板级常量与退出设备、SV39 页表、trap 与上下文切换。
-3. `os/src/arch/loongarch64/` 对称封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表与软件 TLB refill、PLV0/PLV3 trap 与 `rt_sigreturn` trampoline，以及 QEMU 8.x `ll.{w,d}` 缺陷探测。
+3. `os/src/arch/loongarch64/` 对称封装 `entry.S`、`linker.ld`、`trap.S`、`switch.S`、ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表（用户空间共享 `KERNEL_SPACE` 的只供内核访问 `L1[2]` 子树 `[0x8000_0000, 0xc000_0000)`）与软件 TLB refill、PLV0/PLV3 trap（含每任务标量 FPU `$f0..$f31`/`$fcsr0`/`$fcc0..$fcc7` 保存与恢复）与 `rt_sigreturn` trampoline，以及可关闭、可观测的 QEMU `virt` 8.x `ll.{w,d}` 兼容选项（可通过 `OSKERNEL_DISABLE_QEMU_LA_LL_WORKAROUND=1` 关闭）。
 
-双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`），`os/src/config.rs` 与 `os/src/task/switch.rs` 通过 `arch` 层转发，不再保留 `os/src/bin/kernel_la.rs`、`os/src/boards/qemu.rs` 或 `os/src/sbi.rs`。
+双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`）以及统一 ELF 加载器 `os/src/task/elf_loader.rs`（评测镜像路径别名与空 `PT_DYNAMIC` 例外收敛在 `JudgeCompatConfig`，可通过 `OSKERNEL_DISABLE_JUDGE_ELF_COMPAT=1` 关闭），`os/src/config.rs` 与 `os/src/task/switch.rs` 通过 `arch` 层转发，不再保留 `os/src/bin/kernel_la.rs`、`os/src/boards/qemu.rs` 或 `os/src/sbi.rs`。
 
 ## 构建产物
 

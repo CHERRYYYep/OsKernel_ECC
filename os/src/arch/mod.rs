@@ -49,15 +49,27 @@ pub use riscv64::trap_context;
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::trap_context;
 
-/// Apply architecture-specific erratum workarounds to newly loaded executable
-/// user pages (no-op on RISC-V).
+/// Optional platform-compatibility hook for newly loaded executable user pages.
+///
+/// This is a no-op on RISC-V and is **not** a generic ELF loader guarantee.
 #[cfg(target_arch = "riscv64")]
 pub fn patch_user_exec_pages(_pages: &mut [&mut [u8]]) {}
 
-/// Apply architecture-specific erratum workarounds to newly loaded executable
-/// user pages.
+/// Optional platform-compatibility hook for newly loaded executable user pages
+/// (QEMU `virt` 8.x `ll.{w,d}` workaround on LoongArch64; disableable via
+/// `OSKERNEL_DISABLE_QEMU_LA_LL_WORKAROUND=1`).
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::patch_user_exec_pages;
+
+/// Log any active architecture/platform compatibility workaround summary before
+/// shutdown (no-op on RISC-V).
+#[cfg(target_arch = "riscv64")]
+pub fn log_compat_summary() {}
+
+/// Log any active architecture/platform compatibility workaround summary before
+/// shutdown.
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::log_compat_summary;
 
 /// Synchronize instruction fetch after `exec` replaces user code (RISC-V
 /// executes `fence.i` in `jump_to_restore`).
