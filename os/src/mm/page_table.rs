@@ -81,4 +81,44 @@ impl PageTable {
     pub fn token(&self) -> usize {
         paging::make_token(self.root_ppn.0)
     }
+
+    /// Share one immutable kernel-only L1 page-table subtree `(l0_idx, l1_idx)`
+    /// from `kernel_pt` into this page table.
+    ///
+    /// Only the 8-byte L1 directory entry is copied; the underlying kernel L2/L3
+    /// page-table frames remain owned solely by `kernel_pt` (never pushed into
+    /// `self.frames`), so dropping this user `PageTable` never frees kernel
+    /// page-table pages.
+    #[cfg(target_arch = "loongarch64")]
+    pub fn share_kernel_l1_subtree(
+        &mut self,
+        kernel_pt: &PageTable,
+        l0_idx: usize,
+        l1_idx: usize,
+    ) {
+        let kernel_l0 = kernel_pt.root_ppn.get_pte_array()[l0_idx];
+        assert!(kernel_l0.is_valid(), "kernel L0 entry {} must be valid", l0_idx);
+        let kernel_l1 = kernel_l0.ppn().get_pte_array()[l1_idx];
+        assert!(
+            kernel_l1.is_valid(),
+            "kernel L1 entry ({}, {}) must be valid",
+            l0_idx,
+            l1_idx
+        );
+
+        let user_l0 = &mut self.root_ppn.get_pte_array()[l0_idx];
+        if !user_l0.is_valid() {
+            let frame = frame_alloc().unwrap();
+            *user_l0 = PageTableEntry::new(frame.ppn, PTEFlags::V);
+            self.frames.push(frame);
+        }
+        let user_l1 = &mut user_l0.ppn().get_pte_array()[l1_idx];
+        assert!(
+            !user_l1.is_valid() || user_l1.bits == kernel_l1.bits,
+            "user L1 entry ({}, {}) conflicts with shared kernel subtree",
+            l0_idx,
+            l1_idx
+        );
+        *user_l1 = kernel_l1;
+    }
 }

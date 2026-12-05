@@ -190,6 +190,9 @@ impl MemorySet {
         end_va: VirtAddr,
         permission: MapPermission,
     ) {
+        if paging::overlaps_reserved_kernel_va(start_va.0, end_va.0) {
+            return;
+        }
         let pte_flags = PTEFlags::from_bits(permission.bits()).unwrap();
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
@@ -497,10 +500,11 @@ impl MemorySet {
         )
     }
 
-    /// Create a new address space by copy code&data from a exited process's address space.
+    /// Create a new address space by copying user mappings from an existing process.
     pub fn from_existed_user(user_space: &Self) -> Self {
         let mut memory_set = Self::new_bare();
         memory_set.map_trampoline();
+        memory_set.map_user_kernel_mappings();
         for area in user_space.areas.iter() {
             if area.shared {
                 let mut new_area = MapArea::from_another(area);
@@ -542,8 +546,12 @@ impl MemorySet {
         paging::activate_token(self.page_table.token());
     }
 
-    /// Return whether any existing user area overlaps the virtual range.
+    /// Return whether any existing user area or reserved kernel VA window
+    /// overlaps the virtual range.
     pub fn range_overlaps(&self, start_va: VirtAddr, end_va: VirtAddr) -> bool {
+        if paging::overlaps_reserved_kernel_va(start_va.0, end_va.0) {
+            return true;
+        }
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
         self.areas.iter().any(|area| {

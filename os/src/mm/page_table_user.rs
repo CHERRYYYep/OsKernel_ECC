@@ -16,10 +16,13 @@ impl PageTable {
         }
     }
 
-    /// Add permissions to an existing mapping.
+    /// Add permissions to an existing user mapping.
+    ///
+    /// Kernel-only PTEs (without `PTEFlags::U`) are never modified, which
+    /// protects shared kernel subtrees against user `mprotect` requests.
     pub fn add_flags(&mut self, vpn: VirtPageNum, flags: PTEFlags) {
         if let Some(pte) = self.find_pte(vpn) {
-            if pte.is_valid() {
+            if pte.is_valid() && pte.flags().contains(PTEFlags::U) {
                 *pte = PageTableEntry::new(pte.ppn(), pte.flags() | flags | PTEFlags::V);
             }
         }

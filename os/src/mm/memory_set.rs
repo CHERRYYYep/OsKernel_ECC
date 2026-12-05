@@ -94,10 +94,23 @@ impl MemorySet {
         memory_set
     }
 
-    /// Map architecture-required kernel sections into a newly built user address space.
+    /// Install architecture-required kernel mappings into a newly built user address space.
+    ///
+    /// On LoongArch64, trap entry/return executes kernel `.text` and uses the
+    /// active task's kernel stack inside `[0x9000_0000, 0xc000_0000)` before
+    /// switching `PGDL` to `kernel_token()`. Instead of rebuilding all 384 leaf
+    /// page tables for the 768 MiB RAM window (~1.5 MiB per process), share
+    /// `KERNEL_SPACE`'s immutable kernel-only (`PLV = 0`) `L1[2]` subtree.
     pub(super) fn map_user_kernel_mappings(&mut self) {
         #[cfg(target_arch = "loongarch64")]
-        self.map_kernel_linear_sections();
+        {
+            let kernel_space = KERNEL_SPACE.exclusive_access();
+            self.page_table.share_kernel_l1_subtree(
+                &kernel_space.page_table,
+                crate::arch::paging::KERNEL_SHARED_L0_INDEX,
+                crate::arch::paging::KERNEL_SHARED_L1_INDEX,
+            );
+        }
     }
 
     fn map_kernel_linear_sections(&mut self) {

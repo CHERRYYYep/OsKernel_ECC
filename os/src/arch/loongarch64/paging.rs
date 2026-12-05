@@ -42,6 +42,31 @@ pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 /// Reserved user-executable virtual address for the LoongArch64 `rt_sigreturn` stub.
 pub const SIGRETURN_TRAMPOLINE: usize = TRAP_CONTEXT_BASE - 64 * PAGE_SIZE;
 
+/// Virtual start of the 1 GiB L1 slot (`L0 = 0, L1 = 2`) that contains the
+/// kernel's identical RAM mapping `[0x9000_0000, 0xc000_0000)` and is shared as
+/// a kernel-only (`PLV = 0`) page-table subtree into every user address space.
+pub const KERNEL_SHARED_L1_START: usize = 0x8000_0000;
+
+/// Exclusive virtual end of the shared kernel-only L1 slot.
+pub const KERNEL_SHARED_L1_END: usize = 0xc000_0000;
+
+/// Top-level (L0) page-table index for the shared kernel-only L1 subtree.
+pub const KERNEL_SHARED_L0_INDEX: usize = 0;
+
+/// Second-level (L1) page-table index for the shared kernel-only L1 subtree.
+pub const KERNEL_SHARED_L1_INDEX: usize = 2;
+
+/// Optional `[start, end)` low virtual-address window reserved for shared
+/// kernel-only page-table subtrees in user address spaces.
+pub const fn reserved_user_va_range() -> Option<(usize, usize)> {
+    Some((KERNEL_SHARED_L1_START, KERNEL_SHARED_L1_END))
+}
+
+/// Return whether `[start, end)` overlaps the reserved shared kernel VA window.
+pub const fn overlaps_reserved_kernel_va(start: usize, end: usize) -> bool {
+    start < KERNEL_SHARED_L1_END && end > KERNEL_SHARED_L1_START
+}
+
 /// Bit shift of the physical page number inside a LoongArch64 PTE.
 pub const PTE_PPN_SHIFT: usize = PAGE_SIZE_BITS;
 

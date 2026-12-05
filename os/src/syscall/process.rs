@@ -1125,6 +1125,14 @@ pub fn sys_mmap(
                 let Some(candidate_end) = base.checked_add(map_len) else {
                     return -12;
                 };
+                if let Some((reserved_start, reserved_end)) =
+                    crate::arch::paging::reserved_user_va_range()
+                {
+                    if base < reserved_end && candidate_end > reserved_start {
+                        inner.next_mmap = reserved_end;
+                        continue;
+                    }
+                }
                 inner.next_mmap = candidate_end;
                 if !inner
                     .memory_set
@@ -1137,6 +1145,9 @@ pub fn sys_mmap(
         let Some(end) = start.checked_add(map_len) else {
             return -12;
         };
+        if crate::arch::paging::overlaps_reserved_kernel_va(start, end) {
+            return -12;
+        }
         if fixed
             && (_flags & MAP_FIXED_NOREPLACE) != 0
             && inner
@@ -1283,6 +1294,16 @@ pub fn sys_mprotect(_start: usize, _len: usize, _prot: usize) -> isize {
     if _start & 0xfff != 0 || _len == 0 {
         return -1;
     }
+    let Some(end) = _start
+        .checked_add(_len)
+        .and_then(|v| v.checked_add(0xfff))
+        .map(|v| v & !0xfff)
+    else {
+        return -12;
+    };
+    if crate::arch::paging::overlaps_reserved_kernel_va(_start, end) {
+        return -12;
+    }
     let mut perm = MapPermission::U;
     if (_prot & 0x1) != 0 {
         perm |= MapPermission::R;
@@ -1293,7 +1314,6 @@ pub fn sys_mprotect(_start: usize, _len: usize, _prot: usize) -> isize {
     if (_prot & 0x4) != 0 {
         perm |= MapPermission::X;
     }
-    let end = (_start + _len + 0xfff) & !0xfff;
     current_process()
         .inner_exclusive_access()
         .memory_set
@@ -1307,6 +1327,16 @@ pub fn sys_mprotect(_start: usize, _len: usize, _prot: usize) -> isize {
 pub fn sys_munmap(_start: usize, _len: usize) -> isize {
     if _start & 0xfff != 0 || _len == 0 {
         return -1;
+    }
+    let Some(end) = _start
+        .checked_add(_len)
+        .and_then(|v| v.checked_add(0xfff))
+        .map(|v| v & !0xfff)
+    else {
+        return -22;
+    };
+    if crate::arch::paging::overlaps_reserved_kernel_va(_start, end) {
+        return -22;
     }
     writeback_shared_mmap(_start, _len);
     let process = current_process();

@@ -33,6 +33,20 @@ pub const TRAMPOLINE: usize = usize::MAX - PAGE_SIZE + 1;
 /// Base virtual address of per-thread trap contexts.
 pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 
+/// Optional `[start, end)` low virtual-address window reserved for shared
+/// kernel-only page-table subtrees in user address spaces.
+///
+/// RISC-V SV39 only shares the high-half `TRAMPOLINE` page, so no low user VA
+/// window is reserved.
+pub const fn reserved_user_va_range() -> Option<(usize, usize)> {
+    None
+}
+
+/// Return whether `[start, end)` overlaps a reserved low kernel VA window.
+pub const fn overlaps_reserved_kernel_va(_start: usize, _end: usize) -> bool {
+    false
+}
+
 /// Mask a physical address to the supported width.
 pub const fn mask_phys_addr(addr: usize) -> usize {
     addr & ((1usize << PA_WIDTH) - 1)
