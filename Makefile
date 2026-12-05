@@ -33,6 +33,11 @@ QEMU_RISCV ?= qemu-system-riscv64
 QEMU_LA ?= qemu-system-loongarch64
 LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
 OSKERNEL_INIT ?=
+OSKERNEL_RUN_TESTS ?=
+TEST_RV_TARGET_DIR ?= /tmp/osk-ecc-test-rv
+TEST_LA_TARGET_DIR ?= /tmp/osk-ecc-test-la
+TEST_KERNEL_RV := $(TEST_RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
+TEST_KERNEL_LA := $(TEST_LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
 CARGO ?= cargo
 RUSTC ?= rustc
 LA_CARGO ?= $(shell rustup which --toolchain $(LA_TOOLCHAIN) cargo 2>/dev/null)
@@ -44,7 +49,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run-kernel-rv run run-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -56,6 +61,7 @@ build-rv:
 	@echo Platform: qemu
 	@RUSTC='$(RUSTC)' \
 		OSKERNEL_INIT='$(OSKERNEL_INIT)' \
+		OSKERNEL_RUN_TESTS='$(OSKERNEL_RUN_TESTS)' \
 		CARGO_TARGET_DIR='$(RV_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(RV_TARGET)' \
 		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
@@ -75,6 +81,7 @@ build-la:
 	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
 	@RUSTC='$(LA_RUSTC)' \
 		OSKERNEL_INIT='$(OSKERNEL_INIT)' \
+		OSKERNEL_RUN_TESTS='$(OSKERNEL_RUN_TESTS)' \
 		CARGO_TARGET_DIR='$(LA_TARGET_DIR)' \
 		CARGO_BUILD_TARGET='$(LA_TARGET)' \
 		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
@@ -102,20 +109,7 @@ disk-img-optional:
 		echo "skip disk.img: optional image not built"; \
 	fi
 
-run-kernel-rv:
-	@echo Platform: qemu-shell
-	@OSKERNEL_RUN_SHELL=1 \
-		RUSTC='$(RUSTC)' \
-		CARGO_TARGET_DIR='$(RUN_TARGET_DIR)' \
-		CARGO_BUILD_TARGET='$(TARGET)' \
-		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
-		$(CARGO) build \
-			--manifest-path $(OS_DIR)/Cargo.toml \
-			--release \
-			--locked
-	@cp $(RUN_KERNEL_ELF) $(RUN_KERNEL_RV)
-
-run: run-kernel-rv
+run: kernel-rv
 	@if [ ! -e "$(FS_IMG)" ]; then \
 		echo "missing filesystem image: $(FS_IMG)"; \
 		echo "usage: make run FS_IMG=/path/to/sdcard-rv.img"; \
@@ -124,7 +118,7 @@ run: run-kernel-rv
 	@echo "Running RISC-V kernel with $(FS_IMG)"
 	@$(QEMU_RISCV) \
 		-machine virt \
-		-kernel $(RUN_KERNEL_RV) \
+		-kernel $(KERNEL_RV) \
 		-m $(MEM) \
 		-nographic \
 		-monitor none \
@@ -154,7 +148,58 @@ run-la: kernel-la
 		-device virtio-blk-pci,drive=la0 \
 		-no-reboot
 
+test-rv:
+	@echo Platform: qemu-test-rv
+	@OSKERNEL_RUN_TESTS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(TEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_RISCV) \
+		-machine virt \
+		-kernel $(TEST_KERNEL_RV) \
+		-m $(MEM) \
+		-nographic \
+		-monitor none \
+		-smp $(SMP) \
+		-bios default \
+		-drive file=$(FS_IMG),if=none,format=raw,readonly=on,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+		-no-reboot \
+		-device virtio-net-device,netdev=net \
+		-netdev user,id=net \
+		-rtc base=utc
+
+test-la:
+	@echo Platform: qemu-test-la
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_RUN_TESTS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(TEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_LA) \
+		-machine virt \
+		-kernel $(TEST_KERNEL_LA) \
+		-m $(MEM) \
+		-nographic \
+		-smp $(SMP) \
+		-drive file=$(LA_FS_IMG),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-no-reboot
+
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
-	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR)
+	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR)
 	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(ROOT_DIR)disk.img

@@ -1,3 +1,6 @@
+//! Built-in user workload launcher: interactive shell, single-script init,
+//! and optional automated regression test runner (`OSKERNEL_RUN_TESTS=1`).
+
 use crate::arch::platform::{exit_failure, exit_success};
 use crate::fs::{list_root_entries, open_file, reset_overlay, File, OpenFlags};
 use crate::sync::UPSafeCell;
@@ -13,7 +16,6 @@ use lazy_static::*;
 const ENABLED_TEST_SCRIPTS: &[&str] = &[
     "basic_testcode.sh",
     "busybox_testcode.sh",
-    //"libcbench_testcode.sh",
     "ltp_testcode.sh",
     "lua_testcode.sh",
     "libctest_testcode.sh",
@@ -28,28 +30,29 @@ enum Action {
         path: String,
         args: Vec<String>,
         cwd: String,
-        ltp_case: Option<String>,
-        lua_case: Option<String>,
     },
 }
 
 struct Running {
     pid: usize,
     display: String,
-    ltp_case: Option<String>,
-    lua_case: Option<String>,
+    is_shell: bool,
 }
 
-struct JudgeState {
+struct RunnerState {
     queue: VecDeque<Action>,
     running: Option<Running>,
+    passed: usize,
+    failed: usize,
 }
 
 lazy_static! {
-    static ref JUDGE_STATE: UPSafeCell<JudgeState> = unsafe {
-        UPSafeCell::new(JudgeState {
+    static ref RUNNER_STATE: UPSafeCell<RunnerState> = unsafe {
+        UPSafeCell::new(RunnerState {
             queue: VecDeque::new(),
             running: None,
+            passed: 0,
+            failed: 0,
         })
     };
 }
@@ -131,8 +134,6 @@ fn enqueue_shell_script(queue: &mut VecDeque<Action>, script_path: &str) -> bool
         path: busybox_path.clone(),
         args: vec![busybox_path, String::from("sh"), script_path],
         cwd,
-        ltp_case: None,
-        lua_case: None,
     });
     true
 }
@@ -158,14 +159,7 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     };
     let group_name = format!("ltp-{}", group);
 
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST START ltp_testcode.sh ####",
-    )));
-
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP START {} ####",
-        group_name
-    )));
+    queue.push_back(Action::Print(format!("[test] group start {}", group_name)));
     const LTP_CASES: &[&str] = &[
         "access01",
         "access02",
@@ -269,20 +263,14 @@ fn enqueue_ltp_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         let Some(_inode) = open_file(path.as_str(), OpenFlags::RDONLY) else {
             continue;
         };
-        queue.push_back(Action::Print(format!("RUN LTP CASE {}", case)));
         queue.push_back(Action::Exec {
             display: format!("{}/{}", group_name, case),
             path: path.clone(),
             args: vec![path.clone()],
             cwd: bin_dir.clone(),
-            ltp_case: Some((*case).to_string()),
-            lua_case: None,
         });
     }
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP END {} ####",
-        group_name
-    )));
+    queue.push_back(Action::Print(format!("[test] group end {}", group_name)));
     true
 }
 
@@ -345,7 +333,7 @@ fn should_skip_thread_test_args(args: &[String]) -> bool {
 
 fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut String) {
     let Some(content) = read_text_file(script_path) else {
-        println!("#### OS COMP TEST SCRIPT OPEN FAIL {} ####", script_path);
+        println!("[test] failed to open script {}", script_path);
         return;
     };
     let mut cmds = parse_tests_list(&content);
@@ -375,10 +363,10 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             expand_script(queue, path.as_str(), cwd);
             continue;
         }
-    if !regular_file_exists(path.as_str()) {
-        println!("#### OS COMP TEST EXEC FAIL {} ####", tokens[0]);
-        continue;
-    }
+        if !regular_file_exists(path.as_str()) {
+            println!("[test] missing binary {}", tokens[0]);
+            continue;
+        }
         let display = tokens[0]
             .strip_prefix("./")
             .unwrap_or(tokens[0])
@@ -405,8 +393,6 @@ fn expand_script(queue: &mut VecDeque<Action>, script_path: &str, cwd: &mut Stri
             path,
             args,
             cwd: exec_cwd,
-            ltp_case: None,
-            lua_case: None,
         });
     }
 }
@@ -428,10 +414,7 @@ fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
         return false;
     };
     let group_name = format!("lua-{}", group);
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP START {} ####",
-        group_name
-    )));
+    queue.push_back(Action::Print(format!("[test] group start {}", group_name)));
     const LUA_CASES: &[&str] = &[
         "date.lua",
         "file_io.lua",
@@ -453,14 +436,9 @@ fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
             path: lua_path.clone(),
             args: vec![String::from("./lua"), (*case).to_string()],
             cwd: root.to_string(),
-            ltp_case: None,
-            lua_case: Some((*case).to_string()),
         });
     }
-    queue.push_back(Action::Print(format!(
-        "#### OS COMP TEST GROUP END {} ####",
-        group_name
-    )));
+    queue.push_back(Action::Print(format!("[test] group end {}", group_name)));
     true
 }
 
@@ -578,7 +556,7 @@ fn build_queue() -> VecDeque<Action> {
 fn spawn_next_action() -> bool {
     loop {
         let action = {
-            let mut state = JUDGE_STATE.exclusive_access();
+            let mut state = RUNNER_STATE.exclusive_access();
             state.queue.pop_front()
         };
         let Some(action) = action else {
@@ -593,17 +571,14 @@ fn spawn_next_action() -> bool {
                 path,
                 args,
                 cwd,
-                ltp_case,
-                lua_case,
             } => {
-                if ltp_case.is_none() {
-                    println!("#### OS COMP TEST START {} ####", display);
-                }
+                println!("[test] run {}", display);
                 reset_overlay();
                 let loaded = match super::elf_loader::load_elf_from_path(path.as_str()) {
                     Ok(loaded) => loaded,
                     Err(err) => {
-                        println!("#### OS COMP TEST EXEC FAIL {} ({:?}) ####", display, err);
+                        println!("[test] load fail {} ({:?})", display, err);
+                        RUNNER_STATE.exclusive_access().failed += 1;
                         continue;
                     }
                 };
@@ -622,12 +597,11 @@ fn spawn_next_action() -> bool {
                 };
                 proc.inner_exclusive_access().exe_path = path;
                 let pid = proc.getpid();
-                let mut state = JUDGE_STATE.exclusive_access();
+                let mut state = RUNNER_STATE.exclusive_access();
                 state.running = Some(Running {
                     pid,
                     display,
-                    ltp_case,
-                    lua_case,
+                    is_shell: false,
                 });
                 return true;
             }
@@ -635,30 +609,36 @@ fn spawn_next_action() -> bool {
     }
 }
 
-pub fn add_initproc() {
+/// Start the built-in automated regression test suite (`OSKERNEL_RUN_TESTS=1`).
+pub fn add_test_runner() {
     let queue = build_queue();
-    let mut state = JUDGE_STATE.exclusive_access();
+    let mut state = RUNNER_STATE.exclusive_access();
     state.queue = queue;
     state.running = None;
+    state.passed = 0;
+    state.failed = 0;
     drop(state);
     if !spawn_next_action() {
         exit_success();
     }
 }
 
-/// Add a single script-backed judge queue as the first user workload.
+/// Add a single script-backed queue as the first user workload (`OSKERNEL_INIT=*.sh`).
 pub fn add_script_initproc(script_path: &str) {
     let mut queue = VecDeque::new();
     enqueue_script_path(&mut queue, script_path);
-    let mut state = JUDGE_STATE.exclusive_access();
+    let mut state = RUNNER_STATE.exclusive_access();
     state.queue = queue;
     state.running = None;
+    state.passed = 0;
+    state.failed = 0;
     drop(state);
     if !spawn_next_action() {
         exit_success();
     }
 }
 
+/// Start an interactive BusyBox shell as the initial user process.
 pub fn add_shell_initproc() {
     let path = String::from("/musl/busybox");
     let cwd = String::from("/musl");
@@ -685,48 +665,56 @@ pub fn add_shell_initproc() {
     };
     proc.inner_exclusive_access().exe_path = path;
     let pid = proc.getpid();
-    let mut state = JUDGE_STATE.exclusive_access();
+    let mut state = RUNNER_STATE.exclusive_access();
     state.queue.clear();
     state.running = Some(Running {
         pid,
         display: String::from("busybox-sh"),
-        ltp_case: None,
-        lua_case: None,
+        is_shell: true,
     });
     println!("[kernel] started /musl/busybox sh as pid {}", pid);
 }
 
-pub fn is_judge_root(process: &Arc<ProcessControlBlock>) -> bool {
-    process.inner_exclusive_access().judge_root
+pub fn is_managed_root(process: &Arc<ProcessControlBlock>) -> bool {
+    process.inner_exclusive_access().managed_root
 }
 
-pub fn finish_judge_process(pid: usize, exit_code: i32) {
-    let (display, ltp_case, lua_case) = {
-        let mut state = JUDGE_STATE.exclusive_access();
-        let running = state.running.take();
-        running
-            .filter(|running| running.pid == pid)
-            .map(|running| (running.display, running.ltp_case, running.lua_case))
-            .unwrap_or_else(|| (String::from("unknown"), None, None))
+pub fn on_managed_exit(pid: usize, exit_code: i32) {
+    let mut state = RUNNER_STATE.exclusive_access();
+    let running = state
+        .running
+        .take()
+        .filter(|running| running.pid == pid);
+    let Some(running) = running else {
+        return;
     };
-    if ltp_case.is_none() {
+    if running.is_shell {
         println!(
-            "#### OS COMP TEST END {} pid={} wait_pid={} code={} ####",
-            display, pid, pid, exit_code
+            "[kernel] init shell {} (pid={}) exited with code {}",
+            running.display, pid, exit_code
+        );
+    } else if exit_code == 0 {
+        state.passed += 1;
+        println!("[test] pass {} (pid={})", running.display, pid);
+    } else {
+        state.failed += 1;
+        println!(
+            "[test] fail {} (pid={}, code={})",
+            running.display, pid, exit_code
         );
     }
-    if let Some(ltp_case) = ltp_case {
-        println!("FAIL LTP CASE {} : {}", ltp_case, exit_code);
-    }
-    if let Some(lua_case) = lua_case {
-        if exit_code == 0 {
-            println!("testcase lua {} success", lua_case);
-        } else {
-            println!("testcase lua {} fail", lua_case);
-        }
-    }
 }
 
-pub fn spawn_after_exit() -> bool {
-    spawn_next_action()
+pub fn spawn_next_managed() -> bool {
+    if spawn_next_action() {
+        return true;
+    }
+    let state = RUNNER_STATE.exclusive_access();
+    if state.passed + state.failed > 0 {
+        println!(
+            "[test] summary: passed={} failed={}",
+            state.passed, state.failed
+        );
+    }
+    false
 }

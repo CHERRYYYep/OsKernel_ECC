@@ -128,8 +128,8 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
-    /// top-level judge task spawned by the kernel
-    pub judge_root: bool,
+    /// top-level init/test process managed by the kernel runner
+    pub managed_root: bool,
 }
 
 /// Metadata for a file-backed shared mmap region.
@@ -404,7 +404,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    judge_root: false,
+                    managed_root: false,
                 })
             },
         });
@@ -485,7 +485,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    judge_root: true,
+                    managed_root: true,
                 })
             },
         });
@@ -573,7 +573,7 @@ impl ProcessControlBlock {
                         mutex_list: Vec::new(),
                         semaphore_list: Vec::new(),
                         condvar_list: Vec::new(),
-                        judge_root: false,
+                        managed_root: false,
                     })
                 },
             });
@@ -733,7 +733,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
-                    judge_root: false,
+                    managed_root: false,
                 })
             },
         });

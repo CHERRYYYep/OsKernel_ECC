@@ -11,7 +11,6 @@
 
 pub mod elf_loader;
 mod id;
-mod judge;
 mod manager;
 mod process;
 mod processor;
@@ -19,6 +18,7 @@ mod signal;
 mod switch;
 #[allow(clippy::module_inception)]
 mod task;
+mod test_runner;
 
 use self::id::TaskUserRes;
 use crate::mm::{PageTable, VirtAddr};
@@ -153,7 +153,7 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     // the process should terminate at once
     if tid == 0 {
         let pid = process.getpid();
-        let is_judge_root = judge::is_judge_root(&process);
+        let is_managed_root = test_runner::is_managed_root(&process);
         {
             let mut process_inner = process.inner_exclusive_access();
             // Make the exit visible to the parent before any further teardown.
@@ -177,8 +177,8 @@ pub fn exit_current_and_run_next(exit_code: i32) {
                 crate::arch::platform::exit_success();
             }
         }
-        if is_judge_root {
-            judge::finish_judge_process(pid, exit_code);
+        if is_managed_root {
+            test_runner::on_managed_exit(pid, exit_code);
         }
         remove_from_pid2process(pid);
         let process_inner = process.inner_exclusive_access();
@@ -224,8 +224,8 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         // remove all tasks
         process_inner.tasks.clear();
         drop(process_inner);
-        if is_judge_root {
-            if !judge::spawn_after_exit() {
+        if is_managed_root {
+            if !test_runner::spawn_next_managed() {
                 crate::arch::log_compat_summary();
                 if exit_code != 0 {
                     crate::arch::platform::exit_failure();
@@ -241,19 +241,19 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     schedule(&mut _unused as *mut _);
 }
 
-///Add init process to the manager
-pub fn add_initproc() {
-    judge::add_initproc();
+/// Start the built-in automated regression test suite (`OSKERNEL_RUN_TESTS=1`).
+pub fn add_test_runner() {
+    test_runner::add_test_runner();
 }
 
-/// Add a single script-backed judge queue as the initial workload.
+/// Add a single script-backed workload as the initial user process.
 pub fn add_script_initproc(script_path: &str) {
-    judge::add_script_initproc(script_path);
+    test_runner::add_script_initproc(script_path);
 }
 
 /// Add an interactive BusyBox shell as the first user process.
 pub fn add_shell_initproc() {
-    judge::add_shell_initproc();
+    test_runner::add_shell_initproc();
 }
 
 /// Check if the current task has any signal to handle

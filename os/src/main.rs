@@ -59,8 +59,12 @@ fn user_cwd(path: &str) -> &str {
 
 fn run_init_tasks() -> ! {
     task::init_idle_pid();
-    if option_env!("OSKERNEL_RUN_SHELL").is_some() {
-        task::add_shell_initproc();
+    let run_tests = matches!(
+        option_env!("OSKERNEL_RUN_TESTS"),
+        Some(v) if !v.is_empty() && v != "0"
+    );
+    if run_tests {
+        task::add_test_runner();
     } else if let Some(user_path) = option_env!("OSKERNEL_INIT").filter(|path| !path.is_empty()) {
         if user_path.ends_with(".sh") {
             task::add_script_initproc(user_path);
@@ -90,7 +94,7 @@ fn run_init_tasks() -> ! {
             process.inner_exclusive_access().exe_path = String::from(user_path);
         }
     } else {
-        task::add_initproc();
+        task::add_shell_initproc();
     }
     task::run_tasks();
     arch::platform::exit_success();
