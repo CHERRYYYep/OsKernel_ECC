@@ -47,6 +47,9 @@ pub const TRAMPOLINE: usize = (1usize << 47) - PAGE_SIZE;
 /// Reserved user virtual address for per-task LoongArch64 trap contexts.
 pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 
+/// Reserved user-executable virtual address for the LoongArch64 `rt_sigreturn` stub.
+pub const SIGRETURN_TRAMPOLINE: usize = TRAP_CONTEXT_BASE - 64 * PAGE_SIZE;
+
 /// Bit shift of the physical page number inside a LoongArch64 PTE.
 pub const PTE_PPN_SHIFT: usize = PAGE_SIZE_BITS;
 

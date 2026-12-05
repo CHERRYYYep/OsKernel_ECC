@@ -72,6 +72,17 @@ impl MemorySet {
             PhysAddr::from(strampoline as *const () as usize).into(),
             PTEFlags::R | PTEFlags::X,
         );
+        #[cfg(target_arch = "loongarch64")]
+        {
+            extern "C" {
+                fn loongarch_sigreturn_trampoline();
+            }
+            self.page_table.map(
+                VirtAddr::from(crate::arch::paging::SIGRETURN_TRAMPOLINE).into(),
+                PhysAddr::from(loongarch_sigreturn_trampoline as *const () as usize).into(),
+                PTEFlags::R | PTEFlags::X | PTEFlags::U,
+            );
+        }
     }
     /// Without kernel stacks.
     pub fn new_kernel() -> Self {

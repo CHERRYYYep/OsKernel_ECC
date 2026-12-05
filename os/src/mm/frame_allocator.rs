@@ -18,19 +18,7 @@ impl FrameTracker {
     pub fn new(ppn: PhysPageNum) -> Self {
         // page cleaning
         let bytes_array = ppn.get_bytes_array();
-        #[cfg(target_arch = "loongarch64")]
-        {
-            for byte in bytes_array {
-                // SAFETY: bytes_array covers the newly allocated physical frame through
-                // the active kernel mapping. Volatile writes keep early LoongArch
-                // bring-up from lowering this clear into a runtime memset call.
-                unsafe { core::ptr::write_volatile(byte, 0) };
-            }
-        }
-        #[cfg(not(target_arch = "loongarch64"))]
-        for i in bytes_array {
-            *i = 0;
-        }
+        bytes_array.fill(0);
         Self { ppn }
     }
 }

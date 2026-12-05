@@ -98,14 +98,8 @@ fn read_text_file(path: &str) -> Option<String> {
     String::from_utf8(read_regular_file(path)?).ok()
 }
 
-#[cfg(not(target_arch = "loongarch64"))]
 fn read_regular_file(path: &str) -> Option<Vec<u8>> {
     open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all())
-}
-
-#[cfg(target_arch = "loongarch64")]
-fn read_regular_file(path: &str) -> Option<Vec<u8>> {
-    crate::arch::pci::read_file(path)
 }
 
 fn regular_file_exists(path: &str) -> bool {
@@ -134,7 +128,10 @@ fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
 }
 
 fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
-    if let Some(name) = interp_path.strip_prefix("/lib/") {
+    if let Some(name) = interp_path
+        .strip_prefix("/lib64/")
+        .or_else(|| interp_path.strip_prefix("/lib/"))
+    {
         if exec_path.starts_with("/glibc/") {
             return format!("/glibc/lib/{}", name);
         }
@@ -143,18 +140,54 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
             if regular_file_exists(mapped.as_str()) {
                 return mapped;
             }
-            if name == "ld-musl-riscv64.so.1" {
+            if name.starts_with("ld-musl-riscv64")
+                || name.starts_with("ld-musl-loongarch")
+                || name == "ld-linux-loongarch-lp64d.so.1"
+            {
                 return String::from("/musl/lib/libc.so");
             }
         }
     }
-    if interp_path == "/lib64/ld-linux-loongarch-lp64d.so.1" && exec_path.starts_with("/musl/") {
-        return String::from("/musl/lib/libc.so");
-    }
     canonicalize_path(interp_path)
 }
 
+#[cfg(target_arch = "loongarch64")]
+fn loongarch_elf_needs_interp(elf_data: &[u8]) -> bool {
+    use xmas_elf::dynamic;
+    use xmas_elf::program::Type;
+    use xmas_elf::ElfFile;
+
+    let Ok(elf) = ElfFile::new(elf_data) else {
+        return true;
+    };
+    elf.program_iter()
+        .filter(|ph| matches!(ph.get_type(), Ok(Type::Dynamic)))
+        .flat_map(|ph| match ph.get_data(&elf) {
+            Ok(xmas_elf::program::SegmentData::Dynamic64(entries)) => entries.iter(),
+            _ => [].iter(),
+        })
+        .any(|entry| {
+            matches!(
+                entry.get_tag(),
+                Ok(dynamic::Tag::Needed)
+                    | Ok(dynamic::Tag::Rela)
+                    | Ok(dynamic::Tag::RelaSize)
+                    | Ok(dynamic::Tag::JmpRel)
+                    | Ok(dynamic::Tag::PltRelSize)
+            ) && entry.get_val().unwrap_or(0) != 0
+        })
+}
+
+/// Read the ELF interpreter image for `exec_path` if dynamic loading is required.
+pub fn read_elf_interp_for_exec(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
+    read_elf_interp(exec_path, elf_data)
+}
+
 fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "loongarch64")]
+    if !loongarch_elf_needs_interp(elf_data) {
+        return None;
+    }
     let interp_path = elf_interp_path(elf_data)?;
     let mapped = resolve_elf_interp(exec_path, interp_path.as_str());
     read_regular_file(mapped.as_str())
@@ -518,6 +551,48 @@ fn enqueue_lua_cases(queue: &mut VecDeque<Action>, script_path: &str) -> bool {
     true
 }
 
+fn enqueue_script_path(queue: &mut VecDeque<Action>, script_path: &str) {
+    if script_path.ends_with("/basic_testcode.sh")
+        || script_path == "/basic_testcode.sh"
+        || script_path.ends_with("/libctest_testcode.sh")
+        || script_path == "/libctest_testcode.sh"
+    {
+        let mut cwd = script_path
+            .rsplit_once('/')
+            .map(|(parent, _)| {
+                if parent.is_empty() {
+                    String::from("/")
+                } else {
+                    parent.to_string()
+                }
+            })
+            .unwrap_or_else(|| String::from("/"));
+        expand_script(queue, script_path, &mut cwd);
+        return;
+    }
+    if script_path.ends_with("/ltp_testcode.sh") || script_path == "/ltp_testcode.sh" {
+        let _ = enqueue_ltp_cases(queue, script_path);
+        return;
+    }
+    if script_path.ends_with("/lua_testcode.sh") || script_path == "/lua_testcode.sh" {
+        let _ = enqueue_lua_cases(queue, script_path);
+        return;
+    }
+    if enqueue_shell_script(queue, script_path) {
+        return;
+    }
+    let mut cwd = script_path
+        .rsplit_once('/')
+        .map(|(parent, _)| {
+            if parent.is_empty() {
+                String::from("/")
+            } else {
+                parent.to_string()
+            }
+        })
+        .unwrap_or_else(|| String::from("/"));
+    expand_script(queue, script_path, &mut cwd);
+}
 fn test_script_priority(path: &str) -> usize {
     let name = path.rsplit('/').next().unwrap_or(path);
     ENABLED_TEST_SCRIPTS
@@ -582,46 +657,7 @@ fn build_queue() -> VecDeque<Action> {
         return queue;
     }
     for script_path in script_paths {
-        if script_path.ends_with("/basic_testcode.sh")
-            || script_path == "/basic_testcode.sh"
-            || script_path.ends_with("/libctest_testcode.sh")
-            || script_path == "/libctest_testcode.sh"
-        {
-            let mut cwd = script_path
-                .rsplit_once('/')
-                .map(|(parent, _)| {
-                    if parent.is_empty() {
-                        String::from("/")
-                    } else {
-                        parent.to_string()
-                    }
-                })
-                .unwrap_or_else(|| String::from("/"));
-            expand_script(&mut queue, script_path.as_str(), &mut cwd);
-            continue;
-        }
-        if script_path.ends_with("/ltp_testcode.sh") || script_path == "/ltp_testcode.sh" {
-            let _ = enqueue_ltp_cases(&mut queue, script_path.as_str());
-            continue;
-        }
-        if script_path.ends_with("/lua_testcode.sh") || script_path == "/lua_testcode.sh" {
-            let _ = enqueue_lua_cases(&mut queue, script_path.as_str());
-            continue;
-        }
-        if enqueue_shell_script(&mut queue, script_path.as_str()) {
-            continue;
-        }
-        let mut cwd = script_path
-            .rsplit_once('/')
-            .map(|(parent, _)| {
-                if parent.is_empty() {
-                    String::from("/")
-                } else {
-                    parent.to_string()
-                }
-            })
-            .unwrap_or_else(|| String::from("/"));
-        expand_script(&mut queue, script_path.as_str(), &mut cwd);
+        enqueue_script_path(&mut queue, script_path.as_str());
     }
     queue
 }
@@ -655,9 +691,6 @@ fn spawn_next_action() -> bool {
                     println!("#### OS COMP TEST EXEC FAIL {} ####", display);
                     continue;
                 };
-                #[cfg(target_arch = "loongarch64")]
-                let proc = ProcessControlBlock::spawn_root(image.as_slice(), args, cwd);
-                #[cfg(not(target_arch = "loongarch64"))]
                 let proc =
                     if let Some(interp_image) = read_elf_interp(path.as_str(), image.as_slice()) {
                         ProcessControlBlock::spawn_root_with_interp(
@@ -698,17 +731,7 @@ pub fn add_initproc() {
 /// Add a single script-backed judge queue as the first user workload.
 pub fn add_script_initproc(script_path: &str) {
     let mut queue = VecDeque::new();
-    let mut cwd = script_path
-        .rsplit_once('/')
-        .map(|(parent, _)| {
-            if parent.is_empty() {
-                String::from("/")
-            } else {
-                parent.to_string()
-            }
-        })
-        .unwrap_or_else(|| String::from("/"));
-    expand_script(&mut queue, script_path, &mut cwd);
+    enqueue_script_path(&mut queue, script_path);
     let mut state = JUDGE_STATE.exclusive_access();
     state.queue = queue;
     state.running = None;

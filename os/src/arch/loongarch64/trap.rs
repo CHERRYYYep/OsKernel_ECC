@@ -9,6 +9,9 @@ use super::trap_context::{SYSCALL_ARG_REGS, SYSCALL_ID_REG, TRAP_FRAME_SIZE};
 global_asm!(include_str!("trap.S"));
 
 const CSR_PRMD: usize = 0x1;
+const CSR_EUEN: usize = 0x2;
+const CSR_ECFG: usize = 0x4;
+const EUEN_FPE: usize = 1 << 0;
 const CSR_BADI: usize = 0x8;
 const CSR_EENTRY: usize = 0xc;
 const CSR_TLBIDX: usize = 0x10;
@@ -25,6 +28,9 @@ const DMW_PABITS: usize = 48;
 const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
 const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
 
+const ESTAT_IS_MASK: usize = 0x1fff;
+const ESTAT_IS_TI: usize = 1 << 11;
+const ECFG_LIE_TI: usize = 1 << 11;
 const ESTAT_ECODE_SHIFT: usize = 16;
 const ESTAT_ECODE_MASK: usize = 0x3f;
 const ESTAT_ESUBCODE_SHIFT: usize = 22;
@@ -126,9 +132,20 @@ static mut TRAP_RETURN_PROBE_ACTIVE: bool = false;
 static mut TRAP_RETURN_PROBE_CONTEXT: TrapContext = TrapContext::app_init_context(0, 0, 0, 0, 0);
 static mut TRAP_RETURN_PROBE_EXIT_CODE: usize = usize::MAX;
 
-/// Install the LoongArch64 exception entry.
+/// Install the LoongArch64 exception entry and enable the basic FPU.
 pub fn init() {
+    enable_fpu();
     set_kernel_trap_entry();
+}
+
+fn enable_fpu() {
+    let euen = read_csr::<CSR_EUEN>() | EUEN_FPE;
+    unsafe {
+        // SAFETY: Setting `CSR.EUEN.FPE` enables the architectural scalar FPU
+        // so userspace binaries built for `lp64d` can execute floating-point
+        // instructions without trapping with `FPD` (`ecode = 0xf`).
+        asm!("csrwr {val}, 0x2", val = inout(reg) euen => _, options(nomem, nostack));
+    }
 }
 
 /// Set the trap entry used while executing in kernel mode.
@@ -153,14 +170,22 @@ pub fn set_user_trap_entry(_trampoline: usize) {
     set_kernel_trap_entry();
 }
 
-/// Enable timer interrupts for LoongArch64.
-pub fn enable_timer_interrupt() {}
+/// Enable local timer interrupts (`ECFG.LIE[11]`) for LoongArch64.
+pub fn enable_timer_interrupt() {
+    let ecfg = read_csr::<CSR_ECFG>() | ECFG_LIE_TI;
+    unsafe {
+        // SAFETY: Writing `CSR.ECFG` enables local timer interrupt delivery
+        // once `CRMD.IE` is set (for example when `ertn` enters PLV3 with
+        // `PRMD.PIE = 1`).
+        asm!("csrwr {val}, 0x4", val = inout(reg) ecfg => _, options(nomem, nostack));
+    }
+}
 
 /// Read the current normalized trap cause.
 pub fn read_scause() -> Scause {
     let estat = read_csr::<0x5>();
-    let is_interrupt = (estat >> 63) != 0;
     let ecode = estat_field(estat, ESTAT_ECODE_SHIFT, ESTAT_ECODE_MASK);
+    let is_interrupt = ecode == 0 && (estat & ESTAT_IS_MASK) != 0;
     let cause = if is_interrupt {
         Trap::Interrupt(Interrupt::SupervisorTimer)
     } else {
@@ -224,6 +249,21 @@ extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
     let era = context.era;
     let badv = context.badv;
     let ecode = estat_field(estat, ESTAT_ECODE_SHIFT, ESTAT_ECODE_MASK);
+    let from_user = previous_plv(context.prmd) == 3;
+    let in_early_probe = user_probe_active() || trap_return_probe_active();
+
+    if ecode == 0 && (estat & ESTAT_IS_TI) != 0 {
+        if from_user && !in_early_probe {
+            handle_scheduled_user_trap(context, ecode, badv, true);
+        }
+        crate::timer::set_next_trigger();
+        return;
+    }
+
+    if from_user && !in_early_probe {
+        handle_scheduled_user_trap(context, ecode, badv, false);
+    }
+
     match ecode {
         ECODE_BRK => {
             context.era = era.wrapping_add(BREAK_INSN_SIZE);
@@ -235,12 +275,10 @@ extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
         ECODE_SYS => {
             let syscall_id = context.syscall_id();
             let args = context.syscall_args();
-            if user_probe_active() && previous_plv(context.prmd) == 3 {
+            if user_probe_active() && from_user {
                 handle_user_probe_syscall(context, syscall_id, args);
-            } else if trap_return_probe_active() && previous_plv(context.prmd) == 3 {
+            } else if trap_return_probe_active() && from_user {
                 handle_trap_return_probe_syscall(context, syscall_id, args);
-            } else if previous_plv(context.prmd) == 3 {
-                handle_scheduled_user_syscall(context, syscall_id, args);
             } else {
                 context.era = era.wrapping_add(SYSCALL_INSN_SIZE);
                 context.set_syscall_ret(ENOSYS);
@@ -253,25 +291,83 @@ extern "C" fn loongarch_trap_handler(context: &mut TrapContext) {
     }
 }
 
-fn handle_scheduled_user_syscall(
-    context: &mut TrapContext,
-    syscall_id: usize,
-    args: [usize; 6],
-) -> ! {
-    {
-        let task_context = crate::task::current_trap_cx();
-        task_context.r = context.r;
-        task_context.era = context.era;
-        task_context.prmd = context.prmd;
-        task_context.estat = context.estat;
-        task_context.badv = context.badv;
-        task_context.advance_pc(SYSCALL_INSN_SIZE);
-    }
-    crate::arch::paging::activate_token(crate::mm::kernel_token());
-    let result = crate::syscall::syscall(syscall_id, args);
+fn save_user_trap_context(context: &TrapContext) {
     let task_context = crate::task::current_trap_cx();
-    if syscall_id != crate::syscall::SYSCALL_EXEC || result < 0 {
-        task_context.set_syscall_ret(result);
+    task_context.r = context.r;
+    task_context.era = context.era;
+    task_context.prmd = context.prmd;
+    task_context.estat = context.estat;
+    task_context.badv = context.badv;
+}
+
+fn handle_scheduled_user_trap(
+    context: &mut TrapContext,
+    ecode: usize,
+    badv: usize,
+    is_timer_irq: bool,
+) -> ! {
+    save_user_trap_context(context);
+    crate::arch::paging::activate_token(crate::mm::kernel_token());
+
+    if is_timer_irq {
+        crate::timer::set_next_trigger();
+        crate::task::check_process_alarms(crate::timer::get_time_us());
+        crate::timer::check_timer();
+        crate::task::suspend_current_and_run_next();
+    } else {
+        match ecode {
+            ECODE_SYS => {
+                let (syscall_id, args) = {
+                    let cx = crate::task::current_trap_cx();
+                    cx.advance_pc(SYSCALL_INSN_SIZE);
+                    (cx.syscall_id(), cx.syscall_args())
+                };
+                let result = crate::syscall::syscall(syscall_id, args);
+                let cx = crate::task::current_trap_cx();
+                if syscall_id != crate::syscall::SYSCALL_EXEC || result < 0 {
+                    cx.set_syscall_ret(result);
+                }
+            }
+            ECODE_PIL | ECODE_PIS | ECODE_PME | ECODE_PIF => {
+                let store = matches!(ecode, ECODE_PIS | ECODE_PME);
+                let instruction = ecode == ECODE_PIF;
+                let handled = crate::task::current_process()
+                    .inner_exclusive_access()
+                    .memory_set
+                    .handle_lazy_page_fault(badv.into(), store, instruction);
+                if handled {
+                    crate::trap::trap_return();
+                }
+                error!(
+                    "[kernel] trap_handler: ecode={:#x} in application, bad addr = {:#x}, bad instruction = {:#x}, kernel killed it.",
+                    ecode,
+                    badv,
+                    crate::task::current_trap_cx().pc(),
+                );
+                crate::task::current_add_signal(crate::task::SignalFlags::SIGSEGV);
+            }
+            ECODE_ADEF | ECODE_PNR | ECODE_PNX => {
+                error!(
+                    "[kernel] trap_handler: fault ecode={:#x} in application, bad addr = {:#x}, bad instruction = {:#x}, kernel killed it.",
+                    ecode,
+                    badv,
+                    crate::task::current_trap_cx().pc(),
+                );
+                crate::task::current_add_signal(crate::task::SignalFlags::SIGSEGV);
+            }
+            ECODE_INE => {
+                crate::task::current_add_signal(crate::task::SignalFlags::SIGILL);
+            }
+            ECODE_BRK => {
+                crate::task::current_add_signal(crate::task::SignalFlags::SIGABRT);
+            }
+            _ => fatal_trap(context.estat, context.era, badv),
+        }
+    }
+
+    if let Some((errno, msg)) = crate::task::check_signals_of_current() {
+        trace!("[kernel] trap_handler: .. check signals {}", msg);
+        crate::task::exit_current_and_run_next(errno);
     }
     crate::trap::trap_return();
 }

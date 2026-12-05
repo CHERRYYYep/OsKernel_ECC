@@ -25,12 +25,6 @@ macro_rules! println {
     };
 }
 
-macro_rules! info {
-    ($fmt: literal $(, $($arg: tt)+)?) => {
-        $crate::arch::platform::console_write_fmt(format_args!(concat!("[kernel-la] ", $fmt, "\n") $(, $($arg)+)?))
-    };
-}
-
 #[path = "../arch/mod.rs"]
 pub mod arch;
 #[path = "../config.rs"]
@@ -39,6 +33,8 @@ mod config;
 pub mod drivers;
 #[path = "../fs/mod.rs"]
 pub mod fs;
+#[path = "../logging.rs"]
+pub mod logging;
 #[path = "../mm/mod.rs"]
 pub mod mm;
 #[path = "../sync/mod.rs"]
@@ -89,32 +85,34 @@ pub extern "C" fn rust_main_la() -> ! {
     platform::console_write_str("[kernel-la] Hello from LoongArch64\n");
     let _shutdown_hook: fn() -> ! = platform::shutdown;
     let _exit_hooks: (fn() -> !, fn() -> !) = (platform::exit_success, platform::exit_failure);
-    platform::console_write_str("[kernel-la] clear_bss begin\n");
-    clear_bss();
-    platform::console_write_str("[kernel-la] clear_bss done\n");
-    platform::console_write_str("[kernel-la] heap init begin\n");
-    init_heap();
-    platform::console_write_str("[kernel-la] heap init done\n");
-    heap_smoke_test();
-    report_platform_plan();
-    report_frame_allocator_plan();
-    run_frame_allocator_probe();
-    run_kernel_memory_set_probe();
-    report_address_plan();
-    report_pte_plan();
-    platform::console_write_str("[kernel-la] trap init begin\n");
-    la_trap::init();
     let _trap_smoke_entry: fn() -> ! = la_trap::trigger_test_exception;
-    platform::console_write_str("[kernel-la] trap init done\n");
-    trap_context::report_status();
-    la_trap::run_recoverable_probe();
-    la_trap::run_user_probe();
-    paging::report_status();
-    pci::report_status();
-    switch::report_status();
-    switch::run_switch_probe();
-    switch::run_scheduler_probe();
-    run_generic_timer_probe();
+    clear_bss();
+    logging::init();
+    init_heap();
+    init_frame_allocator();
+    let _ = kernel_token();
+    la_trap::init();
+    if option_env!("LA_VERBOSE_PROBES").is_some() {
+        heap_smoke_test();
+        report_platform_plan();
+        report_frame_allocator_plan();
+        run_frame_allocator_probe();
+        run_kernel_memory_set_probe();
+        report_address_plan();
+        report_pte_plan();
+        trap_context::report_status();
+        la_trap::run_recoverable_probe();
+        la_trap::run_user_probe();
+        paging::report_status();
+        pci::report_status();
+        switch::report_status();
+        switch::run_switch_probe();
+        switch::run_scheduler_probe();
+        run_generic_timer_probe();
+    } else {
+        trap::enable_timer_interrupt();
+        timer::set_next_trigger();
+    }
     run_basic_exit_process();
 }
 
@@ -171,8 +169,7 @@ fn report_frame_allocator_plan() {
 }
 
 fn run_frame_allocator_probe() {
-    platform::console_write_str("[kernel-la] frame allocator init begin\n");
-    init_frame_allocator();
+    platform::console_write_str("[kernel-la] frame allocator probe begin\n");
     let Some(first_frame) = frame_alloc() else {
         platform::console_write_str("[kernel-la] frame allocator probe alloc failed\n");
         return;
@@ -227,40 +224,44 @@ fn run_generic_timer_probe() {
 }
 
 fn run_basic_exit_process() -> ! {
-    const USER_PATH: &str = match option_env!("LA_USER_PATH") {
-        Some(path) => path,
-        None => "/musl/basic/exit",
-    };
-    platform::console_write_fmt(format_args!(
-        "[kernel-la] process launch begin path={USER_PATH}\n"
-    ));
     task::init_idle_pid();
-    if USER_PATH.ends_with(".sh") {
-        task::add_script_initproc(USER_PATH);
+    if option_env!("OSKERNEL_RUN_SHELL").is_some() {
+        task::add_shell_initproc();
         task::run_tasks();
-        platform::halt();
+        platform::exit_success();
     }
-    let Some(image) = pci::load_user_image(USER_PATH) else {
-        platform::console_write_str("[kernel-la] process launch load failed\n");
-        platform::halt();
-    };
-    platform::console_write_fmt(format_args!(
-        "[kernel-la] process launch image app_len={} interp_len={}\n",
-        image.app.len(),
-        image.interp.len()
-    ));
-    let process = task::ProcessControlBlock::spawn_root(
-        &image.app,
-        vec![String::from(image.path)],
-        String::from(user_cwd(image.path)),
-    );
-    platform::console_write_fmt(format_args!(
-        "[kernel-la] process launch pcb pid={} queued=true\n",
-        process.getpid()
-    ));
-    drop(process);
+    if let Some(user_path) = option_env!("LA_USER_PATH").filter(|path| !path.is_empty()) {
+        if user_path.ends_with(".sh") {
+            task::add_script_initproc(user_path);
+            task::run_tasks();
+            platform::exit_success();
+        }
+        let Some(inode) = fs::open_file(user_path, fs::OpenFlags::RDONLY) else {
+            platform::console_write_str("[kernel-la] process launch load failed\n");
+            platform::exit_failure();
+        };
+        let image = inode.read_all();
+        let args = vec![String::from(user_path)];
+        let cwd = String::from(user_cwd(user_path));
+        let process =
+            if let Some(interp) = task::read_elf_interp_for_exec(user_path, image.as_slice()) {
+                task::ProcessControlBlock::spawn_root_with_interp(
+                    image.as_slice(),
+                    interp.as_slice(),
+                    args,
+                    cwd,
+                )
+            } else {
+                task::ProcessControlBlock::spawn_root(image.as_slice(), args, cwd)
+            };
+        process.inner_exclusive_access().exe_path = String::from(user_path);
+        drop(process);
+        task::run_tasks();
+        platform::exit_success();
+    }
+    task::add_initproc();
     task::run_tasks();
-    platform::halt();
+    platform::exit_success();
 }
 
 fn user_cwd(path: &str) -> &str {

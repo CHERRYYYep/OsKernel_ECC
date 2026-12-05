@@ -134,19 +134,10 @@ fn elf_interp_path(elf_data: &[u8]) -> Option<String> {
 }
 
 fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
-    #[cfg(target_arch = "loongarch64")]
+    if let Some(name) = interp_path
+        .strip_prefix("/lib64/")
+        .or_else(|| interp_path.strip_prefix("/lib/"))
     {
-        if let Some(name) = interp_path
-            .strip_prefix("/lib64/")
-            .or_else(|| interp_path.strip_prefix("/lib/"))
-        {
-            if name == "ld-linux-loongarch-lp64d.so.1" {
-                return String::from("/musl/lib/libc.so");
-            }
-            return format!("/musl/lib/{}", name);
-        }
-    }
-    if let Some(name) = interp_path.strip_prefix("/lib/") {
         if exec_path.starts_with("/glibc/") {
             return format!("/glibc/lib/{}", name);
         }
@@ -155,7 +146,10 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
             if open_file(mapped.as_str(), OpenFlags::RDONLY).is_some() {
                 return mapped;
             }
-            if name == "ld-musl-riscv64.so.1" {
+            if name.starts_with("ld-musl-riscv64")
+                || name.starts_with("ld-musl-loongarch")
+                || name == "ld-linux-loongarch-lp64d.so.1"
+            {
                 return String::from("/musl/lib/libc.so");
             }
         }
@@ -163,17 +157,11 @@ fn resolve_elf_interp(exec_path: &str, interp_path: &str) -> String {
     normalize_path(interp_path)
 }
 
-#[cfg(target_arch = "loongarch64")]
-fn read_exec_file(path: &str) -> Option<Vec<u8>> {
-    crate::arch::pci::read_file(path)
+fn read_exec_file(path: &str) -> Option<Arc<Vec<u8>>> {
+    open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all_arc())
 }
 
-#[cfg(not(target_arch = "loongarch64"))]
-fn read_exec_file(path: &str) -> Option<Vec<u8>> {
-    open_file(path, OpenFlags::RDONLY).map(|inode| inode.read_all())
-}
-
-fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Vec<u8>> {
+fn read_elf_interp(exec_path: &str, elf_data: &[u8]) -> Option<Arc<Vec<u8>>> {
     #[cfg(target_arch = "loongarch64")]
     if !loongarch_elf_needs_interp(elf_data) {
         return None;
@@ -1185,7 +1173,7 @@ pub fn sys_mmap(
                         mapped_path = f.path();
                         mapped_file = Some(f.clone());
                     }
-                    Some(f.snapshot())
+                    Some(f.snapshot_arc())
                 }
             })
         } else {
@@ -1312,6 +1300,10 @@ pub fn sys_mmap(
                 }
                 pos += n;
             }
+            if perm.contains(MapPermission::X) {
+                let mut exec_slices = user_buf;
+                crate::arch::patch_user_exec_pages(&mut exec_slices);
+            }
         }
     }
     start as isize
@@ -1418,28 +1410,22 @@ pub fn sys_sbrk(addr: usize) -> isize {
         return old_brk as isize;
     }
     if new_brk > old_brk {
-        if old_brk == heap_bottom {
-            inner.memory_set.insert_lazy_mmap_area(
-                VirtAddr::from(heap_bottom),
-                VirtAddr::from(new_brk),
-                MapPermission::R | MapPermission::W | MapPermission::U,
-            );
-        } else {
-            if !inner
-                .memory_set
-                .append_lazy_to(VirtAddr::from(heap_bottom), VirtAddr::from(new_brk))
-            {
-                return -1;
-            }
+        if !inner.memory_set.extend_brk_lazy(
+            VirtAddr::from(heap_bottom),
+            VirtAddr::from(old_brk),
+            VirtAddr::from(new_brk),
+        ) {
+            return old_brk as isize;
         }
         inner.program_brk = new_brk;
         new_brk as isize
     } else {
-        if !inner
-            .memory_set
-            .shrink_to(VirtAddr::from(heap_bottom), VirtAddr::from(new_brk))
-        {
-            return -1;
+        let old_end = VirtAddr::from(old_brk).ceil();
+        let new_end = VirtAddr::from(new_brk).ceil();
+        if new_end < old_end {
+            inner
+                .memory_set
+                .remove_overlapping_area(new_end.into(), old_end.into());
         }
         inner.program_brk = new_brk;
         new_brk as isize
@@ -2002,6 +1988,10 @@ pub fn sys_uname(buf: *mut u8) -> isize {
     if buf.is_null() {
         return -1;
     }
+    #[cfg(target_arch = "loongarch64")]
+    const UTS_MACHINE: &[u8] = b"loongarch64\0";
+    #[cfg(not(target_arch = "loongarch64"))]
+    const UTS_MACHINE: &[u8] = b"riscv64\0";
     // struct utsname: 6 fields x 65 bytes
     let mut out = [0u8; 390];
     let fields: [&[u8]; 6] = [
@@ -2009,7 +1999,7 @@ pub fn sys_uname(buf: *mut u8) -> isize {
         b"rCore\0",
         b"5.10.0\0",
         b"5.10.0\0",
-        b"riscv64\0",
+        UTS_MACHINE,
         b"local\0",
     ];
     for (i, field) in fields.iter().enumerate() {

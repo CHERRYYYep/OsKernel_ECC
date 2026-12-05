@@ -1,17 +1,22 @@
 //! virtio_blk device driver
 
+#[cfg(not(target_arch = "loongarch64"))]
 mod virtio_blk;
 
+#[cfg(not(target_arch = "loongarch64"))]
 pub use virtio_blk::VirtIOBlock;
 
 use alloc::sync::Arc;
 use easy_fs::BlockDevice;
 use lazy_static::*;
 /// MMIO base address for qemu virtio-blk device on bus 0 (judge ext4 disk).
+#[cfg(not(target_arch = "loongarch64"))]
 pub const VIRTIO0_MMIO: usize = 0x1000_1000;
 /// MMIO base address for qemu virtio-blk device on bus 1 (optional local disk.img).
+#[cfg(not(target_arch = "loongarch64"))]
 pub const VIRTIO1_MMIO: usize = 0x1000_2000;
 
+#[cfg(not(target_arch = "loongarch64"))]
 lazy_static! {
     /// Block device used by easy-fs (disk.img, bus 1)
     pub static ref BLOCK_DEVICE: Option<Arc<dyn BlockDevice>> = VirtIOBlock::try_new(VIRTIO1_MMIO)
@@ -19,6 +24,15 @@ lazy_static! {
         .map(|dev| Arc::new(dev) as Arc<dyn BlockDevice>);
     /// Block device used by ext4 judge disk (fs, bus 0)
     pub static ref TEST_BLOCK_DEVICE: Arc<dyn BlockDevice> = Arc::new(VirtIOBlock::new(VIRTIO0_MMIO));
+}
+
+#[cfg(target_arch = "loongarch64")]
+lazy_static! {
+    /// Optional easy-fs block device (unused on LoongArch64 judge path).
+    pub static ref BLOCK_DEVICE: Option<Arc<dyn BlockDevice>> = None;
+    /// Block device used by ext4 judge disk over PCI virtio-blk.
+    pub static ref TEST_BLOCK_DEVICE: Arc<dyn BlockDevice> =
+        Arc::new(crate::arch::pci::PciVirtioBlockDevice::new());
 }
 
 #[allow(unused)]

@@ -3,6 +3,7 @@ use crate::sync::UPSafeCell;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter, Result as FmtResult};
 use easy_fs::BlockDevice;
@@ -12,7 +13,19 @@ use lazy_static::*;
 const BLOCK_SIZE: usize = 512;
 const FILE_CACHE_LIMIT: usize = 24 * 1024 * 1024;
 
+struct CachedExt4(Option<Ext4>);
+
+// SAFETY: `CachedExt4` wraps an `Ext4` backed by `Ext4BlockReader` (`Send + Sync`)
+// and is accessed exclusively through `UPSafeCell` on a single-core kernel.
+unsafe impl Send for CachedExt4 {}
+
 lazy_static! {
+    static ref EXT4_FS: UPSafeCell<CachedExt4> = unsafe {
+        let reader = Ext4BlockReader {
+            dev: TEST_BLOCK_DEVICE.clone(),
+        };
+        UPSafeCell::new(CachedExt4(Ext4::load(Box::new(reader)).ok()))
+    };
     static ref EXT4_BOUNCE_BUFFER: UPSafeCell<[u8; BLOCK_SIZE]> =
         unsafe { UPSafeCell::new([0; BLOCK_SIZE]) };
     static ref EXT4_METADATA_CACHE: UPSafeCell<
@@ -22,7 +35,7 @@ lazy_static! {
         alloc::collections::BTreeMap<String, Option<Vec<String>>>,
     > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
     static ref EXT4_FILE_CACHE: UPSafeCell<
-        alloc::collections::BTreeMap<String, Option<Vec<u8>>>,
+        alloc::collections::BTreeMap<String, Option<Arc<Vec<u8>>>>,
     > = unsafe { UPSafeCell::new(alloc::collections::BTreeMap::new()) };
     static ref EXT4_FILE_CACHE_BYTES: UPSafeCell<usize> = unsafe { UPSafeCell::new(0) };
 }
@@ -64,11 +77,9 @@ impl Ext4Read for Ext4BlockReader {
 }
 
 fn with_ext4<T>(f: impl FnOnce(&Ext4) -> Option<T>) -> Option<T> {
-    let reader = Ext4BlockReader {
-        dev: TEST_BLOCK_DEVICE.clone(),
-    };
-    let fs = Ext4::load(Box::new(reader)).ok()?;
-    f(&fs)
+    let guard = EXT4_FS.exclusive_access();
+    let fs = guard.0.as_ref()?;
+    f(fs)
 }
 
 fn norm(path: &str) -> String {
@@ -154,8 +165,8 @@ pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
     None
 }
 
-/// Read an ext4 file from judge disk into memory.
-pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
+/// Read an ext4 file from judge disk into a shared buffer without cloning on cache hits.
+pub fn ext4_read_file_arc(path: &str) -> Option<Arc<Vec<u8>>> {
     let cache_key = norm(path);
     if let Some(cached) = EXT4_FILE_CACHE
         .exclusive_access()
@@ -166,12 +177,17 @@ pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
     }
     for p in path_variants(path) {
         if let Some(data) = with_ext4(|fs| fs.read(p.as_str()).ok()) {
-            let mut cached_bytes = EXT4_FILE_CACHE_BYTES.exclusive_access();
-            if cached_bytes.saturating_add(data.len()) <= FILE_CACHE_LIMIT {
+            let data = Arc::new(data);
+            if data.len() <= FILE_CACHE_LIMIT {
+                let mut cached_bytes = EXT4_FILE_CACHE_BYTES.exclusive_access();
+                if cached_bytes.saturating_add(data.len()) > FILE_CACHE_LIMIT {
+                    EXT4_FILE_CACHE.exclusive_access().clear();
+                    *cached_bytes = 0;
+                }
                 *cached_bytes += data.len();
                 EXT4_FILE_CACHE
                     .exclusive_access()
-                    .insert(cache_key, Some(data.clone()));
+                    .insert(cache_key, Some(Arc::clone(&data)));
             }
             return Some(data);
         }
@@ -180,6 +196,11 @@ pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
         .exclusive_access()
         .insert(cache_key, None);
     None
+}
+
+/// Read an ext4 file from judge disk into memory.
+pub fn ext4_read_file(path: &str) -> Option<Vec<u8>> {
+    ext4_read_file_arc(path).map(|data| (*data).clone())
 }
 
 /// List root directory entries from judge ext4 disk.

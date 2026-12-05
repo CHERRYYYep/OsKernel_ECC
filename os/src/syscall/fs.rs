@@ -3,7 +3,6 @@ use crate::fs::{
     link_path, list_root_entries, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
     rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
 };
-#[cfg(not(target_arch = "loongarch64"))]
 use crate::fs::ext4;
 use crate::mm::{
     translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
@@ -603,7 +602,6 @@ fn apply_umask(mode: u32, umask: u32) -> u32 {
     mode & 0o7777 & !(umask & 0o777)
 }
 
-#[cfg(not(target_arch = "loongarch64"))]
 fn decode_open_flags(flags: u32) -> OpenFlags {
     let mut out = OpenFlags::empty();
     if (flags & LINUX_O_RDWR) != 0 {
@@ -633,14 +631,8 @@ fn inode_number(path: Option<&String>, fallback: u64) -> u64 {
     .unwrap_or(fallback)
 }
 
-#[cfg(not(target_arch = "loongarch64"))]
 fn stat_ext4_metadata(path: &str) -> Option<ext4::Ext4Meta> {
     ext4::ext4_metadata(path)
-}
-
-#[cfg(target_arch = "loongarch64")]
-fn stat_ext4_metadata(_path: &str) -> Option<crate::fs::ext4::Ext4Meta> {
-    None
 }
 
 fn is_tty_path(path: &str) -> bool {
@@ -1030,35 +1022,30 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
     } else {
         path
     };
-    #[cfg(target_arch = "loongarch64")]
-    {
-        if let Some(inode) = crate::fs::open_early_dir(path.as_str()) {
-            let mut inner = process.inner_exclusive_access();
-            let Some(fd) = inner.alloc_fd() else {
-                return EMFILE;
+    let open_flags = if is_tmpfile {
+        OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::TRUNC
+    } else {
+        decode_open_flags(flags)
+    };
+    let existed_before = if !is_tmpfile && (flags & LINUX_O_CREAT) != 0 {
+        open_file(path.as_str(), OpenFlags::RDONLY).is_some()
+    } else {
+        true
+    };
+    if let Some(inode) = open_file(path.as_str(), open_flags) {
+        if !existed_before {
+            let (uid, gid, umask) = {
+                let inner = process.inner_exclusive_access();
+                (inner.euid, inner.egid, inner.umask)
             };
-            while inner.fd_flags.len() <= fd {
-                inner.fd_flags.push(0);
-            }
-            inner.fd_flags[fd] = flags;
-            inner.fd_table[fd] = Some(Arc::new(inode));
-            return fd as isize;
+            let mode = apply_umask(_mode, umask);
+            create_metadata(path.as_str(), mode);
+            let _ = chmod_path(path.as_str(), mode);
+            let _ = chown_path(path.as_str(), uid, gid);
         }
-        if (flags & LINUX_O_DIRECTORY) != 0 {
-            return ENOENT;
+        if (flags & LINUX_O_APPEND) != 0 {
+            let _ = inode.seek(0, 2);
         }
-        let wants_write = (flags & (LINUX_O_WRONLY | LINUX_O_RDWR)) != 0;
-        let wants_create = (flags & (LINUX_O_CREAT | LINUX_O_TMPFILE)) != 0;
-        let wants_truncate = (flags & LINUX_O_TRUNC) != 0;
-        let file = if wants_write || wants_create || wants_truncate {
-            let readable = (flags & LINUX_O_WRONLY) == 0;
-            crate::fs::open_early_memory_file(path.as_str(), readable, wants_truncate)
-        } else {
-            let Some(file) = crate::fs::open_early_readonly_file(path.as_str()) else {
-                return ENOENT;
-            };
-            file
-        };
         let mut inner = process.inner_exclusive_access();
         let Some(fd) = inner.alloc_fd() else {
             return EMFILE;
@@ -1066,58 +1053,15 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
         while inner.fd_flags.len() <= fd {
             inner.fd_flags.push(0);
         }
-        inner.fd_flags[fd] = flags;
-        inner.fd_table[fd] = Some(Arc::new(file));
-        if (flags & LINUX_O_APPEND) != 0 {
-            if let Some(file) = &inner.fd_table[fd] {
-                let _ = file.seek(0, 2);
-            }
-        }
-        return fd as isize;
-    }
-    #[cfg(not(target_arch = "loongarch64"))]
-    {
-        let open_flags = if is_tmpfile {
-            OpenFlags::RDWR | OpenFlags::CREATE | OpenFlags::TRUNC
+        inner.fd_flags[fd] = if is_tmpfile {
+            (flags & !0x3) | LINUX_O_RDWR
         } else {
-            decode_open_flags(flags)
+            flags
         };
-        let existed_before = if !is_tmpfile && (flags & LINUX_O_CREAT) != 0 {
-            open_file(path.as_str(), OpenFlags::RDONLY).is_some()
-        } else {
-            true
-        };
-        if let Some(inode) = open_file(path.as_str(), open_flags) {
-            if !existed_before {
-                let (uid, gid, umask) = {
-                    let inner = process.inner_exclusive_access();
-                    (inner.euid, inner.egid, inner.umask)
-                };
-                let mode = apply_umask(_mode, umask);
-                create_metadata(path.as_str(), mode);
-                let _ = chmod_path(path.as_str(), mode);
-                let _ = chown_path(path.as_str(), uid, gid);
-            }
-            if (flags & LINUX_O_APPEND) != 0 {
-                let _ = inode.seek(0, 2);
-            }
-            let mut inner = process.inner_exclusive_access();
-            let Some(fd) = inner.alloc_fd() else {
-                return EMFILE;
-            };
-            while inner.fd_flags.len() <= fd {
-                inner.fd_flags.push(0);
-            }
-            inner.fd_flags[fd] = if is_tmpfile {
-                (flags & !0x3) | LINUX_O_RDWR
-            } else {
-                flags
-            };
-            inner.fd_table[fd] = Some(inode);
-            fd as isize
-        } else {
-            -2
-        }
+        inner.fd_table[fd] = Some(inode);
+        fd as isize
+    } else {
+        -2
     }
 }
 
@@ -2681,23 +2625,23 @@ pub fn sys_statx(
         stx_blocks: kstat.st_blocks.max(0) as u64,
         stx_attributes_mask: 0,
         stx_atime: StatxTimestamp {
-            sec: 0,
-            nsec: 0,
+            sec: kstat.st_atime_sec,
+            nsec: kstat.st_atime_nsec as u32,
             __reserved: 0,
         },
         stx_btime: StatxTimestamp {
-            sec: 0,
-            nsec: 0,
+            sec: kstat.st_ctime_sec,
+            nsec: kstat.st_ctime_nsec as u32,
             __reserved: 0,
         },
         stx_ctime: StatxTimestamp {
-            sec: 0,
-            nsec: 0,
+            sec: kstat.st_ctime_sec,
+            nsec: kstat.st_ctime_nsec as u32,
             __reserved: 0,
         },
         stx_mtime: StatxTimestamp {
-            sec: 0,
-            nsec: 0,
+            sec: kstat.st_mtime_sec,
+            nsec: kstat.st_mtime_nsec as u32,
             __reserved: 0,
         },
         stx_rdev_major: 0,
@@ -2846,10 +2790,6 @@ pub fn sys_unlinkat(dirfd: usize, name: *const u8, flags: u32) -> isize {
         if !inode.is_dir() {
             return -1;
         }
-    }
-    #[cfg(target_arch = "loongarch64")]
-    if crate::fs::remove_early_memory_file(path.as_str()) {
-        return 0;
     }
     if remove_path(path.as_str()) {
         0

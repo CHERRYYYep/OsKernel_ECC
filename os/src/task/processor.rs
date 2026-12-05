@@ -69,7 +69,10 @@ pub fn run_tasks() {
                 __switch(idle_task_cx_ptr, next_task_cx_ptr);
             }
         } else {
-            warn!("no tasks available in run_tasks");
+            drop(processor);
+            crate::task::check_process_alarms(crate::timer::get_time_us());
+            crate::timer::check_timer();
+            core::hint::spin_loop();
         }
     }
 }

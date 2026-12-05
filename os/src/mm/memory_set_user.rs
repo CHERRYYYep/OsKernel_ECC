@@ -345,6 +345,15 @@ impl MemorySet {
                     start_va.page_offset(),
                     &elf.input[ph.offset() as usize..(ph.offset() + ph.file_size()) as usize],
                 );
+                if ph_flags.is_execute() {
+                    let mut exec_pages = alloc::vec::Vec::new();
+                    for vpn in area.vpn_range {
+                        if let Some(pte) = memory_set.page_table.translate(vpn) {
+                            exec_pages.push(pte.ppn().get_bytes_array());
+                        }
+                    }
+                    crate::arch::patch_user_exec_pages(&mut exec_pages);
+                }
             }
         }
         (
@@ -613,6 +622,7 @@ impl MemorySet {
             .find(|area| area.vpn_range.get_start() == start.floor())
         {
             area.shrink_to(&mut self.page_table, new_end.ceil());
+            paging::flush_tlb_all();
             true
         } else {
             false
@@ -635,6 +645,7 @@ impl MemorySet {
     }
 
     /// Extend a framed area without allocating pages immediately.
+    #[allow(unused)]
     pub fn append_lazy_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
         if let Some(area) = self
             .areas
@@ -649,5 +660,38 @@ impl MemorySet {
         } else {
             false
         }
+    }
+
+    /// Extend the user program break lazily over `[old_brk, new_brk)` without
+    /// disturbing earlier mappings (such as musl `PROT_NONE` guard pages at
+    /// `heap_bottom`).
+    pub fn extend_brk_lazy(
+        &mut self,
+        heap_bottom: VirtAddr,
+        old_brk: VirtAddr,
+        new_brk: VirtAddr,
+    ) -> bool {
+        let old_end = old_brk.ceil();
+        let new_end = new_brk.ceil();
+        if new_end <= old_end {
+            return true;
+        }
+        if self.range_overlaps(old_end.into(), new_end.into()) {
+            return false;
+        }
+        let heap_perm = MapPermission::R | MapPermission::W | MapPermission::U;
+        let bottom_vpn = heap_bottom.floor();
+        if let Some(area) = self.areas.iter_mut().find(|area| {
+            area.map_type == MapType::Framed
+                && !area.shared
+                && area.map_perm == heap_perm
+                && area.vpn_range.get_start() >= bottom_vpn
+                && area.vpn_range.get_end() == old_end
+        }) {
+            area.vpn_range = VPNRange::new(area.vpn_range.get_start(), new_end);
+        } else {
+            self.insert_lazy_mmap_area(old_end.into(), new_end.into(), heap_perm);
+        }
+        true
     }
 }

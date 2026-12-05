@@ -1,3 +1,11 @@
+    .section .text.sigtramp, "ax"
+    .align 12
+    .globl loongarch_sigreturn_trampoline
+loongarch_sigreturn_trampoline:
+    ori $a7, $zero, 139
+    syscall 0
+    .space 4088
+
     .section .text.trap, "ax"
     .globl loongarch_trap_entry
 loongarch_trap_entry:
@@ -239,11 +247,22 @@ LOONGARCH_USER_PROBE_STACK_END:
     .space 16384
     .globl loongarch_trap_return_probe_stack_end
 loongarch_trap_return_probe_stack_end:
+    .align 12
+    .space 4096
+    .globl LOONGARCH_TLB_REFILL_STACK_TOP
+LOONGARCH_TLB_REFILL_STACK_TOP:
 
     .section .text.trap, "ax"
     .align 6
     .globl loongarch_tlb_refill_entry
 loongarch_tlb_refill_entry:
+    /*
+     * Save the interrupted `$sp` into CSR.TLBRSAVE (0x8b) and switch to a
+     * dedicated physical refill stack (clearing DMW bits for DA=1 mode).
+     */
+    csrwr $sp, 0x8b
+    la.local $sp, LOONGARCH_TLB_REFILL_STACK_TOP
+    bstrins.d $sp, $zero, 63, 48
     addi.d $sp, $sp, -128
     st.d $ra, $sp, 0
     st.d $t0, $sp, 8
@@ -258,10 +277,12 @@ loongarch_tlb_refill_entry:
 
     csrrd $t0, 0x89
     la.local $t1, LOONGARCH_TLB_REFILL_COUNT
+    bstrins.d $t1, $zero, 63, 48
     ld.d $t2, $t1, 0
     addi.d $t2, $t2, 1
     st.d $t2, $t1, 0
     la.local $t1, LOONGARCH_TLB_REFILL_BADV
+    bstrins.d $t1, $zero, 63, 48
     st.d $t0, $t1, 0
 
     /* Software walk of the currently installed 4-level root table. */
@@ -304,7 +325,7 @@ loongarch_tlb_refill_entry:
     ld.d $t7, $sp, 56
     ld.d $t8, $sp, 64
     ld.d $t6, $sp, 72
-    addi.d $sp, $sp, 128
+    csrrd $sp, 0x8b
     ertn
 
 1:

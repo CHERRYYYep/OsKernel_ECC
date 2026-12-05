@@ -8,8 +8,10 @@ use ext4_view::{Ext4, Ext4Read, IoError};
 
 use super::{paging, platform, trap, trap_context};
 use crate::config::{PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
-use crate::mm::{MapPermission, MemorySet, VirtAddr};
 use crate::mm::ElfInfo;
+use crate::mm::{MapPermission, MemorySet, VirtAddr};
+use crate::sync::UPSafeCell;
+use easy_fs::BlockDevice;
 
 /// PCI ECAM base reported by the QEMU `virt` device tree.
 pub const PCI_ECAM_BASE: usize = 0x2000_0000;
@@ -152,7 +154,7 @@ const LOONGARCH_LD_NAME: &[u8] = b"ld-linux-loongarch-lp64d.so.1";
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const EARLY_VIRTQ_SIZE: u16 = 8;
-const EARLY_VIRTQ_POLL_LIMIT: usize = 1_000_000;
+const EARLY_VIRTQ_POLL_LIMIT: usize = 100_000_000;
 
 #[repr(C, align(4096))]
 struct EarlyVirtqDescTable([u8; 16 * EARLY_VIRTQ_SIZE as usize]);
@@ -323,6 +325,50 @@ pub fn load_user_image(path: &'static str) -> Option<EarlyUserImage> {
 }
 
 /// Read a file from the LoongArch64 test disk through the early PCI block path.
+/// Persistent LoongArch64 PCI virtio-blk device implementing `easy_fs::BlockDevice`.
+pub struct PciVirtioBlockDevice {
+    inner: UPSafeCell<EarlyVirtioBlockDevice>,
+}
+
+impl PciVirtioBlockDevice {
+    /// Discover and initialize the QEMU `virt` PCI virtio-blk device once.
+    pub fn new() -> Self {
+        let device = find_virtio_block_device().expect("missing LoongArch64 PCI virtio-blk device");
+        let device = configure_virtio_block_bar(device.device, device);
+        let common = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG)
+            .expect("missing virtio-pci common cfg capability");
+        let base = bar_base(device, common.bar);
+        assert!(base != 0, "virtio-pci common cfg BAR base is zero");
+        let common_base = base
+            .checked_add(common.bar_offset as usize)
+            .expect("virtio-pci common cfg address overflow");
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+        let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
+        let block = EarlyVirtioBlockDevice::start(device, common_base, queue0_size)
+            .expect("failed to start LoongArch64 PCI virtio-blk device");
+        Self {
+            // SAFETY: Single-core kernel block access is serialized through
+            // `UPSafeCell::exclusive_access`.
+            inner: unsafe { UPSafeCell::new(block) },
+        }
+    }
+}
+
+impl BlockDevice for PciVirtioBlockDevice {
+    fn read_block(&self, block_id: usize, buf: &mut [u8]) {
+        let mut dev = self.inner.exclusive_access();
+        let n = buf.len().min(VIRTIO_BLK_SECTOR_SIZE);
+        if dev.read_sector_bytes(block_id as u64, &mut buf[..n]).is_none() {
+            panic!("LoongArch64 PCI virtio-blk read failed at sector {}", block_id);
+        }
+    }
+
+    fn write_block(&self, _block_id: usize, _buf: &[u8]) {
+        // Judge ext4 disk is read-only; writable mutations live in the VFS overlay.
+    }
+}
+
+/// Read an ext4 regular file from the LoongArch64 judge image.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
     let device = find_virtio_block_device()?;
     let device = probe_virtio_block_bar(device.device, device);
@@ -360,6 +406,16 @@ fn find_virtio_block_device() -> Option<PciDevice> {
         }
     }
     None
+}
+
+fn configure_virtio_block_bar(device: u8, info: PciDevice) -> PciDevice {
+    let bar4_size = probe_bar_size(info, 4);
+    if bar4_size == 0 || bar4_size > PCI_MMIO_SIZE {
+        return info;
+    }
+    write_bar(info, 4, EARLY_VIRTIO_BLK_BAR4_BASE as u32);
+    enable_device_memory(info);
+    read_device(info.bus, device, info.function).unwrap_or(info)
 }
 
 fn probe_virtio_block_bar(device: u8, info: PciDevice) -> PciDevice {
@@ -796,8 +852,16 @@ impl EarlyVirtioBlockDevice {
             return None;
         }
         let n = dst.len().min(VIRTIO_BLK_SECTOR_SIZE);
-        for (index, byte) in dst.iter_mut().take(n).enumerate() {
-            *byte = read_mmio_u8(early_virtio_blk_data_addr() + index);
+        unsafe {
+            // SAFETY: `issue_virtio_block_read` already completed the virtqueue
+            // DMA transfer and executed an Acquire fence before returning.
+            // `early_virtio_blk_data_addr()` points to a 512-byte static buffer
+            // disjoint from `dst`.
+            core::ptr::copy_nonoverlapping(
+                early_virtio_blk_data_addr() as *const u8,
+                dst.as_mut_ptr(),
+                n,
+            );
         }
         Some(())
     }

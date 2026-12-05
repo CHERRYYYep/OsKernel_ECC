@@ -419,6 +419,9 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
             args[2] as *mut u32,
         ),
         SYSCALL_GETTID => sys_gettid(),
+        #[cfg(target_arch = "loongarch64")]
+        SYSCALL_FORK => sys_clone(args[0], args[1], args[2], args[4], args[3]),
+        #[cfg(not(target_arch = "loongarch64"))]
         SYSCALL_FORK => sys_clone(args[0], args[1], args[2], args[3], args[4]),
         SYSCALL_EXEC => sys_exec(
             args[0] as *const u8,

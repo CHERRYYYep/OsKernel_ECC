@@ -51,3 +51,13 @@ pub use riscv64::trap_context;
 
 #[cfg(target_arch = "loongarch64")]
 pub use loongarch64::trap_context;
+
+/// Apply architecture-specific erratum workarounds to newly loaded executable
+/// user pages (no-op on RISC-V).
+#[cfg(target_arch = "riscv64")]
+pub fn patch_user_exec_pages(_pages: &mut [&mut [u8]]) {}
+
+/// Apply architecture-specific erratum workarounds to newly loaded executable
+/// user pages.
+#[cfg(target_arch = "loongarch64")]
+pub use loongarch64::patch_user_exec_pages;

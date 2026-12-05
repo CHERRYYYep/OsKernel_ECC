@@ -49,7 +49,7 @@ impl MemFileData {
 #[derive(Clone)]
 enum InodeBackend {
     EasyFs(Arc<Inode>),
-    Ext4File { path: String, data: Vec<u8> },
+    Ext4File { path: String, data: Arc<Vec<u8>> },
     TimensOffsets,
     MemFile(String),
     DevNull,
@@ -346,18 +346,8 @@ fn dir_exists(path: &str) -> bool {
     if is_deleted(path.as_str()) {
         return false;
     }
-    #[cfg(target_arch = "loongarch64")]
-    {
-        if crate::fs::is_early_dir(path.as_str()) {
-            return true;
-        }
-        return false;
-    }
-    #[cfg(not(target_arch = "loongarch64"))]
-    {
-        ext4::ext4_is_dir(path.as_str())
-            || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
-    }
+    ext4::ext4_is_dir(path.as_str())
+        || (!ext4::ext4_is_file(path.as_str()) && ext4_dir_entries(path.as_str()).is_some())
 }
 
 /// Return a Linux `getdents64` directory entry type for a canonical path.
@@ -771,10 +761,11 @@ fn busybox_applet_name(path: &str) -> bool {
 /// Return whether a path is a synthetic BusyBox applet entry.
 pub fn is_busybox_applet_path(path: &str) -> bool {
     let path = canonicalize_path(path);
-    let in_path_dir = path.starts_with("/bin/")
-        || path.starts_with("/usr/bin/")
-        || path.starts_with("/glibc/")
-        || path.starts_with("/musl/");
+    let parent = path
+        .rsplit_once('/')
+        .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+        .unwrap_or("/");
+    let in_path_dir = matches!(parent, "/bin" | "/usr/bin" | "/glibc" | "/musl");
     in_path_dir && busybox_applet_name(path.as_str())
 }
 
@@ -876,6 +867,11 @@ impl OSInode {
 
     /// create a read-only ext4-backed pseudo inode
     pub fn new_ext4(path: String, data: Vec<u8>, readable: bool, writable: bool) -> Self {
+        Self::new_ext4_arc(path, Arc::new(data), readable, writable)
+    }
+
+    /// create a read-only ext4-backed pseudo inode sharing cached bytes
+    pub fn new_ext4_arc(path: String, data: Arc<Vec<u8>>, readable: bool, writable: bool) -> Self {
         Self::new_with_backend(readable, writable, InodeBackend::Ext4File { path, data })
     }
 
@@ -919,13 +915,23 @@ impl OSInode {
         Self::new_with_backend(true, true, InodeBackend::LoopDevice(index))
     }
 
+    /// read all data from the inode into a shared buffer without cloning ext4 data
+    pub fn read_all_arc(&self) -> Arc<Vec<u8>> {
+        let inner = self.inner.exclusive_access();
+        if let InodeBackend::Ext4File { data, .. } = &inner.backend {
+            return Arc::clone(data);
+        }
+        drop(inner);
+        Arc::new(self.read_all())
+    }
+
     /// read all data from the inode in memory
     pub fn read_all(&self) -> Vec<u8> {
         trace!("kernel: OSInode::read_all");
         let mut inner = self.inner.exclusive_access();
         let mut offset = inner.offset;
         let out = match inner.backend.clone() {
-            InodeBackend::Ext4File { data, .. } => data.clone(),
+            InodeBackend::Ext4File { data, .. } => (*data).clone(),
             InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
                 .unwrap_or_default(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
@@ -1032,6 +1038,22 @@ fn resolve_abi_lib_path(path: &str) -> String {
         "/lib/ld-musl-riscv64-sf.so.1" | "/lib/ld-musl-riscv64.so.1" => {
             String::from("/musl/lib/libc.so")
         }
+        "/lib64/ld-linux-loongarch-lp64d.so.1" | "/lib/ld-linux-loongarch-lp64d.so.1" => {
+            if current_abi_lib_root() == "/glibc/lib" {
+                String::from("/glibc/lib/ld-linux-loongarch-lp64d.so.1")
+            } else {
+                String::from("/musl/lib/libc.so")
+            }
+        }
+        path if path.starts_with("/lib64/ld-musl-loongarch")
+            || path.starts_with("/lib/ld-musl-loongarch") =>
+        {
+            String::from("/musl/lib/libc.so")
+        }
+        path if path.starts_with("/lib64/") => {
+            let name = &path[7..];
+            format!("{}/{}", current_abi_lib_root(), name)
+        }
         path if path.starts_with("/lib/") => {
             let name = &path[5..];
             format!("{}/{}", current_abi_lib_root(), name)
@@ -1108,24 +1130,19 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
         return Some(Arc::new(OSInode::new_dir(name)));
     }
 
-    if let Some(data) = ext4::ext4_read_file(name.as_str()) {
+    if let Some(data) = ext4::ext4_read_file_arc(name.as_str()) {
         if writable || flags.contains(OpenFlags::TRUNC) {
-            let init = if flags.contains(OpenFlags::TRUNC) {
-                Vec::new()
-            } else {
-                data
-            };
             MEM_FILES
                 .exclusive_access()
                 .entry(name.clone())
                 .or_insert_with(MemFileData::new);
-            if !init.is_empty() {
-                write_mem_file(name.as_str(), 0, init.as_slice());
+            if !flags.contains(OpenFlags::TRUNC) && !data.is_empty() {
+                write_mem_file(name.as_str(), 0, data.as_slice());
             }
             ensure_file_metadata(name.as_str(), 0o644);
             return Some(Arc::new(OSInode::new_memfile(name, readable, writable)));
         }
-        return Some(Arc::new(OSInode::new_ext4(name, data, readable, writable)));
+        return Some(Arc::new(OSInode::new_ext4_arc(name, data, readable, writable)));
     }
 
     if dir_exists(name.as_str()) {
@@ -1202,21 +1219,14 @@ pub fn remove_path(path: &str) -> bool {
     if MEM_DIRS.exclusive_access().remove(path.as_str()) {
         return true;
     }
-    #[cfg(target_arch = "loongarch64")]
+    if ext4::ext4_is_file(path.as_str())
+        || ext4::ext4_is_dir(path.as_str())
+        || ext4_dir_entries(path.as_str()).is_some()
     {
-        false
+        DELETED_PATHS.exclusive_access().insert(path);
+        return true;
     }
-    #[cfg(not(target_arch = "loongarch64"))]
-    {
-        if ext4::ext4_is_file(path.as_str())
-            || ext4::ext4_is_dir(path.as_str())
-            || ext4_dir_entries(path.as_str()).is_some()
-        {
-            DELETED_PATHS.exclusive_access().insert(path);
-            return true;
-        }
-        false
-    }
+    false
 }
 
 /// Reset the in-memory writable overlay between independent tests.
@@ -1510,7 +1520,7 @@ impl File for OSInode {
     fn snapshot(&self) -> Vec<u8> {
         let inner = self.inner.exclusive_access();
         match inner.backend.clone() {
-            InodeBackend::Ext4File { data, .. } => data,
+            InodeBackend::Ext4File { data, .. } => (*data).clone(),
             InodeBackend::TimensOffsets => virtual_file_data("/proc/self/timens_offsets")
                 .unwrap_or_default(),
             InodeBackend::MemFile(path) => read_mem_file(path.as_str()).unwrap_or_default(),
@@ -1535,6 +1545,15 @@ impl File for OSInode {
                 total
             }
         }
+    }
+
+    fn snapshot_arc(&self) -> Arc<Vec<u8>> {
+        let inner = self.inner.exclusive_access();
+        if let InodeBackend::Ext4File { data, .. } = &inner.backend {
+            return Arc::clone(data);
+        }
+        drop(inner);
+        Arc::new(self.snapshot())
     }
 
     fn seek(&self, offset: isize, whence: usize) -> Option<usize> {

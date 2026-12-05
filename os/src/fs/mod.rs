@@ -3,8 +3,6 @@
 /// Read-only ext4 helpers for judge disk.
 pub mod ext4;
 mod inode;
-#[cfg(target_arch = "loongarch64")]
-mod loongarch_early;
 mod pipe;
 mod stdio;
 
@@ -45,6 +43,10 @@ pub trait File: Send + Sync {
     /// best-effort full file snapshot for simple file-backed mappings
     fn snapshot(&self) -> alloc::vec::Vec<u8> {
         alloc::vec::Vec::new()
+    }
+    /// shared read-only file snapshot avoiding full buffer clones when backed by cached ext4 data
+    fn snapshot_arc(&self) -> alloc::sync::Arc<alloc::vec::Vec<u8>> {
+        alloc::sync::Arc::new(self.snapshot())
     }
     /// update/read the file offset for seekable files
     fn seek(&self, _offset: isize, _whence: usize) -> Option<usize> {
@@ -96,15 +98,5 @@ pub use inode::{
     link_path, list_apps, list_root_entries, mkdir_p, open_file, readlink_path, remove_path,
     rename_path, reset_overlay, resolve_symlink_path, symlink_path, OSInode, OpenFlags,
 };
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch_early::is_known_dir as is_early_dir;
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch_early::open_dir as open_early_dir;
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch_early::open_memory as open_early_memory_file;
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch_early::open_readonly as open_early_readonly_file;
-#[cfg(target_arch = "loongarch64")]
-pub use loongarch_early::remove_memory as remove_early_memory_file;
 pub use pipe::{make_pipe, Pipe};
 pub use stdio::{Stdin, Stdout};

@@ -27,6 +27,8 @@ pub const TLS_TP_OFFSET: usize = 0;
 pub const TRAP_FRAME_SIZE: usize = 320;
 
 const PRMD_PPLV_USER: usize = 3;
+const PRMD_PIE: usize = 1 << 2;
+const PRMD_USER_INIT: usize = PRMD_PPLV_USER | PRMD_PIE;
 
 /// LoongArch64 user trap context.
 ///
@@ -67,7 +69,7 @@ impl TrapContext {
         let mut context = Self {
             r: [0; GENERAL_REG_COUNT],
             era: entry,
-            prmd: PRMD_PPLV_USER,
+            prmd: PRMD_USER_INIT,
             estat: 0,
             badv: 0,
             kernel_token,
@@ -132,8 +134,11 @@ impl TrapContext {
 
     /// Prepare this context to enter a userspace signal handler.
     pub fn set_signal_handler(&mut self, handler: usize, restorer: usize, signal: usize) {
-        let old_pc = self.era;
-        self.r[1] = if restorer != 0 { restorer } else { old_pc };
+        self.r[1] = if restorer != 0 {
+            restorer
+        } else {
+            super::paging::SIGRETURN_TRAMPOLINE
+        };
         self.r[SYSCALL_RET_REG] = signal;
         self.era = handler;
     }

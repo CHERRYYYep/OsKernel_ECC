@@ -2,39 +2,34 @@
 
 ## 目标架构
 
-当前真实支持的内核目标架构固定为：
+当前支持双架构目标：
 
 ```text
 riscv64gc-unknown-none-elf
+loongarch64-unknown-none
 ```
 
-运行环境为 QEMU `virt` machine，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
-仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和最小
-`loongarch64` 后端。LoongArch64 现阶段包含 linker script、entry 汇编、QEMU virt 基础常量、
-ns16550a 早期 UART 输出、`.bss` 清理、早期 heap、最小 trap 框架、paging 状态桩、
-context switch 链接骨架和 early halt 入口；分页、用户态和评测路径尚未完成。
+- RISC-V 64 运行在 QEMU `virt` machine 上，内核在 OpenSBI 之后运行于 S-mode，用户程序运行于 U-mode。
+- LoongArch64 运行在 QEMU `virt` machine 上，内核运行于 PLV0，用户程序运行于 PLV3，通过 `virtio-blk-pci` 访问 `sdcard-la.img`，并通过 ACPI GED (`0x100e_001c`) 完成正常关机。
 
 ## 架构抽象层边界
 
-当前抽象层采用保守拆分，保持既有 RISC-V 64 行为不变：
+当前抽象层按 `target_arch` 在 `os/src/arch/mod.rs` 分发，保持 RISC-V 64 路径零回归并复用全部上层内存、调度、VFS 与系统调用子系统：
 
-1. `os/src/arch/mod.rs` 通过 `target_arch = "riscv64"` 暴露当前后端和 `arch::platform`、`arch::paging`、`arch::trap`、`arch::switch` 等架构接口。
-2. `os/src/arch/riscv64/platform.rs` 封装 QEMU virt/OpenSBI 相关的 console、timer、shutdown、QEMU exit 和 MMIO/CLOCK 常量。
-3. `os/src/arch/riscv64/sbi.rs` 保存当前 RISC-V OpenSBI legacy call 与 QEMU UART exit 的底层实现。
-4. `os/src/arch/riscv64/trap.rs` 归档 trap entry 汇编包含、CSR helper 和跳转到 trampoline restore 的入口。
-5. `os/src/arch/riscv64/switch.rs` 归档 `__switch` 汇编包含与 Rust FFI 声明。
-6. `os/src/arch/riscv64/paging.rs` 归档 SV39、`satp`、`sfence.vma`、PTE layout、`TRAMPOLINE` 和 `TRAP_CONTEXT_BASE` 等页表相关依赖。
+1. `os/src/arch/mod.rs` 按 `target_arch = "riscv64"` / `"loongarch64"` 暴露 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch` 以及 `arch::patch_user_exec_pages`。
+2. `os/src/arch/riscv64/` 封装 OpenSBI、QEMU virt MMIO、SV39 页表、trap 入口与 `__switch`。
+3. `os/src/arch/loongarch64/` 封装 ns16550a UART、ACPI GED 关机、PCI `virtio-blk` 持久化块设备（`PciVirtioBlockDevice`）、4 级页表与软件 TLB refill、PLV0/PLV3 trap 与 `rt_sigreturn` trampoline、`__switch` 以及 QEMU 8.x `ll.{w,d}` 缺陷探测。
 
 为了降低迁移风险，`os/src/config.rs`、`os/src/sbi.rs`、`os/src/task/switch.rs` 等旧入口仍保留
-兼容 re-export，但这些兼容入口也通过 `arch` 层转发，不再直接绑定 `arch::riscv64` 路径。
+兼容 re-export，但这些兼容入口也通过 `arch` 层转发，不再直接绑定单一架构路径。
 上层新代码应优先通过 `arch` 层访问架构和平台功能。
 
 ## 构建产物
 
-根目录 `make all` 会生成 `kernel-rv` 与 `kernel-la`。`kernel-rv` 是完整 RISC-V 64
-评测内核；`kernel-la` 走独立 `loongarch64-unknown-none` 构建路径，是真实 LoongArch64
-ELF。当前 `kernel-la` 可在 QEMU `virt` 上启动到 `rust_main_la()` 的早期初始化稳定点，
-打印 heap、trap、paging、PCI、switch 和 halt 日志；不表示已经支持 LoongArch 用户态或 LTP。
+根目录 `make all` 会同时生成 `kernel-rv` 与 `kernel-la`：
+
+- `kernel-rv`：RISC-V 64 完整评测内核，默认进入 `task::add_initproc()` 自动评测。
+- `kernel-la`：LoongArch64 完整评测内核（`os/src/bin/kernel_la.rs`），默认同样进入 `task::add_initproc()` 自动评测，并在结束后通过 ACPI GED 正常关机；支持通过 `LA_USER_PATH` 指定单脚本/单 ELF，通过 `OSKERNEL_RUN_SHELL=1` 进入交互 shell，或通过 `LA_VERBOSE_PROBES=1` 打开早期硬件探针输出。
 
 `make run-la` 使用 `kernel-la` 和 `sdcard-la.img` 启动 QEMU `virt`，并通过
 `virtio-blk-pci` 挂载磁盘镜像。当前 LoongArch64 内核已有 early PCI ECAM config-space
@@ -306,9 +301,23 @@ LoongArch64 context switch 当前已有 early probe：
    `TrapContext` 恢复到 PLV3，执行受控 `write`/`exit(9)`，再返回 PLV0 完成检查后 halt。
 8. RISC-V 的 `TaskContext` 布局、`os/src/task/switch.S` 和 `sret` 路径保持不变。
 
+## LoongArch64 运行时与 ABI 要点
+
+LoongArch64 内核已启用 4 级页表、`CSR.CRMD.PG` 地址翻译、用户态调度与完整自动评测，关键架构设计如下：
+
+1. **内存与外设布局**：内核链接并运行于 `0x9000_0000..0xc000_0000`（`KERNEL_HEAP_SIZE = 64 MiB`，`KERNEL_STACK_SIZE = 16 KiB`），`CSR.DMWIN0` 映射 PLV0 uncached MMIO（含 UART `0x1fe0_01e0` 与 ACPI GED `0x100e_001c`），`CSR.DMWIN1` 映射 PLV0 cached RAM。
+2. **软件 TLB Refill**：QEMU `virt` 报告 `CPUCFG2.PTW=false`，因此 `loongarch_tlb_refill_entry` 使用 `CSR.TLBRSAVE (0x8b)` 保存被打断的 `$sp` 并切换到独立 4 KiB 物理栈 `LOONGARCH_TLB_REFILL_STACK_TOP`，遍历 4 级页表并执行 `tlbfill`。
+3. **块设备与 VFS**：`PciVirtioBlockDevice` 在初始化时配置 PCI `virtio-blk` BAR4 并保持持久化 virtqueue，接入 `TEST_BLOCK_DEVICE`，与 RISC-V 共享 `os/src/fs/ext4.rs`（含单实例 `Ext4` 与 `Arc<Vec<u8>>` 文件缓存）及 `os/src/fs/inode.rs` overlay。
+4. **Trap、信号与定时器**：`la_trap::init()` 设置 `CSR.EENTRY` 并使能标量 FPU（`CSR.EUEN.FPE`）；`enable_timer_interrupt()` 开启 `CSR.ECFG.LIE[11]`；用户初始 `CSR.PRMD` 设置 `PPLV=3 | PIE=1`。`handle_scheduled_user_trap` 统一处理时钟中断抢占、系统调用、lazy anonymous page fault（`PIL/PIS/PME/PIF`）及信号投递。因 LoongArch64 `musl` 不提供用户态 `__restore_rt`，内核在 `SIGRETURN_TRAMPOLINE` 映射独立 4 KiB 只读可执行页提供 `ori $a7, $zero, 139; syscall 0`。
+5. **ABI 差异**：
+   - `sys_uname` 在 LoongArch64 返回 `loongarch64`。
+   - `clone`（syscall 220）参数顺序为 `(flags, stack, ptid, ctid, tls)`，在 `os/src/syscall/mod.rs` 中将 `args[3]` 与 `args[4]` 映射给通用 `sys_clone(..., tls, ctid)`。
+   - 动态链接器 `/lib64/ld-musl-loongarch*` 与 `/lib64/ld-linux-loongarch-lp64d.so.1` 按可执行文件路径区分映射到 `/musl/lib/libc.so` 与 `/glibc/lib/ld-linux-loongarch-lp64d.so.1`。
+   - 启动期通过 `needs_ll_rd_eq_rj_workaround()` 检测 QEMU 8.x `trans_ll_w` 对 `ll.{w,d} rd, rd, 0` 破坏 `lladdr` 的缺陷；仅在受影响平台上，对新装载的可执行用户页中紧随 `addi.d rd, rj, si12` 的 `ll.{w,d} rd, rd, 0` 做语义等价重写（`ll.{w,d} rd, rj, si12`）。
+
 ## ABI 约定
 
-系统调用遵循 Linux/RISC-V ABI：
+系统调用遵循 Linux/RISC-V 与 Linux/LoongArch64 通用寄存器约定：
 
 ```text
 a7: syscall number
@@ -317,21 +326,3 @@ a0: return value
 ```
 
 成功通常返回非负值，错误返回负 errno，例如未实现系统调用返回 `-38` (`ENOSYS`)。
-
-## 新增第二架构必须补齐的内容
-
-当前 `arch` 层只是为后续多架构预留边界。新增 LoongArch 或其他第二架构时，至少需要补齐：
-
-1. Rust target、`.cargo/config.toml` 配置和根目录 `Makefile` 构建目标。
-2. 对应架构的 linker script，明确内核加载地址、段布局、trampoline 或等价入口布局。
-3. 裸机 entry asm、启动栈、清 BSS、进入 Rust 入口的约定。
-4. trap entry、trap handler 入口、trap return 和用户态返回路径。
-5. `TrapContext` 与 `TaskContext` 的结构体布局、对齐、寄存器保存约定和汇编偏移。
-6. context switch 汇编实现，并核对 calling convention。
-7. 页表格式、地址宽度、PTE flags、地址空间 token、TLB flush 和地址空间切换接口。
-8. timer、console、shutdown、machine/supervisor call 或对应固件接口。
-9. 板级 MMIO 地址、块设备和其他驱动入口。
-10. QEMU 或目标模拟器启动命令、BIOS/firmware 配置、磁盘镜像挂载方式。
-11. 用户态 ELF machine、syscall ABI、参数寄存器、返回值和错误码约定验证。
-
-在这些内容完成前，`kernel-la` 不应被描述为具备完整 LoongArch 内核能力。

@@ -1,8 +1,8 @@
 # OsKernel_ECC
 
-OsKernel_ECC 是一个使用 Rust 编写的 RISC-V 64 位教学型操作系统内核，目标平台为 `riscv64gc-unknown-none-elf`。内核运行在 QEMU `virt` 机器的裸机环境中，采用 `#![no_std]` 和 `#![no_main]`，通过 OpenSBI 进入 S-mode 后完成内存、trap、调度器、文件系统和系统调用初始化。
+OsKernel_ECC 是一个使用 Rust 编写的教学型操作系统内核，支持 `riscv64gc-unknown-none-elf` 与 `loongarch64-unknown-none` 双架构。内核运行在 QEMU `virt` 机器的裸机环境中，采用 `#![no_std]` 和 `#![no_main]`，分别在 RISC-V S-mode / LoongArch64 PLV0 下完成内存、trap、调度器、文件系统和系统调用初始化。
 
-本仓库当前重点面向全国大学生操作系统比赛内核赛道的 RISC-V 测试镜像适配。内核可以从 ext4 格式的 `sdcard-rv.img` 读取测试程序，自动调度 BusyBox、LTP 等测试入口，并输出符合评测脚本识别习惯的运行日志。
+本仓库面向全国大学生操作系统比赛内核赛道的评测镜像适配，支持从 ext4 格式的 `sdcard-rv.img` / `sdcard-la.img` 读取测试程序，自动调度 `basic`、BusyBox、Lua、LTP 和 `libctest` 测试入口，并输出符合评测脚本识别习惯的运行日志。
 
 [项目文档目录](docs/content.md)
 
@@ -11,16 +11,16 @@ OsKernel_ECC 是一个使用 Rust 编写的 RISC-V 64 位教学型操作系统�
 ### 构建与运行
 
 - 根目录 `Makefile` 是最终评测入口，`make all` 会构建 release 内核并生成 `kernel-rv` 与 `kernel-la`。
-- 默认 target 为 `riscv64gc-unknown-none-elf`，链接脚本为 `os/src/linker.ld`。
-- 当前完整评测路径仍只有 RISC-V 64。`kernel-la` 是独立构建的真实 LoongArch64 ELF，可在 LoongArch QEMU `virt` 上启动到早期内核初始化稳定点并 halt；它不表示已经支持 LoongArch 用户态或评测路径。
-- `make run` 会使用 QEMU `virt` 机器启动内核，并默认挂载根目录下的 `sdcard-rv.img`。当前 `Makefile` 的运行目标会设置 `OSKERNEL_RUN_SHELL=1`，因此 `make run` 进入 `/musl/busybox sh -i` 交互 shell。
-- 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL`，产出的 `target/riscv64gc-unknown-none-elf/release/os` 和 `kernel-rv` 会进入自动 judge 流程；`kernel-la` 只执行 LoongArch64 早期启动日志。
+- RISC-V 默认 target 为 `riscv64gc-unknown-none-elf`（链接脚本 `os/src/linker.ld`）；LoongArch64 target 为 `loongarch64-unknown-none`（链接脚本 `os/src/linker-loongarch64.ld`）。
+- 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL` 和 `LA_USER_PATH`，产出的 `kernel-rv` 与 `kernel-la` 均默认进入自动 judge 流程（`task::add_initproc()`），评测完成后分别通过 QEMU exit / ACPI GED 正常关机。
+- `make run` 会设置 `OSKERNEL_RUN_SHELL=1` 并使用 QEMU `virt` 启动 RISC-V 交互 shell（`/musl/busybox sh -i`），默认挂载根目录下的 `sdcard-rv.img`。
+- `make run-la` 会挂载 `sdcard-la.img` 运行 `kernel-la`；可通过 `LA_USER_PATH=/musl/basic_testcode.sh` 指定单个测试脚本/ELF，或设置 `OSKERNEL_RUN_SHELL=1` 进入交互 shell，或设置 `LA_VERBOSE_PROBES=1` 输出早期硬件探针日志。
 
 ### 架构边界
 
-仓库已经建立 `os/src/arch/` 抽象层骨架，当前包含 `riscv64` 后端和早期 `loongarch64` 后端。上层 RISC-V 代码通过 `arch::platform`、`arch::riscv64::trap`、`arch::riscv64::switch` 和 `arch::riscv64::paging` 访问已隔离的 RISC-V/QEMU/OpenSBI/SV39 入口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export，避免一次性改变既有 public API。
+仓库在 `os/src/arch/` 下隔离了 `riscv64` 与 `loongarch64` 后端。上层代码通过 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch` 与 `arch::patch_user_exec_pages` 访问平台和架构接口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export。
 
-LoongArch64 后端当前包含 linker script、entry 汇编、早期 UART、`.bss` 清理、early heap、最小 trap、timer/shutdown 占位接口、paging 状态桩和 context switch 链接骨架。继续完善 LoongArch 时，必须补齐 trap return、真实 timer/shutdown、页表/TLB、driver、scheduler/user mode 接入、QEMU 启动参数固化，以及 ABI 验证。当前没有 LoongArch 用户态 ELF 加载 ABI 或 LoongArch 评测路径。
+LoongArch64 后端已接通完整内核与用户态运行路径，包括：4 级页表与独立栈软件 TLB refill（`CSR.TLBRSAVE`）、QEMU `virt` ACPI GED 关机（`0x100e_001c`）、持久化 PCI `virtio-blk` 块设备与共享 `ext4`/overlay VFS、动态链接器路径解析（`/lib64/` 区分 `glibc` / `musl`）、定时器中断与共享软件定时队列、用户态 `rt_sigreturn` trampoline 页、标量 FPU 使能（`CSR.EUEN.FPE`）、LoongArch `clone` 参数寄存器顺序适配，以及针对 QEMU 8.x `ll.{w,d} rd, rd, 0` 缺陷的启动期自检与等价重写。
 
 ### 用户态程序运行
 
@@ -183,30 +183,31 @@ timeout 120s qemu-system-riscv64 \
 
 更多说明见 [快速开始](docs/getting_started.md)。
 
-### LoongArch64 早期启动验证
+### 运行 LoongArch64 自动评测
 
-`kernel-la` 当前仅用于 LoongArch64 bring-up，可用 `make run-la` 挂载 `sdcard-la.img`
-并短超时启动到早期日志：
-
-```bash
-timeout 8s make run-la
-```
-
-等价 QEMU 命令为：
+构建完成后可直接通过 `make run-la` 或 QEMU 运行 `kernel-la` 与 `sdcard-la.img`：
 
 ```bash
-timeout 8s qemu-system-loongarch64 \
+timeout 180s qemu-system-loongarch64 \
   -machine virt \
   -kernel kernel-la \
   -m 1G \
   -nographic \
+  -monitor none \
   -smp 1 \
   -drive file=sdcard-la.img,if=none,format=raw,readonly=on,id=la0 \
   -device virtio-blk-pci,drive=la0 \
-  -no-reboot
+  -no-reboot \
+  -rtc base=utc
 ```
 
-预期能看到 `[kernel-la]` 前缀的 early UART 日志，包括 heap、trap、paging status、switch skeleton 和 shutdown unsupported；当前不会进入用户态或 LTP。
+如需仅运行单个测试脚本或二进制，可在构建时指定 `LA_USER_PATH`：
+
+```bash
+make kernel-la LA_USER_PATH=/musl/basic_testcode.sh
+```
+
+评测结束后内核会通过 QEMU `virt` 的 ACPI GED 电源控制寄存器（`0x100e_001c`）正常关机退出。
 
 
 ## 参考和引用

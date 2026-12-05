@@ -146,11 +146,8 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     drop(task_inner);
 
     // Move the task to stop-wait status, to avoid kernel stack from being freed
-    if tid == 0 {
-        add_stopping_task(task);
-    } else {
-        drop(task);
-    }
+    // while still executing on it (for both main and non-main threads).
+    add_stopping_task(task);
     // however, if this is the main thread of current process
     // the process should terminate at once
     if tid == 0 {
@@ -255,6 +252,11 @@ pub fn add_script_initproc(script_path: &str) {
 /// Add an interactive BusyBox shell as the first user process.
 pub fn add_shell_initproc() {
     judge::add_shell_initproc();
+}
+
+/// Read the ELF interpreter image for `exec_path` if dynamic loading is required.
+pub fn read_elf_interp_for_exec(exec_path: &str, elf_data: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    judge::read_elf_interp_for_exec(exec_path, elf_data)
 }
 
 /// Check if the current task has any signal to handle
