@@ -1,5 +1,8 @@
-//! Built-in user workload launcher: interactive shell, single-script init,
-//! and optional automated regression test runner (`OSKERNEL_RUN_TESTS=1`).
+//! Automated kernel test orchestration (`OSKERNEL_RUN_TESTS=smoke|1` and
+//! `OSKERNEL_INIT=*.sh`).
+//!
+//! Normal user-space boot (`/sbin/init`, `/bin/sh`, or compat BusyBox shell)
+//! lives in `super::initproc` and does not enter this module.
 
 use crate::arch::platform::exit_failure;
 use crate::fs::{list_root_entries, open_file, reset_overlay, File, OpenFlags};
@@ -36,7 +39,6 @@ enum Action {
 struct Running {
     pid: usize,
     display: String,
-    is_shell: bool,
 }
 
 struct RunnerState {
@@ -604,11 +606,7 @@ fn spawn_next_action() -> bool {
                 proc.inner_exclusive_access().exe_path = path;
                 let pid = proc.getpid();
                 let mut state = RUNNER_STATE.exclusive_access();
-                state.running = Some(Running {
-                    pid,
-                    display,
-                    is_shell: false,
-                });
+                state.running = Some(Running { pid, display });
                 return true;
             }
         }
@@ -721,46 +719,24 @@ pub fn add_script_initproc(script_path: &str) {
     start_test_queue("script", queue);
 }
 
-/// Start an interactive BusyBox shell as the initial user process.
-pub fn add_shell_initproc() {
-    let path = String::from("/musl/busybox");
-    let cwd = String::from("/musl");
-    let loaded = match super::elf_loader::load_elf_from_path(path.as_str()) {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            println!("[kernel] shell init failed for {}: {:?}", path, err);
-            exit_failure();
-        }
-    };
-    let args = vec![String::from("busybox"), String::from("sh"), String::from("-i")];
-    let proc = match ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
-        Ok(proc) => proc,
-        Err(err) => {
-            println!("[kernel] shell spawn failed for {}: {:?}", path, err);
-            exit_failure();
-        }
-    };
-    proc.inner_exclusive_access().exe_path = path;
-    let pid = proc.getpid();
-    let mut state = RUNNER_STATE.exclusive_access();
-    state.queue.clear();
-    state.suite = "shell";
-    state.is_test_run = false;
-    state.summary_emitted = false;
-    state.running = Some(Running {
-        pid,
-        display: String::from("busybox-sh"),
-        is_shell: true,
-    });
-    println!("[kernel] started /musl/busybox sh as pid {}", pid);
-}
-
 pub fn is_managed_root(process: &Arc<ProcessControlBlock>) -> bool {
     process.inner_exclusive_access().managed_root
 }
 
+/// Return whether the automated test runner owns the current root workload.
+pub fn is_active() -> bool {
+    RUNNER_STATE.exclusive_access().is_test_run
+}
+
 pub fn on_managed_exit(pid: usize, exit_code: i32) {
     let mut state = RUNNER_STATE.exclusive_access();
+    if !state.is_test_run {
+        println!(
+            "[kernel] init process (pid={}) exited with code {}",
+            pid, exit_code
+        );
+        return;
+    }
     let running = state
         .running
         .take()
@@ -768,12 +744,7 @@ pub fn on_managed_exit(pid: usize, exit_code: i32) {
     let Some(running) = running else {
         return;
     };
-    if running.is_shell {
-        println!(
-            "[kernel] init shell {} (pid={}) exited with code {}",
-            running.display, pid, exit_code
-        );
-    } else if exit_code == 0 {
+    if exit_code == 0 {
         state.passed += 1;
         println!("[test] pass {} (pid={})", running.display, pid);
     } else {
@@ -786,6 +757,9 @@ pub fn on_managed_exit(pid: usize, exit_code: i32) {
 }
 
 pub fn spawn_next_managed() -> bool {
+    if !is_active() {
+        return false;
+    }
     if spawn_next_action() {
         return true;
     }

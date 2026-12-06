@@ -28,7 +28,7 @@ RUN_KERNEL_ELF := $(RUN_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 RUN_KERNEL_RV ?= /tmp/osk-ecc-run-kernel-rv
 FS_IMG ?= $(ROOT_DIR)sdcard-rv.img
 MEM ?= 1G
-SMP ?= 1
+# Single-core only: kernel synchronization (`UPSafeCell`) assumes single-hart execution.
 QEMU_RISCV ?= qemu-system-riscv64
 QEMU_LA ?= qemu-system-loongarch64
 LA_FS_IMG ?= $(ROOT_DIR)sdcard-la.img
@@ -128,7 +128,7 @@ run: kernel-rv
 		-m $(MEM) \
 		-nographic \
 		-monitor none \
-		-smp $(SMP) \
+		-smp 1 \
 		-bios default \
 		-drive file=$(FS_IMG),if=none,format=raw,readonly=on,id=x0 \
 		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
@@ -149,7 +149,7 @@ run-la: kernel-la
 		-kernel $(KERNEL_LA) \
 		-m $(MEM) \
 		-nographic \
-		-smp $(SMP) \
+		-smp 1 \
 		-drive file=$(LA_FS_IMG),if=none,format=raw,readonly=on,id=la0 \
 		-device virtio-blk-pci,drive=la0 \
 		-no-reboot

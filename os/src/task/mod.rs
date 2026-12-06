@@ -11,6 +11,7 @@
 
 pub mod elf_loader;
 mod id;
+mod initproc;
 mod manager;
 mod process;
 mod processor;
@@ -263,9 +264,15 @@ pub fn add_script_initproc(script_path: &str) {
     test_runner::add_script_initproc(script_path);
 }
 
-/// Add an interactive BusyBox shell as the first user process.
-pub fn add_shell_initproc() {
-    test_runner::add_shell_initproc();
+/// Start the default user-space `init` process (`/sbin/init`, `/bin/sh`, or
+/// compat BusyBox shell fallback).
+pub fn add_default_initproc() {
+    initproc::add_default_initproc();
+}
+
+/// Start an explicit user ELF binary as the initial user process.
+pub fn add_init_binary(user_path: &str) {
+    initproc::add_init_binary(user_path);
 }
 
 /// Check if the current task has any signal to handle

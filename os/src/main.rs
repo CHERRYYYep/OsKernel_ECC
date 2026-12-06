@@ -33,9 +33,6 @@ pub mod task;
 pub mod timer;
 pub mod trap;
 
-use alloc::string::String;
-use alloc::vec;
-
 fn clear_bss() {
     extern "C" {
         fn sbss();
@@ -47,13 +44,6 @@ fn clear_bss() {
         let start = sbss as *const () as usize;
         let end = ebss as *const () as usize;
         core::slice::from_raw_parts_mut(start as *mut u8, end - start).fill(0);
-    }
-}
-
-fn user_cwd(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(index) => &path[..index],
     }
 }
 
@@ -71,29 +61,10 @@ fn run_init_tasks() -> ! {
                 if user_path.ends_with(".sh") {
                     task::add_script_initproc(user_path);
                 } else {
-                    let loaded = match task::elf_loader::load_elf_from_path(user_path) {
-                        Ok(loaded) => loaded,
-                        Err(err) => {
-                            println!("[kernel] failed to load user binary {}: {:?}", user_path, err);
-                            arch::platform::exit_failure();
-                        }
-                    };
-                    let args = vec![String::from(user_path)];
-                    let cwd = String::from(user_cwd(user_path));
-                    let process = match task::ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
-                        Ok(process) => process,
-                        Err(err) => {
-                            println!(
-                                "[kernel] failed to spawn user binary {}: {:?}",
-                                user_path, err
-                            );
-                            arch::platform::exit_failure();
-                        }
-                    };
-                    process.inner_exclusive_access().exe_path = String::from(user_path);
+                    task::add_init_binary(user_path);
                 }
             } else {
-                task::add_shell_initproc();
+                task::add_default_initproc();
             }
         }
     }

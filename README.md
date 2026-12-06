@@ -1,217 +1,152 @@
 # OsKernel_ECC
 
-OsKernel_ECC 是一个使用 Rust 编写的教学型操作系统内核，支持 `riscv64gc-unknown-none-elf` 与 `loongarch64-unknown-none` 双架构。内核运行在 QEMU `virt` 机器的裸机环境中，采用 `#![no_std]` 和 `#![no_main]`，分别在 RISC-V S-mode / LoongArch64 PLV0 下完成内存、trap、调度器、文件系统和系统调用初始化。
+OsKernel_ECC 是一个使用 Rust 编写的双架构裸机操作系统内核，采用 `#![no_std]` 与 `#![no_main]`，同一份内核主干对称支持 **RISC-V 64 (`riscv64gc-unknown-none-elf`)** 与 **LoongArch64 (`loongarch64-unknown-none`)**，在 QEMU `virt` 单核平台下提供 Linux/POSIX 风格系统调用子集、动态/静态 ELF 装载、ext4 + 内存 overlay 文件系统与交互式用户态环境。
 
-本仓库面向全国大学生操作系统比赛内核赛道的评测镜像适配，支持从 ext4 格式的 `sdcard-rv.img` / `sdcard-la.img` 读取测试程序，自动调度 `basic`、BusyBox、Lua、LTP 和 `libctest` 测试入口，并输出符合评测脚本识别习惯的运行日志。
+> **当前验证范围（诚实说明）**
+> - 已完整验证的目标平台为 **QEMU `virt` 单核配置（`-smp 1`，`-m 1G`）**。
+> - 内核内部同步原语（[`UPSafeCell`](os/src/sync/up.rs)）当前依赖单核不变量，尚未支持多核 SMP。
+> - 系统调用实现覆盖 BusyBox、Lua、basic、部分 LTP 与 musl/glibc 动态链接程序所需的 Linux ABI 子集，不声称完整兼容 Linux/POSIX。
 
 [项目文档目录](docs/content.md)
 
-## 完成情况
+---
 
-### 构建与运行
+## 核心架构亮点
 
-- 根目录 `Makefile` 是最终评测入口，`make all` 会构建 release 内核并生成 `kernel-rv` 与 `kernel-la`。
-- RISC-V 默认 target 为 `riscv64gc-unknown-none-elf`（链接脚本 `os/src/arch/riscv64/linker.ld`）；LoongArch64 target 为 `loongarch64-unknown-none`（链接脚本 `os/src/arch/loongarch64/linker.ld`）；双架构共用唯一 Rust 入口 `os/src/main.rs`（`rust_main()`）。
-- 普通 `make all` 构建不设置 `OSKERNEL_RUN_SHELL` 和 `LA_USER_PATH`，产出的 `kernel-rv` 与 `kernel-la` 均默认进入自动 judge 流程（`task::add_initproc()`），评测完成后分别通过 QEMU exit / ACPI GED 正常关机。
-- `make run` 会设置 `OSKERNEL_RUN_SHELL=1` 并使用 QEMU `virt` 启动 RISC-V 交互 shell（`/musl/busybox sh -i`），默认挂载根目录下的 `sdcard-rv.img`。
-- `make run-la` 会挂载 `sdcard-la.img` 运行 `kernel-la`；可通过 `LA_USER_PATH=/musl/basic_testcode.sh` 指定单个测试脚本/ELF，或设置 `OSKERNEL_RUN_SHELL=1` 进入交互 shell。
+### 1. 对称双架构后端与统一入口
 
-### 架构边界
+- 架构无关主干与 `os/src/arch/{riscv64,loongarch64}/` 严格分层，双架构共用唯一的 Rust 内核入口 `os/src/main.rs`（`rust_main()`）。
+- 两个架构各自维护对称的启动汇编（`entry.S`）、链接脚本（`linker.ld`）、trap 入口/返回（`trap.S`）、上下文切换（`switch.S`）、页表编码（`paging.rs`）与平台关机/中断控制器实现（`platform.rs`）。
 
-仓库在 `os/src/arch/` 下隔离了 `riscv64` 与 `loongarch64` 后端。上层代码通过 `arch::platform`、`arch::paging`、`arch::trap`、`arch::trap_context`、`arch::context`、`arch::switch` 与 `arch::patch_user_exec_pages` 访问平台和架构接口；旧的 `sbi`、`config`、`task::switch` 等模块仍保留兼容 re-export。
+### 2. 高半内核虚拟内存与零页表切换热路径
 
-LoongArch64 后端已接通完整内核与用户态运行路径，包括：4 级页表与独立栈软件 TLB refill（`CSR.TLBRSAVE`）、QEMU `virt` ACPI GED 关机（`0x100e_001c`）、持久化 PCI `virtio-blk` 块设备与共享 `ext4`/overlay VFS、动态链接器路径解析（`/lib64/` 区分 `glibc` / `musl`）、定时器中断与共享软件定时队列、用户态 `rt_sigreturn` trampoline 页、标量 FPU 使能（`CSR.EUEN.FPE`）、LoongArch `clone` 参数寄存器顺序适配，以及针对 QEMU 8.x `ll.{w,d} rd, rd, 0` 缺陷的启动期自检与等价重写。
+- **RISC-V 64（SV39 高半内核 + 共享顶级页表）**：
+  - 内核链接运行在 SV39 高半区 `0xffff_ffc0_8020_0000`（`KERNEL_VIRT_OFFSET = 0xffff_ffc0_0000_0000`），所有用户地址空间仅浅拷贝共享 `KERNEL_SPACE` 顶级页表 `L2[256..512]`。
+  - 彻底移除旧式低/高半切换与 `TRAMPOLINE` 跳板页；同进程 syscall / 中断往返无需切换 `satp` 或执行 `sfence.vma`，保留用户态 TLB。
+- **LoongArch64（硬件 `DMW0`/`DMW1` 直映高半区）**：
+  - 内核运行在 `DMW1`（`0x9000_0000_9000_0000`，Cached，PLV0），MMIO 访问经由 `DMW0`（`0x8000_0000_xxxx_xxxx`，SUC，PLV0），内核态执行完全绕过页表与 TLB。
+  - 用户页表仅映射纯用户态页面与 `rt_sigreturn` stub；同进程 trap 往返不改写 `CSR.PGDL`、不刷 TLB，并完整支持每任务独立标量 FPU 上下文（`$f0..$f31`、`$fcsr0`、`$fcc0..$fcc7`）。
 
-### 用户态程序运行
+### 3. 两阶段校验 ELF 装载与原子 `execve` / `spawn`
 
-内核支持从 ext4 评测镜像中加载 RISC-V ELF 用户程序，并兼容静态 ELF 与带 `PT_INTERP` 的动态链接 ELF。当前 judge 逻辑会扫描镜像中的测试脚本，针对启用的测试组逐个创建用户进程运行。
+- [elf_loader.rs](os/src/task/elf_loader.rs) 与 [memory_set_user.rs](os/src/mm/memory_set_user.rs) 采用两阶段设计：先校验 ELF64 头、目标 `e_machine`、程序头表边界、`PT_LOAD`/`PT_TLS` 范围与溢出检查、保留内核 VA 边界、入口地址与 `PT_INTERP` 解释器，生成 `ElfLoadPlan`；再通过 `MemorySet::try_from_loaded_elf` 无 panic 提交新地址空间。
+- 相邻 `PT_LOAD` 共享 4 KiB 边界页（如 `--nmagic`）会合并页权限而非 panic；`execve` 在新地址空间与用户栈/TrapContext 全部构造成功后再切换，失败时完整保留调用进程原状态并返回标准负 errno（`-ENOENT` / `-ENOEXEC` / `-ENOMEM`）。
 
-目前默认启用的测试脚本为：
+### 4. 标准根文件系统优先 + 可关闭兼容层
 
-```text
-basic_testcode.sh
-busybox_testcode.sh
-ltp_testcode.sh
-lua_testcode.sh
-libctest_testcode.sh
+- 普通启动入口（[initproc.rs](os/src/task/initproc.rs)）与测试编排（[test_runner.rs](os/src/task/test_runner.rs)）解耦：
+  - 常规启动按 `/sbin/init` → 真实 `/bin/sh` 顺序探测；仅在启用赛事镜像兼容层时回退到 `/musl/busybox sh -i`。
+- 所有针对赛事镜像布局的适配（`/lib*` 路径别名、虚拟 BusyBox applet、空 `PT_DYNAMIC` 豁免）统一收口在 `config::RootfsCompatConfig`，编译时传入 `OSKERNEL_STRICT_ROOTFS=1` 即可完全关闭，用于运行标准 Linux ext4 根文件系统。
+- LoongArch64 针对 QEMU 8.x `ll.{w,d} rd, rd, 0` 缺陷提供启动期自检与可选重写（可通过 `OSKERNEL_DISABLE_QEMU_LA_LL_WORKAROUND=1` 关闭，并在退出时输出统计摘要）。
+
+---
+
+## 实测性能提升（高半内核优化 A/B 对比）
+
+在 QEMU `virt`（`-m 1G -smp 1`，三轮顺序取均值）下，重构前（`b328565`）与高半内核重构后（`c0409d3`）的实测对比：
+
+| 架构 | 指标 | 重构前 | 重构后 | 提升倍数 |
+| :--- | :--- | ---: | ---: | ---: |
+| **RISC-V 64** | 冷启动至交互 Shell | `340.6 ms` | `185.0 ms` | **1.84×** (-45.7%) |
+| **RISC-V 64** | `getpid()` × 100,000 | `806.7 ms` | `95.6 ms` | **8.44×** (-88.1%) |
+| **RISC-V 64** | 交错 `getpid()` + 64 页用户读写 × 3,000 轮 | `45.87 ms` | `3.82 ms` | **12.02×** (-91.7%) |
+| **RISC-V 64** | `fork + exit + wait4` × 30 | `45.58 ms` | `14.83 ms` | **3.07×** (-67.5%) |
+| **LoongArch64** | 冷启动至交互 Shell | `187.6 ms` | `167.1 ms` | **1.12×** (-10.9%) |
+| **LoongArch64** | `getpid()` × 100,000 | `2165.1 ms` | `87.2 ms` | **24.84×** (-96.0%) |
+| **LoongArch64** | 交错 `getpid()` + 64 页用户读写 × 3,000 轮 | `128.71 ms` | `3.43 ms` | **37.48×** (-97.3%) |
+| **LoongArch64** | `fork + exit + wait4` × 30 | `24.20 ms` | `19.01 ms` | **1.27×** (-21.5%) |
+
+---
+
+## 快速开始
+
+### 1. 构建双架构内核
+
+```bash
+make all
 ```
 
-默认启用的 LTP ABI 组为：
+构建成功后在仓库根目录生成 `kernel-rv` 与 `kernel-la`（默认进入正常 `init` / 交互式 Shell 路径）。
 
-```text
-musl
+如需关闭所有赛事镜像兼容规则（面向标准 Linux ext4 rootfs）：
+
+```bash
+OSKERNEL_STRICT_ROOTFS=1 make all
 ```
 
-LTP case 由内核中的 `os/src/task/judge.rs` 固定枚举，逐个运行 `/musl/ltp/testcases/bin/<case>`。每个 case 运行前输出 `RUN LTP CASE <case>`，结束后输出 `FAIL LTP CASE <case> : <exit_code>`；其中 `: 0` 表示该 case 进程退出码为 0，`FAIL` 是固定日志前缀，不等同于测试失败。
+### 2. 交互式启动（Demo / 默认入口）
 
-### OS 核心功能支持
+```bash
+# RISC-V 64（默认挂载 sdcard-rv.img，只读 + 内存 overlay）
+make run
 
-#### 内存管理
-
-1. 使用 SV39 页表管理内核地址空间与用户地址空间。
-2. 支持 frame allocator、kernel heap allocator 和按段映射的内核空间初始化。
-3. 支持 ELF 装载、用户栈构造、auxv 构造、动态链接器映射和 TLS 初始化信息传递。
-4. 支持 `brk`、`mmap`、`munmap`、`mprotect` 等用户虚拟内存接口。
-5. 支持 lazy anonymous mmap page fault，在用户访问匿名映射时按需分配物理页。
-
-#### 任务管理
-
-1. 使用 `ProcessControlBlock` 和 `TaskControlBlock` 分别管理进程与线程。
-2. 支持 ready queue 调度、timer interrupt 抢占、进程退出回收、父子进程关系和 wait 语义。
-3. 支持 `clone`、`execve`、`wait4`、`exit`、`exit_group`、`set_tid_address` 等 Linux ABI 相关系统调用。
-4. 支持基础信号语义，包括 `kill`、`tkill`、`tgkill`、`rt_sigaction`、`rt_sigprocmask`、`rt_sigreturn` 等接口。
-5. 支持 futex、mutex、semaphore、condvar 等同步接口，用于兼容部分用户态并发测试。
-
-#### 文件系统
-
-1. 通过 `virtio-blk` 访问 QEMU 磁盘设备。
-2. bus 0 上的块设备用于读取 ext4 评测镜像，提供只读基础文件视图。
-3. bus 1 上的可选块设备用于 easy-fs，本仓库保留了 easy-fs 支持。
-4. 在 ext4 只读基础上叠加内存 overlay，支持测试运行期间的临时创建、删除、重命名、硬链接、软链接、权限与属主元数据维护。
-5. 支持 `/dev/null`、`/dev/zero`、console、loop 相关路径、部分 `/proc` 风格路径和目录枚举。
-6. 支持 pipe、stdin、stdout 和文件描述符表。
-
-#### 设备驱动
-
-1. 使用 SBI console 完成早期和运行期字符输出。
-2. 使用 `virtio-drivers` 实现 QEMU `virtio-blk` 设备访问。
-3. 通过固定 MMIO 地址访问 QEMU virt 平台上的 virtio 设备：
-
-```text
-0x1000_1000: ext4 judge disk
-0x1000_2000: optional easy-fs disk
+# LoongArch64（默认挂载 sdcard-la.img，只读 + 内存 overlay）
+make run-la
 ```
 
-#### 系统调用实现
+如需运行单个用户态二进制或测试脚本，可通过 `OSKERNEL_INIT` 指定：
 
-内核实现和适配了文件、进程、线程、内存、时间、信号、同步、部分 socket stub 和杂项 Linux/RISC-V ABI 系统调用。系统调用号统一维护在 `os/src/syscall/mod.rs`，分发入口为：
-
-```rust
-pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize
+```bash
+make run OSKERNEL_INIT=/musl/basic/fork
+make run-la OSKERNEL_INIT=/musl/basic_testcode.sh
 ```
 
-详细列表见 [系统调用](docs/syscall.md)。
+### 3. 快速双架构冒烟测试（约 1 秒/架构）
+
+```bash
+make smoke      # 依次运行 smoke-rv 与 smoke-la
+make smoke-rv   # 仅运行 RISC-V 64 冒烟（13 个核心用例：musl basic/BusyBox/Lua/LTP/glibc）
+make smoke-la   # 仅运行 LoongArch64 冒烟（13 个核心用例）
+```
+
+`make smoke` 使用 [scripts/run-qemu-tests.py](scripts/run-qemu-tests.py) 校验串口输出的机器可读汇总行 `TEST_SUMMARY arch=... suite=smoke passed=... failed=... total=...`，在存在内核 panic、超时、缺少汇总、零用例或任意失败时返回非零退出码。
+
+### 4. 完整多套件回归测试（约 2.5~3 分钟/架构）
+
+```bash
+make test-rv    # 运行 sdcard-rv.img 中的 basic / busybox / lua / ltp / libctest 全套脚本
+make test-la    # 运行 sdcard-la.img 中的全套脚本
+```
+
+> 注：完整回归包含 `libctest` 中部分未实现 POSIX 边缘特性的用例，`scripts/run-qemu-tests.py` 默认严格要求 `failed == 0`（`FULL_MAX_FAILED=0`），因此存在失败用例时会诚实返回非零并在终端打印汇总与尾段日志。
+
+### 5. 无大镜像自测（标准 ext4 最小 rootfs）
+
+不依赖 4 GiB 赛事镜像时，可使用 `scripts/mk-minimal-rootfs.sh` 生成约 4 MiB 的标准 ext4 自测镜像（仅包含 `/sbin/init` 与畸形 ELF 负例），并以 `OSKERNEL_STRICT_ROOTFS=1` 启动验证（详见 GitHub Actions CI 工作流）。
+
+---
 
 ## 项目结构
 
 ```text
 OsKernel_ECC/
-├── Makefile                    # 根目录评测入口，生成 kernel-rv/kernel-la
-├── os/                         # 内核主体 crate
-│   ├── Cargo.toml
-│   ├── .cargo/config.toml      # RISC-V target 配置
+├── Makefile                        # 根目录构建、交互运行、smoke 与全量测试入口
+├── scripts/
+│   ├── ensure-vendored-rust-src.sh # LoongArch64 build-std 源码准备
+│   ├── run-qemu-tests.py           # 宿主机 QEMU 测试运行与 TEST_SUMMARY 验收脚本
+│   └── mk-minimal-rootfs.sh        # 标准极简 ext4 自测镜像构建脚本
+├── os/                             # 内核主 crate（#![no_std], #![deny(warnings, missing_docs)]）
 │   └── src/
-│       ├── main.rs             # 双架构统一 Rust 内核入口 rust_main
-│       ├── arch/               # 对称双架构后端：riscv64/ 与 loongarch64/（各自含 entry.S、linker.ld、trap.S、switch.S、platform、paging 等）
-│       ├── config.rs           # 架构无关常量与 arch::platform/paging 转发
-│       ├── drivers/            # virtio-blk 驱动
-│       ├── fs/                 # 文件抽象、ext4 读取、overlay、pipe、stdio
-│       ├── mm/                 # 地址类型、frame allocator、页表、MemorySet
-│       ├── sync/               # UPSafeCell、mutex、semaphore、condvar
-│       ├── syscall/            # syscall 分发与具体实现
-│       ├── task/               # 进程、线程、调度器、judge、signal
-│       ├── trap/               # trap entry、trap handler、trap context
-│       └── timer.rs            # SBI timer 与软件 timer
-├── easy-fs/                    # simple file system 库
-├── third_party/                # vendored riscv 与 virtio-drivers
-├── rustsysroot/                # 本地工具链相关内容
-├── sdcard-rv.img               # RISC-V ext4 测试镜像
-├── docs/                       # 项目文档
-└── example/                    # 参考文档示例
+│       ├── main.rs                 # 双架构统一 Rust 入口 rust_main
+│       ├── arch/                   # 对称双架构后端：riscv64/ 与 loongarch64/
+│       ├── config.rs               # 架构常量与 RootfsCompatConfig
+│       ├── drivers/                # virtio-blk（MMIO / PCI）驱动
+│       ├── fs/                     # ext4 只读视图、内存 overlay、pipe、stdio、/proc、/dev
+│       ├── mm/                     # 物理帧分配器、页表、高半内核 MemorySet
+│       ├── sync/                   # 单核 UPSafeCell
+│       ├── syscall/                # Linux/RISC-V & LA64 ABI 系统调用分发与实现
+│       ├── task/                   # PCB/TCB、调度器、elf_loader、initproc、test_runner、signal
+│       ├── trap/                   # trap 处理与 TrapContext
+│       └── timer.rs                # 硬件时钟与软件定时器队列
+├── easy-fs/                        # 保留的简单文件系统库
+├── third_party/                    # vendored riscv、virtio-drivers 与 ext4-view
+├── docs/                           # 设计文档与子系统说明
+└── .github/workflows/ci.yml        # GitHub Actions 双架构构建与 QEMU 自测流水线
 ```
-
-## 快速开始
-
-### 构建内核
-
-```bash
-make all
-```
-
-构建成功后根目录会生成：
-
-```text
-kernel-rv
-kernel-la
-```
-
-### 运行交互 shell
-
-```bash
-make run
-```
-
-如需指定镜像：
-
-```bash
-make run FS_IMG=/path/to/sdcard-rv.img
-```
-
-当前 `make run` 会构建 shell 模式内核并启动：
-
-```text
-/musl/busybox sh -i
-```
-
-### 运行自动评测
-
-先构建普通评测内核：
-
-```bash
-make all
-```
-
-再使用 QEMU 启动 `make all` 产出的内核，例如：
-
-```bash
-timeout 120s qemu-system-riscv64 \
-  -machine virt \
-  -kernel target/riscv64gc-unknown-none-elf/release/os \
-  -m 1G \
-  -nographic \
-  -smp 1 \
-  -bios default \
-  -drive file=sdcard-rv.img,if=none,format=raw,id=x0 \
-  -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
-  -no-reboot \
-  -device virtio-net-device,netdev=net \
-  -netdev user,id=net \
-  -rtc base=utc
-```
-
-更多说明见 [快速开始](docs/getting_started.md)。
-
-### 运行 LoongArch64 自动评测
-
-构建完成后可直接通过 `make run-la` 或 QEMU 运行 `kernel-la` 与 `sdcard-la.img`：
-
-```bash
-timeout 180s qemu-system-loongarch64 \
-  -machine virt \
-  -kernel kernel-la \
-  -m 1G \
-  -nographic \
-  -monitor none \
-  -smp 1 \
-  -drive file=sdcard-la.img,if=none,format=raw,readonly=on,id=la0 \
-  -device virtio-blk-pci,drive=la0 \
-  -no-reboot \
-  -rtc base=utc
-```
-
-如需仅运行单个测试脚本或二进制，可在构建时指定 `LA_USER_PATH`：
-
-```bash
-make kernel-la LA_USER_PATH=/musl/basic_testcode.sh
-```
-
-评测结束后内核会通过 QEMU `virt` 的 ACPI GED 电源控制寄存器（`0x100e_001c`）正常关机退出。
-
 
 ## 参考和引用
 
-- rCore 教学操作系统结构与实现方式。
-- `virtio-drivers`：用于 QEMU virtio-blk 设备访问。
-- `ext4-view`：用于读取评测镜像中的 ext4 文件系统。
-- `easy-fs`：保留的 simple file system 支持。
-- RISC-V privileged architecture 与 Linux/RISC-V syscall ABI。
+- rCore-Tutorial 操作系统设计结构。
+- `virtio-drivers`：QEMU virtio-blk 设备驱动。
+- `ext4-view`：只读 ext4 镜像解析。
+- RISC-V Privileged Architecture、LoongArch64 Architecture Reference Manual 与 Linux syscall ABI。
