@@ -1,7 +1,7 @@
 //! Built-in user workload launcher: interactive shell, single-script init,
 //! and optional automated regression test runner (`OSKERNEL_RUN_TESTS=1`).
 
-use crate::arch::platform::{exit_failure, exit_success};
+use crate::arch::platform::exit_failure;
 use crate::fs::{list_root_entries, open_file, reset_overlay, File, OpenFlags};
 use crate::sync::UPSafeCell;
 use crate::task::process::ProcessControlBlock;
@@ -42,6 +42,9 @@ struct Running {
 struct RunnerState {
     queue: VecDeque<Action>,
     running: Option<Running>,
+    suite: &'static str,
+    is_test_run: bool,
+    summary_emitted: bool,
     passed: usize,
     failed: usize,
 }
@@ -51,11 +54,19 @@ lazy_static! {
         UPSafeCell::new(RunnerState {
             queue: VecDeque::new(),
             running: None,
+            suite: "none",
+            is_test_run: false,
+            summary_emitted: false,
             passed: 0,
             failed: 0,
         })
     };
 }
+
+#[cfg(target_arch = "riscv64")]
+const TEST_ARCH_NAME: &str = "riscv64";
+#[cfg(target_arch = "loongarch64")]
+const TEST_ARCH_NAME: &str = "loongarch64";
 
 fn canonicalize_path(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -604,33 +615,110 @@ fn spawn_next_action() -> bool {
     }
 }
 
+fn build_smoke_queue() -> VecDeque<Action> {
+    let mut queue = VecDeque::new();
+    let smoke_cases: &[(&str, &str, &[&str], &str)] = &[
+        ("musl/basic/exit", "/musl/basic/exit", &["exit"], "/musl/basic"),
+        ("musl/basic/fork", "/musl/basic/fork", &["fork"], "/musl/basic"),
+        ("musl/basic/execve", "/musl/basic/execve", &["execve"], "/musl/basic"),
+        ("musl/basic/mmap", "/musl/basic/mmap", &["mmap"], "/musl/basic"),
+        ("musl/basic/munmap", "/musl/basic/munmap", &["munmap"], "/musl/basic"),
+        ("musl/basic/pipe", "/musl/basic/pipe", &["pipe"], "/musl/basic"),
+        ("musl/basic/waitpid", "/musl/basic/waitpid", &["waitpid"], "/musl/basic"),
+        (
+            "musl/basic/gettimeofday",
+            "/musl/basic/gettimeofday",
+            &["gettimeofday"],
+            "/musl/basic",
+        ),
+        (
+            "musl/busybox-uname",
+            "/musl/busybox",
+            &["busybox", "sh", "-c", "uname -a && echo smoke-ok"],
+            "/musl",
+        ),
+        (
+            "musl/lua/sin30",
+            "/musl/lua",
+            &["./lua", "sin30.lua"],
+            "/musl",
+        ),
+        (
+            "musl/lua/sort",
+            "/musl/lua",
+            &["./lua", "sort.lua"],
+            "/musl",
+        ),
+        (
+            "musl/ltp/getpid01",
+            "/musl/ltp/testcases/bin/getpid01",
+            &["getpid01"],
+            "/musl/ltp/testcases/bin",
+        ),
+        (
+            "glibc/basic/getpid",
+            "/glibc/basic/getpid",
+            &["getpid"],
+            "/glibc/basic",
+        ),
+    ];
+    for (display, path, args, cwd) in smoke_cases {
+        queue.push_back(Action::Exec {
+            display: String::from(*display),
+            path: String::from(*path),
+            args: args.iter().map(|arg| String::from(*arg)).collect(),
+            cwd: String::from(*cwd),
+        });
+    }
+    queue
+}
+
+fn emit_test_summary_once() {
+    let mut state = RUNNER_STATE.exclusive_access();
+    if !state.is_test_run || state.summary_emitted {
+        return;
+    }
+    state.summary_emitted = true;
+    let total = state.passed + state.failed;
+    println!(
+        "TEST_SUMMARY arch={} suite={} passed={} failed={} total={}",
+        TEST_ARCH_NAME, state.suite, state.passed, state.failed, total
+    );
+}
+
+fn start_test_queue(suite: &'static str, queue: VecDeque<Action>) {
+    {
+        let mut state = RUNNER_STATE.exclusive_access();
+        state.queue = queue;
+        state.running = None;
+        state.suite = suite;
+        state.is_test_run = true;
+        state.summary_emitted = false;
+        state.passed = 0;
+        state.failed = 0;
+    }
+    if !spawn_next_action() {
+        emit_test_summary_once();
+        crate::arch::log_compat_summary();
+        exit_failure();
+    }
+}
+
+/// Start the fast dual-architecture smoke test suite (`OSKERNEL_RUN_TESTS=smoke`).
+pub fn add_smoke_test_runner() {
+    start_test_queue("smoke", build_smoke_queue());
+}
+
 /// Start the built-in automated regression test suite (`OSKERNEL_RUN_TESTS=1`).
 pub fn add_test_runner() {
-    let queue = build_queue();
-    let mut state = RUNNER_STATE.exclusive_access();
-    state.queue = queue;
-    state.running = None;
-    state.passed = 0;
-    state.failed = 0;
-    drop(state);
-    if !spawn_next_action() {
-        exit_success();
-    }
+    start_test_queue("full", build_queue());
 }
 
 /// Add a single script-backed queue as the first user workload (`OSKERNEL_INIT=*.sh`).
 pub fn add_script_initproc(script_path: &str) {
     let mut queue = VecDeque::new();
     enqueue_script_path(&mut queue, script_path);
-    let mut state = RUNNER_STATE.exclusive_access();
-    state.queue = queue;
-    state.running = None;
-    state.passed = 0;
-    state.failed = 0;
-    drop(state);
-    if !spawn_next_action() {
-        exit_success();
-    }
+    start_test_queue("script", queue);
 }
 
 /// Start an interactive BusyBox shell as the initial user process.
@@ -656,6 +744,9 @@ pub fn add_shell_initproc() {
     let pid = proc.getpid();
     let mut state = RUNNER_STATE.exclusive_access();
     state.queue.clear();
+    state.suite = "shell";
+    state.is_test_run = false;
+    state.summary_emitted = false;
     state.running = Some(Running {
         pid,
         display: String::from("busybox-sh"),
@@ -698,12 +789,21 @@ pub fn spawn_next_managed() -> bool {
     if spawn_next_action() {
         return true;
     }
-    let state = RUNNER_STATE.exclusive_access();
-    if state.passed + state.failed > 0 {
-        println!(
-            "[test] summary: passed={} failed={}",
-            state.passed, state.failed
-        );
-    }
+    emit_test_summary_once();
     false
+}
+
+/// Decide whether the completed managed root workload succeeded overall.
+///
+/// For test suites, success requires zero failed test cases and at least one
+/// executed test case (never relying solely on the last process's exit code).
+/// For non-test workloads (such as an interactive shell or single binary),
+/// success follows `last_exit_code == 0`.
+pub fn managed_run_succeeded(last_exit_code: i32) -> bool {
+    let state = RUNNER_STATE.exclusive_access();
+    if state.is_test_run {
+        state.failed == 0 && (state.passed + state.failed) > 0
+    } else {
+        last_exit_code == 0
+    }
 }

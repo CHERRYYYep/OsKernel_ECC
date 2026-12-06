@@ -59,39 +59,43 @@ fn user_cwd(path: &str) -> &str {
 
 fn run_init_tasks() -> ! {
     task::init_idle_pid();
-    let run_tests = matches!(
-        option_env!("OSKERNEL_RUN_TESTS"),
-        Some(v) if !v.is_empty() && v != "0"
-    );
-    if run_tests {
-        task::add_test_runner();
-    } else if let Some(user_path) = option_env!("OSKERNEL_INIT").filter(|path| !path.is_empty()) {
-        if user_path.ends_with(".sh") {
-            task::add_script_initproc(user_path);
-        } else {
-            let loaded = match task::elf_loader::load_elf_from_path(user_path) {
-                Ok(loaded) => loaded,
-                Err(err) => {
-                    println!("[kernel] failed to load user binary {}: {:?}", user_path, err);
-                    arch::platform::exit_failure();
-                }
-            };
-            let args = vec![String::from(user_path)];
-            let cwd = String::from(user_cwd(user_path));
-            let process = match task::ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
-                Ok(process) => process,
-                Err(err) => {
-                    println!(
-                        "[kernel] failed to spawn user binary {}: {:?}",
-                        user_path, err
-                    );
-                    arch::platform::exit_failure();
-                }
-            };
-            process.inner_exclusive_access().exe_path = String::from(user_path);
+    match option_env!("OSKERNEL_RUN_TESTS") {
+        Some("smoke") => {
+            task::add_smoke_test_runner();
         }
-    } else {
-        task::add_shell_initproc();
+        Some(v) if !v.is_empty() && v != "0" => {
+            task::add_test_runner();
+        }
+        _ => {
+            if let Some(user_path) = option_env!("OSKERNEL_INIT").filter(|path| !path.is_empty()) {
+                if user_path.ends_with(".sh") {
+                    task::add_script_initproc(user_path);
+                } else {
+                    let loaded = match task::elf_loader::load_elf_from_path(user_path) {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            println!("[kernel] failed to load user binary {}: {:?}", user_path, err);
+                            arch::platform::exit_failure();
+                        }
+                    };
+                    let args = vec![String::from(user_path)];
+                    let cwd = String::from(user_cwd(user_path));
+                    let process = match task::ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
+                        Ok(process) => process,
+                        Err(err) => {
+                            println!(
+                                "[kernel] failed to spawn user binary {}: {:?}",
+                                user_path, err
+                            );
+                            arch::platform::exit_failure();
+                        }
+                    };
+                    process.inner_exclusive_access().exe_path = String::from(user_path);
+                }
+            } else {
+                task::add_shell_initproc();
+            }
+        }
     }
     task::run_tasks();
     arch::platform::exit_success();

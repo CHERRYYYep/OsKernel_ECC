@@ -232,11 +232,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         drop(process_inner);
         if is_managed_root {
             if !test_runner::spawn_next_managed() {
+                let succeeded = test_runner::managed_run_succeeded(exit_code);
                 crate::arch::log_compat_summary();
-                if exit_code != 0 {
-                    crate::arch::platform::exit_failure();
-                } else {
+                if succeeded {
                     crate::arch::platform::exit_success();
+                } else {
+                    crate::arch::platform::exit_failure();
                 }
             }
         }
@@ -245,6 +246,11 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     // we do not have to save task context
     let mut _unused = TaskContext::zero_init();
     schedule(&mut _unused as *mut _);
+}
+
+/// Start the fast dual-architecture smoke test suite (`OSKERNEL_RUN_TESTS=smoke`).
+pub fn add_smoke_test_runner() {
+    test_runner::add_smoke_test_runner();
 }
 
 /// Start the built-in automated regression test suite (`OSKERNEL_RUN_TESTS=1`).

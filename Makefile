@@ -38,6 +38,12 @@ TEST_RV_TARGET_DIR ?= /tmp/osk-ecc-test-rv
 TEST_LA_TARGET_DIR ?= /tmp/osk-ecc-test-la
 TEST_KERNEL_RV := $(TEST_RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 TEST_KERNEL_LA := $(TEST_LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
+SMOKE_RV_TARGET_DIR ?= /tmp/osk-ecc-smoke-rv
+SMOKE_LA_TARGET_DIR ?= /tmp/osk-ecc-smoke-la
+SMOKE_KERNEL_RV := $(SMOKE_RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
+SMOKE_KERNEL_LA := $(SMOKE_LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
+RUN_QEMU_TESTS := $(ROOT_DIR)scripts/run-qemu-tests.py
+FULL_MAX_FAILED ?= 0
 CARGO ?= cargo
 RUSTC ?= rustc
 LA_CARGO ?= $(shell rustup which --toolchain $(LA_TOOLCHAIN) cargo 2>/dev/null)
@@ -49,7 +55,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la test-rv test-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la smoke smoke-rv smoke-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -148,6 +154,54 @@ run-la: kernel-la
 		-device virtio-blk-pci,drive=la0 \
 		-no-reboot
 
+smoke: smoke-rv smoke-la
+
+smoke-rv:
+	@echo Platform: qemu-smoke-rv
+	@OSKERNEL_RUN_TESTS=smoke \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SMOKE_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch riscv64 \
+		--kernel $(SMOKE_KERNEL_RV) \
+		--img $(FS_IMG) \
+		--suite smoke \
+		--mem $(MEM) \
+		--qemu $(QEMU_RISCV) \
+		--timeout 60 \
+		--max-failed 0
+
+smoke-la:
+	@echo Platform: qemu-smoke-la
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_RUN_TESTS=smoke \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SMOKE_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch loongarch64 \
+		--kernel $(SMOKE_KERNEL_LA) \
+		--img $(LA_FS_IMG) \
+		--suite smoke \
+		--mem $(MEM) \
+		--qemu $(QEMU_LA) \
+		--timeout 60 \
+		--max-failed 0
+
 test-rv:
 	@echo Platform: qemu-test-rv
 	@OSKERNEL_RUN_TESTS=1 \
@@ -160,20 +214,15 @@ test-rv:
 			--bin os \
 			--release \
 			--locked
-	@$(QEMU_RISCV) \
-		-machine virt \
-		-kernel $(TEST_KERNEL_RV) \
-		-m $(MEM) \
-		-nographic \
-		-monitor none \
-		-smp $(SMP) \
-		-bios default \
-		-drive file=$(FS_IMG),if=none,format=raw,readonly=on,id=x0 \
-		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
-		-no-reboot \
-		-device virtio-net-device,netdev=net \
-		-netdev user,id=net \
-		-rtc base=utc
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch riscv64 \
+		--kernel $(TEST_KERNEL_RV) \
+		--img $(FS_IMG) \
+		--suite full \
+		--mem $(MEM) \
+		--qemu $(QEMU_RISCV) \
+		--timeout 300 \
+		--max-failed $(FULL_MAX_FAILED)
 
 test-la:
 	@echo Platform: qemu-test-la
@@ -189,17 +238,17 @@ test-la:
 			--bin os \
 			--release \
 			--locked
-	@$(QEMU_LA) \
-		-machine virt \
-		-kernel $(TEST_KERNEL_LA) \
-		-m $(MEM) \
-		-nographic \
-		-smp $(SMP) \
-		-drive file=$(LA_FS_IMG),if=none,format=raw,readonly=on,id=la0 \
-		-device virtio-blk-pci,drive=la0 \
-		-no-reboot
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch loongarch64 \
+		--kernel $(TEST_KERNEL_LA) \
+		--img $(LA_FS_IMG) \
+		--suite full \
+		--mem $(MEM) \
+		--qemu $(QEMU_LA) \
+		--timeout 300 \
+		--max-failed $(FULL_MAX_FAILED)
 
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
-	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR)
+	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR) $(SMOKE_RV_TARGET_DIR) $(SMOKE_LA_TARGET_DIR)
 	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(ROOT_DIR)disk.img
