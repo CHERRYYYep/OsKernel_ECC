@@ -5,7 +5,21 @@
  * zero 4 GiB disk image dependency).
  */
 
+#include <stddef.h>
 #include <stdint.h>
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    return dst;
+}
 
 #if defined(__riscv)
 #define ARCH_NAME "riscv64"
@@ -49,10 +63,12 @@ static long sys3(long n, long a0, long a1, long a2) { return sys6(n, a0, a1, a2,
 static long sys4(long n, long a0, long a1, long a2, long a3) { return sys6(n, a0, a1, a2, a3, 0, 0); }
 
 enum {
+    SYS_IOCTL = 29,
     SYS_CLOSE = 57,
     SYS_PIPE2 = 59,
     SYS_READ = 63,
     SYS_WRITE = 64,
+    SYS_PPOLL = 73,
     SYS_EXIT_GROUP = 94,
     SYS_CLOCK_GETTIME = 113,
     SYS_SCHED_YIELD = 124,
@@ -63,6 +79,28 @@ enum {
     SYS_MMAP = 222,
     SYS_MPROTECT = 226,
     SYS_WAIT4 = 260,
+};
+
+struct kernel_termios_abi {
+    uint32_t c_iflag;
+    uint32_t c_oflag;
+    uint32_t c_cflag;
+    uint32_t c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+};
+
+struct winsize_abi {
+    uint16_t ws_row;
+    uint16_t ws_col;
+    uint16_t ws_xpixel;
+    uint16_t ws_ypixel;
+};
+
+struct pollfd_abi {
+    int32_t fd;
+    int16_t events;
+    int16_t revents;
 };
 
 struct timespec_abi {
@@ -383,6 +421,92 @@ static void test_cow_mprotect_isolation(void) {
     record("cow_mprotect_isolation", wp == pid && ((status >> 8) & 0xff) == 0 && intact);
 }
 
+static void test_tty_termios_winsize(void) {
+    struct kernel_termios_abi orig, raw, check;
+    long r1 = sys3(SYS_IOCTL, 0, 0x5401 /* TCGETS */, (long)&orig);
+    int default_canon = (r1 == 0 && (orig.c_lflag & 0x0002u) != 0);
+
+    raw = orig;
+    raw.c_iflag &= ~0x0100u; /* ~ICRNL */
+    raw.c_lflag &= ~(0x0002u | 0x0008u); /* ~(ICANON | ECHO) */
+    raw.c_cc[5] = 0; /* VTIME */
+    raw.c_cc[6] = 0; /* VMIN */
+    long r2 = sys3(SYS_IOCTL, 0, 0x5402 /* TCSETS */, (long)&raw);
+    long r3 = sys3(SYS_IOCTL, 0, 0x5401 /* TCGETS */, (long)&check);
+    uint8_t ch = 0;
+    long r_raw_empty = sys3(SYS_READ, 0, (long)&ch, 1);
+    long r_restore = sys3(SYS_IOCTL, 0, 0x5402 /* TCSETS */, (long)&orig);
+
+    struct winsize_abi ws = {0, 0, 0, 0}, ws2 = {40, 120, 0, 0}, ws_chk = {0, 0, 0, 0};
+    long w1 = sys3(SYS_IOCTL, 0, 0x5413 /* TIOCGWINSZ */, (long)&ws);
+    long w2 = sys3(SYS_IOCTL, 0, 0x5414 /* TIOCSWINSZ */, (long)&ws2);
+    long w3 = sys3(SYS_IOCTL, 0, 0x5413 /* TIOCGWINSZ */, (long)&ws_chk);
+    long w4 = sys3(SYS_IOCTL, 0, 0x5414 /* TIOCSWINSZ */, (long)&ws);
+
+    int fds[2] = {-1, -1};
+    long notty = 0;
+    if (sys2(SYS_PIPE2, (long)fds, 0) == 0) {
+        notty = sys3(SYS_IOCTL, fds[0], 0x5401, (long)&check);
+        sys1(SYS_CLOSE, fds[0]);
+        sys1(SYS_CLOSE, fds[1]);
+    }
+
+    int ok = default_canon && r2 == 0 && r3 == 0 && r_raw_empty == 0 && r_restore == 0 &&
+             (check.c_lflag & 0x0002u) == 0 && check.c_cc[6] == 0 &&
+             w1 == 0 && ws.ws_row == 24 && ws.ws_col == 80 &&
+             w2 == 0 && w3 == 0 && ws_chk.ws_row == 40 && ws_chk.ws_col == 120 && w4 == 0 &&
+             notty == -25;
+    record("tty_termios_winsize", ok);
+}
+
+static void test_ppoll_pipe_timeout_ready(void) {
+    int fds[2] = {-1, -1};
+    if (sys2(SYS_PIPE2, (long)fds, 0x800 /* O_NONBLOCK */) != 0) {
+        record("ppoll_pipe_timeout_ready", 0);
+        return;
+    }
+    uint8_t b[4] = {0};
+    long eagain = sys3(SYS_READ, fds[0], (long)b, 1);
+
+    struct pollfd_abi pfd = {fds[0], 0x0001 /* POLLIN */, 0};
+    struct timespec_abi t0 = {0, 0}, t1 = {0, 0};
+    struct timespec_abi wait15 = {0, 15000000};
+    sys2(SYS_CLOCK_GETTIME, 1, (long)&t0);
+    long rc_timeout = sys6(SYS_PPOLL, (long)&pfd, 1, (long)&wait15, 0, 8, 0);
+    sys2(SYS_CLOCK_GETTIME, 1, (long)&t1);
+    long dt_us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L;
+
+    long wn = sys3(SYS_WRITE, fds[1], (long)"hi", 2);
+    struct timespec_abi zero_ts = {0, 0};
+    long rc_ready = sys6(SYS_PPOLL, (long)&pfd, 1, (long)&zero_ts, 0, 8, 0);
+    int rev_ready = pfd.revents;
+    long rn = sys3(SYS_READ, fds[0], (long)b, 2);
+
+    sys1(SYS_CLOSE, fds[1]);
+    long rc_hup = sys6(SYS_PPOLL, (long)&pfd, 1, (long)&zero_ts, 0, 8, 0);
+    int rev_hup = pfd.revents;
+    sys1(SYS_CLOSE, fds[0]);
+
+    int ok = (eagain == -11) && (rc_timeout == 0) && (dt_us >= 10000) &&
+             (wn == 2) && (rc_ready == 1) && (rev_ready == 0x0001) &&
+             (rn == 2) && (b[0] == 'h' && b[1] == 'i') &&
+             (rc_hup == 1) && ((rev_hup & 0x0010 /* POLLHUP */) != 0);
+    record("ppoll_pipe_timeout_ready", ok);
+}
+
+static void test_ppoll_stdin_nonready(void) {
+    struct pollfd_abi pfds[3] = {
+        {0, 0x0001 /* POLLIN */, 0},
+        {1, 0x0004 /* POLLOUT */, 0},
+        {99, 0x0001 /* POLLIN */, 0},
+    };
+    struct timespec_abi zero_ts = {0, 0};
+    long rc = sys6(SYS_PPOLL, (long)pfds, 3, (long)&zero_ts, 0, 8, 0);
+    int ok = (rc == 2) && (pfds[0].revents == 0) && (pfds[1].revents == 0x0004) &&
+             (pfds[2].revents == 0x0020 /* POLLNVAL */);
+    record("ppoll_stdin_nonready", ok);
+}
+
 void _start(void) {
     test_getpid();
     test_clock_gettime();
@@ -394,6 +518,9 @@ void _start(void) {
     test_cow_nested_fork_3gen();
     test_cow_kernel_write_isolation();
     test_cow_mprotect_isolation();
+    test_tty_termios_winsize();
+    test_ppoll_pipe_timeout_ready();
+    test_ppoll_stdin_nonready();
     test_elf_reject("elf_reject_trunc", "/tmp/bad_trunc", -8);
     test_elf_reject("elf_reject_overflow", "/tmp/bad_overflow", -8);
     test_elf_reject("elf_reject_kernel_va", "/tmp/bad_kernel_va", -8);

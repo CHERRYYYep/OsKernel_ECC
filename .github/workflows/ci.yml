@@ -87,10 +87,10 @@ jobs:
               cases = [
                   ("missing_summary", "echo 'boot ok'; exit 0", 1),
                   ("zero_total", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=0 failed=0 total=0'; exit 0", 1),
-                  ("la_failed_rc0", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=15 failed=1 total=16'; exit 0", 1),
-                  ("kernel_panic", "echo 'Panicked at test.rs:1'; echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=16 failed=0 total=16'; exit 0", 1),
-                  ("suite_mismatch", "echo 'TEST_SUMMARY arch=loongarch64 suite=smoke passed=16 failed=0 total=16'; exit 0", 1),
-                  ("valid_pass", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=16 failed=0 total=16'; exit 0", 0),
+                  ("la_failed_rc0", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=18 failed=1 total=19'; exit 0", 1),
+                  ("kernel_panic", "echo 'Panicked at test.rs:1'; echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=19 failed=0 total=19'; exit 0", 1),
+                  ("suite_mismatch", "echo 'TEST_SUMMARY arch=loongarch64 suite=smoke passed=19 failed=0 total=19'; exit 0", 1),
+                  ("valid_pass", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=19 failed=0 total=19'; exit 0", 0),
               ]
               for name, body, expect in cases:
                   fake = os.path.join(tmp, f"fake_{name}.sh")
@@ -100,7 +100,7 @@ jobs:
                   res = subprocess.run(
                       ["python3", "scripts/run-qemu-tests.py",
                        "--arch", "loongarch64", "--kernel", dummy, "--img", dummy,
-                       "--suite", "minimal", "--min-total", "16", "--qemu", fake],
+                       "--suite", "minimal", "--min-total", "19", "--qemu", fake],
                       capture_output=True, text=True,
                   )
                   assert res.returncode == expect, f"{name}: got {res.returncode}, expected {expect}"

@@ -8,6 +8,17 @@ mod stdio;
 
 use crate::mm::UserBuffer;
 
+/// Linux `poll(2)` readable data ready bit.
+pub const POLLIN: i16 = 0x0001;
+/// Linux `poll(2)` writable without blocking bit.
+pub const POLLOUT: i16 = 0x0004;
+/// Linux `poll(2)` error condition bit.
+pub const POLLERR: i16 = 0x0008;
+/// Linux `poll(2)` hang-up / peer closed bit.
+pub const POLLHUP: i16 = 0x0010;
+/// Linux `poll(2)` invalid fd bit.
+pub const POLLNVAL: i16 = 0x0020;
+
 /// trait File for all file types
 pub trait File: Send + Sync {
     /// the file readable?
@@ -56,6 +67,19 @@ pub trait File: Send + Sync {
     fn truncate(&self, _len: usize) -> Option<()> {
         None
     }
+    /// Bitmask of currently ready Linux `poll(2)` events (`POLLIN`, `POLLOUT`,
+    /// `POLLERR`, `POLLHUP`). Regular files and always-ready pseudo-devices
+    /// default to reporting readable/writable immediately.
+    fn poll_events(&self) -> i16 {
+        let mut revents = 0i16;
+        if self.readable() {
+            revents |= POLLIN;
+        }
+        if self.writable() {
+            revents |= POLLOUT;
+        }
+        revents
+    }
 }
 
 /// The stat of a inode
@@ -99,4 +123,7 @@ pub use inode::{
     rename_path, reset_overlay, resolve_symlink_path, symlink_path, OSInode, OpenFlags,
 };
 pub use pipe::{make_pipe, Pipe};
-pub use stdio::{Stdin, Stdout};
+pub use stdio::{
+    tty_get_termios, tty_get_winsize, tty_poll_readable, tty_set_termios, tty_set_winsize,
+    KernelTermios, Stdin, Stdout, Winsize,
+};

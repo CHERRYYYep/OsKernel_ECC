@@ -1,11 +1,10 @@
-use super::File;
-use crate::arch::platform::{console_getchar, console_putchar};
+use super::{File, POLLIN, POLLOUT};
+use crate::arch::platform::console_putchar;
 use crate::config::PAGE_SIZE;
 use crate::drivers::BLOCK_DEVICE;
 use crate::fs::ext4;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
-use crate::task::suspend_current_and_run_next;
 use crate::task::{current_task, pid2process};
 use crate::timer::get_time_us;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -1338,27 +1337,7 @@ impl File for OSInode {
                 }
                 total
             }
-            InodeBackend::Console(_) => {
-                let mut total = 0usize;
-                for byte in buf.into_iter() {
-                    let ch = loop {
-                        let ch = console_getchar();
-                        if ch == 0 || ch == usize::MAX {
-                            suspend_current_and_run_next();
-                        } else {
-                            break ch as u8;
-                        }
-                    };
-                    unsafe {
-                        *byte = ch;
-                    }
-                    total += 1;
-                    if ch == b'\n' || ch == b'\r' {
-                        break;
-                    }
-                }
-                total
-            }
+            InodeBackend::Console(_) => super::stdio::tty_read_user(buf),
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut total = 0usize;
@@ -1654,5 +1633,25 @@ impl File for OSInode {
             inner.offset = len;
         }
         Some(())
+    }
+
+    fn poll_events(&self) -> i16 {
+        let is_console = matches!(self.inner.exclusive_access().backend, InodeBackend::Console(_));
+        if is_console {
+            let mut revents = POLLOUT;
+            if super::stdio::tty_poll_readable() {
+                revents |= POLLIN;
+            }
+            revents
+        } else {
+            let mut revents = 0i16;
+            if self.readable() {
+                revents |= POLLIN;
+            }
+            if self.writable() {
+                revents |= POLLOUT;
+            }
+            revents
+        }
     }
 }

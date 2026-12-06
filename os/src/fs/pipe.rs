@@ -1,4 +1,4 @@
-use super::File;
+use super::{File, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
 use alloc::sync::{Arc, Weak};
@@ -204,5 +204,25 @@ impl File for Pipe {
                 }
             }
         }
+    }
+    fn poll_events(&self) -> i16 {
+        let ring = self.buffer.exclusive_access();
+        let mut revents = 0i16;
+        if self.readable {
+            if ring.available_read() > 0 {
+                revents |= POLLIN;
+            }
+            if ring.all_write_ends_closed() {
+                revents |= POLLHUP | POLLIN;
+            }
+        }
+        if self.writable {
+            if ring.all_read_ends_closed() {
+                revents |= POLLERR;
+            } else if ring.available_write() > 0 {
+                revents |= POLLOUT;
+            }
+        }
+        revents
     }
 }

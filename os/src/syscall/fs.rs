@@ -1,7 +1,9 @@
 use crate::fs::{
     chmod_path, chown_path, create_metadata, dirent_type, file_metadata, is_busybox_applet_path,
-    link_path, make_pipe, mkdir_p, open_file, readlink_path, remove_path,
-    rename_path, resolve_symlink_path, symlink_path, File, OpenFlags, StatMode,
+    link_path, make_pipe, mkdir_p, open_file, readlink_path, remove_path, rename_path,
+    resolve_symlink_path, symlink_path, tty_get_termios, tty_get_winsize, tty_set_termios,
+    tty_set_winsize, File, KernelTermios, OpenFlags, StatMode, Winsize, POLLERR, POLLHUP, POLLIN,
+    POLLNVAL, POLLOUT,
 };
 use crate::fs::ext4;
 use crate::mm::{
@@ -9,7 +11,9 @@ use crate::mm::{
     translated_str, translated_writable_byte_buffer, PageTable, UserBuffer, VirtAddr,
 };
 use crate::sync::UPSafeCell;
-use crate::task::{current_process, current_task, current_user_token, MAX_FD};
+use crate::task::{
+    current_process, current_task, current_user_token, suspend_current_and_run_next, MAX_FD,
+};
 use crate::timer::get_time_us;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -54,7 +58,9 @@ const F_DUPFD_CLOEXEC: usize = 1030;
 const SEEK_SET: i16 = 0;
 const SEEK_CUR: i16 = 1;
 const SEEK_END: i16 = 2;
+const EINTR: isize = -4;
 const EBADF: isize = -9;
+const EAGAIN: isize = -11;
 const EACCES: isize = -13;
 const EEXIST: isize = -17;
 const EFAULT: isize = -14;
@@ -88,6 +94,7 @@ const TIOCSCTTY: usize = 0x540E;
 const TIOCGPGRP: usize = 0x540F;
 const TIOCSPGRP: usize = 0x5410;
 const TIOCGWINSZ: usize = 0x5413;
+const TIOCSWINSZ: usize = 0x5414;
 const RTC_RD_TIME: usize = 0x8024_7009;
 const LOOP_SET_FD: usize = 0x4C00;
 const LOOP_CLR_FD: usize = 0x4C01;
@@ -890,11 +897,15 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
     }
     if let Some(file) = &inner.fd_table[fd] {
         let file = file.clone();
+        let nonblock = (inner.fd_flags.get(fd).copied().unwrap_or(0) & LINUX_O_NONBLOCK) != 0;
         if !file.readable() {
             return -1;
         }
         // release current task TCB manually to avoid multi-borrow
         drop(inner);
+        if nonblock && (file.poll_events() & (POLLIN | POLLHUP | POLLERR)) == 0 {
+            return EAGAIN;
+        }
         trace!("kernel: sys_read .. file.read");
         file.read(UserBuffer::new(translated_writable_byte_buffer(
             token,
@@ -1115,36 +1126,140 @@ pub fn sys_readlinkat(_dirfd: usize, path: *const u8, buf: *mut u8, bufsiz: usiz
     n as isize
 }
 
-/// ppoll syscall.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollTimeSpec {
+    tv_sec: isize,
+    tv_nsec: isize,
+}
+
+/// ppoll syscall with real fd readiness (`File::poll_events`), timeout
+/// handling, temporary signal mask swap, and `-EINTR` signal interruption.
 pub fn sys_ppoll(
     fds: *mut u8,
     nfds: usize,
-    _timeout: usize,
-    _sigmask: usize,
-    _sigsetsize: usize,
+    timeout: usize,
+    sigmask: usize,
+    sigsetsize: usize,
 ) -> isize {
-    if nfds == 0 {
-        return 0;
-    }
-    if fds.is_null() {
-        return -1;
+    const UNBLOCKABLE_MASK: usize = (1usize << (9 - 1)) | (1usize << (19 - 1));
+    if nfds > MAX_FD * 4 {
+        return EINVAL;
     }
     let token = current_user_token();
-    let mut ready = 0isize;
-    for idx in 0..nfds {
-        let pollfd =
-            translated_refmut(
+    if nfds > 0 {
+        let Some(total_bytes) = nfds.checked_mul(core::mem::size_of::<PollFd>()) else {
+            return EINVAL;
+        };
+        let valid = check_user_range(token, fds as usize, total_bytes, true);
+        if valid != 0 {
+            return valid;
+        }
+    }
+    let deadline_us = if timeout != 0 {
+        let valid = check_user_range(token, timeout, core::mem::size_of::<PollTimeSpec>(), false);
+        if valid != 0 {
+            return valid;
+        }
+        let ts = *translated_ref(token, timeout as *const PollTimeSpec);
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+            return EINVAL;
+        }
+        let dur_us = (ts.tv_sec as usize)
+            .saturating_mul(1_000_000)
+            .saturating_add((ts.tv_nsec as usize) / 1_000);
+        Some(get_time_us().saturating_add(dur_us))
+    } else {
+        None
+    };
+
+    let saved_sigmask = if sigmask != 0 {
+        if sigsetsize != core::mem::size_of::<usize>() {
+            return EINVAL;
+        }
+        let valid = check_user_range(token, sigmask, core::mem::size_of::<usize>(), false);
+        if valid != 0 {
+            return valid;
+        }
+        let new_mask = *translated_ref(token, sigmask as *const usize) & !UNBLOCKABLE_MASK;
+        let process = current_process();
+        let mut inner = process.inner_exclusive_access();
+        let old_mask = inner.sigmask;
+        inner.sigmask = new_mask;
+        Some(old_mask)
+    } else {
+        None
+    };
+
+    let result = loop {
+        let mut ready = 0isize;
+        let mut poll_entries: Vec<(i32, i16)> = Vec::with_capacity(nfds);
+        for idx in 0..nfds {
+            let pfd = translated_ref(
+                token,
+                unsafe { fds.add(idx * core::mem::size_of::<PollFd>()) } as *const PollFd,
+            );
+            poll_entries.push((pfd.fd, pfd.events));
+        }
+
+        let files: Vec<Option<Arc<dyn File + Send + Sync>>> = {
+            let process = current_process();
+            let inner = process.inner_exclusive_access();
+            poll_entries
+                .iter()
+                .map(|&(fd, _)| {
+                    if fd < 0 {
+                        None
+                    } else {
+                        inner.fd_table.get(fd as usize).and_then(|opt| opt.clone())
+                    }
+                })
+                .collect()
+        };
+
+        for (idx, (&(fd, events), file_opt)) in poll_entries.iter().zip(files.iter()).enumerate() {
+            let revents = if fd < 0 {
+                0
+            } else if let Some(file) = file_opt {
+                let avail = file.poll_events();
+                (avail & (events & (POLLIN | POLLOUT))) | (avail & (POLLERR | POLLHUP))
+            } else {
+                POLLNVAL
+            };
+            let pfd = translated_refmut(
                 token,
                 unsafe { fds.add(idx * core::mem::size_of::<PollFd>()) } as *mut PollFd,
             );
-        if pollfd.fd < 0 {
-            pollfd.revents = 0;
-            continue;
+            pfd.revents = revents;
+            if revents != 0 {
+                ready += 1;
+            }
         }
-        pollfd.revents = pollfd.events;
-        ready += 1;
+
+        if ready > 0 {
+            break ready;
+        }
+        let interrupted = {
+            let process = current_process();
+            let inner = process.inner_exclusive_access();
+            let pending = inner.signals.bits() as usize;
+            (pending & !inner.sigmask) != 0
+        };
+        if interrupted {
+            break EINTR;
+        }
+        if let Some(dl) = deadline_us {
+            if get_time_us() >= dl {
+                break 0;
+            }
+        }
+        suspend_current_and_run_next();
+    };
+
+    if let Some(old_mask) = saved_sigmask {
+        current_process().inner_exclusive_access().sigmask = old_mask;
     }
-    ready
+    result
 }
 /// close syscall
 pub fn sys_close(fd: usize) -> isize {
@@ -1170,14 +1285,18 @@ pub fn sys_close(fd: usize) -> isize {
     remove_owned_file_locks(path.as_str(), owner);
     0
 }
-/// pipe syscall
-pub fn sys_pipe(pipe: *mut u32) -> isize {
+/// pipe2 syscall
+pub fn sys_pipe(pipe: *mut u32, flags: u32) -> isize {
     trace!(
         "kernel:pid[{}] sys_pipe",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
     if pipe.is_null() {
-        return -1;
+        return EFAULT;
+    }
+    let allowed = LINUX_O_NONBLOCK | LINUX_O_CLOEXEC;
+    if (flags & !allowed) != 0 {
+        return EINVAL;
     }
     let process = current_process();
     let token = current_user_token();
@@ -1189,7 +1308,7 @@ pub fn sys_pipe(pipe: *mut u32) -> isize {
     while inner.fd_flags.len() <= read_fd {
         inner.fd_flags.push(0);
     }
-    inner.fd_flags[read_fd] = 0;
+    inner.fd_flags[read_fd] = flags & allowed;
     inner.fd_table[read_fd] = Some(pipe_read);
     let Some(write_fd) = inner.alloc_fd() else {
         inner.fd_table[read_fd] = None;
@@ -1199,7 +1318,7 @@ pub fn sys_pipe(pipe: *mut u32) -> isize {
     while inner.fd_flags.len() <= write_fd {
         inner.fd_flags.push(0);
     }
-    inner.fd_flags[write_fd] = LINUX_O_WRONLY;
+    inner.fd_flags[write_fd] = LINUX_O_WRONLY | (flags & allowed);
     inner.fd_table[write_fd] = Some(pipe_write);
     drop(inner);
     *translated_refmut(token, pipe) = read_fd as u32;
@@ -1595,11 +1714,34 @@ fn zero_user_bytes(token: usize, arg: usize, len: usize) -> isize {
     0
 }
 
-fn write_user_u32(token: usize, arg: usize, value: u32) -> isize {
-    if arg == 0 {
-        return EFAULT;
+fn read_user_exact<const N: usize>(token: usize, arg: usize) -> Result<[u8; N], isize> {
+    let valid = check_user_range(token, arg, N, false);
+    if valid != 0 {
+        return Err(valid);
     }
-    let raw = value.to_ne_bytes();
+    let user_buf = translated_byte_buffer(token, arg as *const u8, N);
+    let mut out = [0u8; N];
+    let mut pos = 0usize;
+    for slice in user_buf {
+        let n = (N - pos).min(slice.len());
+        out[pos..pos + n].copy_from_slice(&slice[..n]);
+        pos += n;
+        if pos == N {
+            break;
+        }
+    }
+    if pos == N {
+        Ok(out)
+    } else {
+        Err(EFAULT)
+    }
+}
+
+fn write_user_exact(token: usize, arg: usize, raw: &[u8]) -> isize {
+    let valid = check_user_range(token, arg, raw.len(), true);
+    if valid != 0 {
+        return valid;
+    }
     let user_buf = translated_writable_byte_buffer(token, arg as *mut u8, raw.len());
     let mut pos = 0usize;
     for slice in user_buf {
@@ -1615,6 +1757,14 @@ fn write_user_u32(token: usize, arg: usize, value: u32) -> isize {
     } else {
         EFAULT
     }
+}
+
+fn write_user_u32(token: usize, arg: usize, value: u32) -> isize {
+    if arg == 0 {
+        return EFAULT;
+    }
+    let raw = value.to_ne_bytes();
+    write_user_exact(token, arg, &raw)
 }
 
 fn loop_index_from_path(path: Option<&String>) -> Option<usize> {
@@ -1640,12 +1790,45 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
     match request {
         TCGETS => {
             if path.as_deref().map(is_tty_path).unwrap_or(false) {
-                zero_user_bytes(token, arg, KERNEL_TERMIOS_SIZE)
+                let termios = tty_get_termios();
+                let mut raw = [0u8; KERNEL_TERMIOS_SIZE];
+                // SAFETY: `KernelTermios` is `#[repr(C)]` with exact size 36 bytes
+                // and contains only primitive integer fields (no padding).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (&termios as *const KernelTermios).cast::<u8>(),
+                        raw.as_mut_ptr(),
+                        KERNEL_TERMIOS_SIZE,
+                    );
+                }
+                write_user_exact(token, arg, &raw)
             } else {
                 ENOTTY
             }
         }
-        TCSETS | TCSETSW | TCSETSF | TIOCSCTTY | TIOCSPGRP => {
+        TCSETS | TCSETSW | TCSETSF => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                let raw = match read_user_exact::<KERNEL_TERMIOS_SIZE>(token, arg) {
+                    Ok(raw) => raw,
+                    Err(err) => return err,
+                };
+                let mut termios = KernelTermios::default();
+                // SAFETY: `KernelTermios` is `#[repr(C)]` with exact size 36 bytes
+                // and all bit patterns are valid.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        (&mut termios as *mut KernelTermios).cast::<u8>(),
+                        KERNEL_TERMIOS_SIZE,
+                    );
+                }
+                tty_set_termios(termios, request == TCSETSF);
+                0
+            } else {
+                ENOTTY
+            }
+        }
+        TIOCSCTTY | TIOCSPGRP => {
             if path.as_deref().map(is_tty_path).unwrap_or(false) {
                 0
             } else {
@@ -1661,7 +1844,38 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
         }
         TIOCGWINSZ => {
             if path.as_deref().map(is_tty_path).unwrap_or(false) {
-                zero_user_bytes(token, arg, 8)
+                let ws = tty_get_winsize();
+                let mut raw = [0u8; core::mem::size_of::<Winsize>()];
+                // SAFETY: `Winsize` is `#[repr(C)]` with four `u16` fields (8 bytes).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (&ws as *const Winsize).cast::<u8>(),
+                        raw.as_mut_ptr(),
+                        raw.len(),
+                    );
+                }
+                write_user_exact(token, arg, &raw)
+            } else {
+                ENOTTY
+            }
+        }
+        TIOCSWINSZ => {
+            if path.as_deref().map(is_tty_path).unwrap_or(false) {
+                let raw = match read_user_exact::<8>(token, arg) {
+                    Ok(raw) => raw,
+                    Err(err) => return err,
+                };
+                let mut ws = Winsize::default();
+                // SAFETY: `Winsize` is `#[repr(C)]` with exact size 8 bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        (&mut ws as *mut Winsize).cast::<u8>(),
+                        raw.len(),
+                    );
+                }
+                tty_set_winsize(ws);
+                0
             } else {
                 ENOTTY
             }
