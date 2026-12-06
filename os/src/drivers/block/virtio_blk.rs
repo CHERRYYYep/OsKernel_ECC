@@ -1,9 +1,10 @@
 use super::BlockDevice;
 use crate::mm::{
-    frame_alloc, frame_dealloc, kernel_token, FrameTracker, PageTable, PhysAddr, PhysPageNum,
-    StepByOne, VirtAddr,
+    frame_alloc_contiguous, kernel_token, FrameTracker, PageTable, PhysAddr, PhysPageNum,
+    VirtAddr,
 };
 use crate::sync::UPSafeCell;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use lazy_static::*;
 use virtio_drivers::{Error as VirtIOError, Hal, VirtIOBlk, VirtIOHeader};
@@ -12,8 +13,9 @@ use virtio_drivers::{Error as VirtIOError, Hal, VirtIOBlk, VirtIOHeader};
 pub struct VirtIOBlock(UPSafeCell<VirtIOBlk<'static, VirtioHal>>);
 
 lazy_static! {
-    /// The global io data queue for virtio_blk device
-    static ref QUEUE_FRAMES: UPSafeCell<Vec<FrameTracker>> = unsafe { UPSafeCell::new(Vec::new()) };
+    /// The global DMA frame pool backing VirtIO queues and device framebuffers.
+    static ref QUEUE_FRAMES: UPSafeCell<Vec<Arc<FrameTracker>>> =
+        unsafe { UPSafeCell::new(Vec::new()) };
     static ref READ_BOUNCE_BUFFER: UPSafeCell<AlignedBlock> =
         unsafe { UPSafeCell::new(AlignedBlock([0; BLOCK_SIZE])) };
     static ref WRITE_BOUNCE_BUFFER: UPSafeCell<AlignedBlock> =
@@ -84,31 +86,45 @@ impl VirtIOBlock {
     }
 }
 
+/// Shared VirtIO HAL implementation for RISC-V MMIO drivers.
 pub struct VirtioHal;
 
+/// Look up the reference-counted physical frames backing a contiguous DMA range.
+pub fn dma_frames_for_range(base_pa: usize, page_count: usize) -> Option<Vec<Arc<FrameTracker>>> {
+    if page_count == 0 || (base_pa & (crate::config::PAGE_SIZE - 1)) != 0 {
+        return None;
+    }
+    let start_ppn = PhysAddr::from(base_pa).floor().0;
+    let pool = QUEUE_FRAMES.exclusive_access();
+    let mut out = Vec::with_capacity(page_count);
+    for idx in 0..page_count {
+        let target = PhysPageNum(start_ppn.checked_add(idx)?);
+        let frame = pool.iter().find(|frame| frame.ppn == target)?;
+        out.push(Arc::clone(frame));
+    }
+    Some(out)
+}
+
 impl Hal for VirtioHal {
-    /// allocate memory for virtio_blk device's io data queue
+    /// Allocate physically contiguous DMA pages for VirtIO queues or buffers.
     fn dma_alloc(pages: usize) -> usize {
-        let mut ppn_base = PhysPageNum(0);
-        for i in 0..pages {
-            let frame = frame_alloc().unwrap();
-            if i == 0 {
-                ppn_base = frame.ppn;
-            }
-            assert_eq!(frame.ppn.0, ppn_base.0 + i);
-            QUEUE_FRAMES.exclusive_access().push(frame);
+        let frames = frame_alloc_contiguous(pages).expect("VirtioHal::dma_alloc out of memory");
+        let ppn_base = frames[0].ppn;
+        let mut pool = QUEUE_FRAMES.exclusive_access();
+        for frame in frames {
+            pool.push(Arc::new(frame));
         }
         let pa: PhysAddr = ppn_base.into();
         pa.0
     }
-    /// free memory for virtio_blk device's io data queue
+    /// Release DMA pages previously allocated by [`VirtioHal::dma_alloc`].
     fn dma_dealloc(pa: usize, pages: usize) -> i32 {
-        let pa = PhysAddr::from(pa);
-        let mut ppn_base: PhysPageNum = pa.into();
-        for _ in 0..pages {
-            frame_dealloc(ppn_base);
-            ppn_base.step();
-        }
+        let start_ppn = PhysAddr::from(pa).floor().0;
+        let Some(end_ppn) = start_ppn.checked_add(pages) else {
+            return -1;
+        };
+        let mut pool = QUEUE_FRAMES.exclusive_access();
+        pool.retain(|frame| frame.ppn.0 < start_ppn || frame.ppn.0 >= end_ppn);
         0
     }
     /// translate physical address to virtual address for virtio_blk device

@@ -52,6 +52,9 @@ SELFTEST_LOG_RV ?= /tmp/osk-ecc-selftest-rv.log
 SELFTEST_LOG_LA ?= /tmp/osk-ecc-selftest-la.log
 DEMO_IMG_RV ?= /tmp/osk-ecc-demo-rv.img
 DEMO_IMG_LA ?= /tmp/osk-ecc-demo-la.img
+QEMU_DISPLAY ?= gtk
+GUI_XRES ?= 800
+GUI_YRES ?= 600
 RUN_QEMU_TESTS := $(ROOT_DIR)scripts/run-qemu-tests.py
 MK_MINIMAL_ROOTFS := $(ROOT_DIR)scripts/mk-minimal-rootfs.sh
 MK_DEMO_ROOTFS := $(ROOT_DIR)scripts/mk-demo-rootfs.sh
@@ -67,7 +70,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la demo-rv demo-la demo-img-rv demo-img-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la demo-rv demo-la demo-gui-rv demo-gui-la demo-img-rv demo-img-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -219,6 +222,83 @@ demo-la: demo-img-la
 		-smp 1 \
 		-drive file=$(DEMO_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
 		-device virtio-blk-pci,drive=la0 \
+		-no-reboot
+
+demo-gui-rv: demo-img-rv
+	@echo Platform: qemu-demo-gui-rv \(OSKERNEL_STRICT_ROOTFS=1, $(GUI_XRES)x$(GUI_YRES), display=$(QEMU_DISPLAY)\)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@QEMU_BIN='$(QEMU_RISCV)'; \
+	if ! "$$QEMU_BIN" -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+		if [ -x /usr/bin/qemu-system-riscv64 ] && /usr/bin/qemu-system-riscv64 -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+			echo "[demo-gui] '$$QEMU_BIN' lacks display '$(QEMU_DISPLAY)'; falling back to /usr/bin/qemu-system-riscv64"; \
+			QEMU_BIN=/usr/bin/qemu-system-riscv64; \
+		else \
+			echo "[demo-gui] error: '$$QEMU_BIN' does not support -display '$(QEMU_DISPLAY)'." >&2; \
+			echo "[demo-gui] available backends:" >&2; \
+			"$$QEMU_BIN" -display help >&2 || true; \
+			exit 1; \
+		fi; \
+	fi; \
+	exec "$$QEMU_BIN" \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_RV) \
+		-m 256M \
+		-display $(QEMU_DISPLAY) \
+		-serial stdio \
+		-monitor none \
+		-smp 1 \
+		-bios default \
+		-drive file=$(DEMO_IMG_RV),if=none,format=raw,readonly=on,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+		-device virtio-gpu-device,bus=virtio-mmio-bus.2,xres=$(GUI_XRES),yres=$(GUI_YRES) \
+		-no-reboot \
+		-rtc base=utc
+
+demo-gui-la: demo-img-la
+	@echo Platform: qemu-demo-gui-la \(OSKERNEL_STRICT_ROOTFS=1, $(GUI_XRES)x$(GUI_YRES), display=$(QEMU_DISPLAY)\)
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@QEMU_BIN='$(QEMU_LA)'; \
+	if ! "$$QEMU_BIN" -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+		if [ -x /usr/bin/qemu-system-loongarch64 ] && /usr/bin/qemu-system-loongarch64 -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+			echo "[demo-gui] '$$QEMU_BIN' lacks display '$(QEMU_DISPLAY)'; falling back to /usr/bin/qemu-system-loongarch64"; \
+			QEMU_BIN=/usr/bin/qemu-system-loongarch64; \
+		else \
+			echo "[demo-gui] error: '$$QEMU_BIN' does not support -display '$(QEMU_DISPLAY)'." >&2; \
+			echo "[demo-gui] available backends:" >&2; \
+			"$$QEMU_BIN" -display help >&2 || true; \
+			exit 1; \
+		fi; \
+	fi; \
+	exec "$$QEMU_BIN" \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_LA) \
+		-m $(MEM) \
+		-display $(QEMU_DISPLAY) \
+		-serial stdio \
+		-smp 1 \
+		-drive file=$(DEMO_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-device virtio-gpu-pci,xres=$(GUI_XRES),yres=$(GUI_YRES) \
 		-no-reboot
 
 selftest: selftest-rv selftest-la

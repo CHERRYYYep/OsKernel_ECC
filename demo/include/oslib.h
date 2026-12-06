@@ -59,10 +59,12 @@ enum {
     OS_SYS_CLOSE = 57,
     OS_SYS_PIPE2 = 59,
     OS_SYS_GETDENTS64 = 61,
+    OS_SYS_LSEEK = 62,
     OS_SYS_READ = 63,
     OS_SYS_WRITE = 64,
     OS_SYS_PPOLL = 73,
     OS_SYS_READLINKAT = 78,
+    OS_SYS_FSYNC = 82,
     OS_SYS_EXIT_GROUP = 94,
     OS_SYS_CLOCK_GETTIME = 113,
     OS_SYS_SCHED_YIELD = 124,
@@ -77,13 +79,26 @@ enum {
 
 #define OS_AT_FDCWD (-100)
 #define OS_O_RDONLY 0
+#define OS_O_WRONLY 1
+#define OS_O_RDWR 2
 #define OS_O_NONBLOCK 0x800
 #define OS_O_DIRECTORY 0x10000
+
+#define OS_PROT_READ 0x1
+#define OS_PROT_WRITE 0x2
+#define OS_MAP_SHARED 0x01
+#define OS_MAP_PRIVATE 0x02
+#define OS_MAP_ANONYMOUS 0x20
 
 #define OS_TCGETS 0x5401
 #define OS_TCSETS 0x5402
 #define OS_TCSETSF 0x5404
 #define OS_TIOCGWINSZ 0x5413
+
+#define OS_FBIOGET_VSCREENINFO 0x4600
+#define OS_FBIOPUT_VSCREENINFO 0x4601
+#define OS_FBIOGET_FSCREENINFO 0x4602
+#define OS_FBIOPAN_DISPLAY 0x4606
 
 #define OS_ICRNL 0x0100u
 #define OS_ISIG 0x0001u
@@ -140,6 +155,62 @@ struct os_dirent64 {
     uint16_t d_reclen;
     uint8_t d_type;
     char d_name[];
+};
+
+struct os_fb_bitfield {
+    uint32_t offset;
+    uint32_t length;
+    uint32_t msb_right;
+};
+
+struct os_fb_fix_screeninfo {
+    char id[16];
+    unsigned long smem_start;
+    uint32_t smem_len;
+    uint32_t type;
+    uint32_t type_aux;
+    uint32_t visual;
+    uint16_t xpanstep;
+    uint16_t ypanstep;
+    uint16_t ywrapstep;
+    uint32_t line_length;
+    unsigned long mmio_start;
+    uint32_t mmio_len;
+    uint32_t accel;
+    uint16_t capabilities;
+    uint16_t reserved[2];
+};
+
+struct os_fb_var_screeninfo {
+    uint32_t xres;
+    uint32_t yres;
+    uint32_t xres_virtual;
+    uint32_t yres_virtual;
+    uint32_t xoffset;
+    uint32_t yoffset;
+    uint32_t bits_per_pixel;
+    uint32_t grayscale;
+    struct os_fb_bitfield red;
+    struct os_fb_bitfield green;
+    struct os_fb_bitfield blue;
+    struct os_fb_bitfield transp;
+    uint32_t nonstd;
+    uint32_t activate;
+    uint32_t height;
+    uint32_t width;
+    uint32_t accel_flags;
+    uint32_t pixclock;
+    uint32_t left_margin;
+    uint32_t right_margin;
+    uint32_t upper_margin;
+    uint32_t lower_margin;
+    uint32_t hsync_len;
+    uint32_t vsync_len;
+    uint32_t sync;
+    uint32_t vmode;
+    uint32_t rotate;
+    uint32_t colorspace;
+    uint32_t reserved[4];
 };
 
 /* Freestanding memory/string primitives (required by clang/gcc -nostdlib). */
@@ -203,6 +274,18 @@ static inline long os_openat(int dirfd, const char *path, int flags, int mode) {
 }
 static inline long os_close(int fd) {
     return os_sys1(OS_SYS_CLOSE, fd);
+}
+static inline long os_lseek(int fd, long offset, int whence) {
+    return os_sys3(OS_SYS_LSEEK, fd, offset, whence);
+}
+static inline long os_fsync(int fd) {
+    return os_sys1(OS_SYS_FSYNC, fd);
+}
+static inline long os_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    return os_sys6(OS_SYS_MMAP, (long)addr, (long)len, prot, flags, fd, off);
+}
+static inline long os_munmap(void *addr, size_t len) {
+    return os_sys2(OS_SYS_MUNMAP, (long)addr, (long)len);
 }
 static inline long os_getdents64(int fd, void *buf, size_t len) {
     return os_sys3(OS_SYS_GETDENTS64, fd, (long)buf, (long)len);

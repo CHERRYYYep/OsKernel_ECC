@@ -1,7 +1,7 @@
 use super::{File, POLLIN, POLLOUT};
 use crate::arch::platform::console_putchar;
 use crate::config::PAGE_SIZE;
-use crate::drivers::BLOCK_DEVICE;
+use crate::drivers::{gpu_device, GpuDevice, BLOCK_DEVICE};
 use crate::fs::ext4;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -54,6 +54,7 @@ enum InodeBackend {
     DevNull,
     DevZero,
     Console(String),
+    Framebuffer(Arc<dyn GpuDevice>),
     LoopControl,
     LoopDevice(usize),
     Dir(String),
@@ -934,6 +935,11 @@ impl OSInode {
         Self::new_with_backend(true, true, InodeBackend::Console(path))
     }
 
+    /// Create a `/dev/fb0` linear framebuffer character device inode.
+    pub fn new_framebuffer(gpu: Arc<dyn GpuDevice>, readable: bool, writable: bool) -> Self {
+        Self::new_with_backend(readable, writable, InodeBackend::Framebuffer(gpu))
+    }
+
     /// Create a /dev/loop-control-like inode.
     pub fn new_loop_control() -> Self {
         Self::new_with_backend(true, true, InodeBackend::LoopControl)
@@ -967,6 +973,7 @@ impl OSInode {
             InodeBackend::DevNull
             | InodeBackend::DevZero
             | InodeBackend::Console(_)
+            | InodeBackend::Framebuffer(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
@@ -1129,6 +1136,9 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
 
     if name == "/dev/tty" || name == "/dev/console" {
         return Some(Arc::new(OSInode::new_console(name)));
+    }
+    if name == "/dev/fb0" {
+        return gpu_device().map(|gpu| Arc::new(OSInode::new_framebuffer(gpu, readable, writable)));
     }
     if matches!(name.as_str(), "/dev/null" | "/dev/misc/rtc") {
         return Some(Arc::new(OSInode::new_dev_null()));
@@ -1338,6 +1348,18 @@ impl File for OSInode {
                 total
             }
             InodeBackend::Console(_) => super::stdio::tty_read_user(buf),
+            InodeBackend::Framebuffer(gpu) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter_mut() {
+                    let n = gpu.read_at(offset, slice);
+                    if n == 0 {
+                        break;
+                    }
+                    offset += n;
+                    total += n;
+                }
+                total
+            }
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut total = 0usize;
@@ -1407,6 +1429,21 @@ impl File for OSInode {
                 }
                 total
             }
+            InodeBackend::Framebuffer(gpu) => {
+                let mut total = 0usize;
+                for slice in buf.buffers.iter() {
+                    let n = gpu.write_at(offset, slice);
+                    if n == 0 {
+                        break;
+                    }
+                    offset += n;
+                    total += n;
+                }
+                if total > 0 {
+                    let _ = gpu.flush();
+                }
+                total
+            }
             InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => 0,
         };
         inner.offset = offset;
@@ -1437,6 +1474,9 @@ impl File for OSInode {
         for entry in mem_dir_entries(path.as_str()) {
             out.insert(entry);
         }
+        if path == "/dev" && gpu_device().is_some() {
+            out.insert(String::from("fb0"));
+        }
         Some(out.into_iter().collect())
     }
 
@@ -1465,6 +1505,7 @@ impl File for OSInode {
             InodeBackend::DevNull => Some(String::from("/dev/null")),
             InodeBackend::DevZero => Some(String::from("/dev/zero")),
             InodeBackend::Console(path) => Some(path.clone()),
+            InodeBackend::Framebuffer(_) => Some(String::from("/dev/fb0")),
             InodeBackend::LoopControl => Some(String::from("/dev/loop-control")),
             InodeBackend::LoopDevice(index) => Some(format!("/dev/loop{}", index)),
             _ => None,
@@ -1489,6 +1530,7 @@ impl File for OSInode {
             | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => 0,
+            InodeBackend::Framebuffer(gpu) => gpu.framebuffer_len(),
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut offset = 0usize;
@@ -1517,6 +1559,7 @@ impl File for OSInode {
             InodeBackend::DevNull
             | InodeBackend::DevZero
             | InodeBackend::Console(_)
+            | InodeBackend::Framebuffer(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => Vec::new(),
             InodeBackend::Dir(_) => Vec::new(),
@@ -1561,6 +1604,7 @@ impl File for OSInode {
             | InodeBackend::Console(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => 0,
+            InodeBackend::Framebuffer(gpu) => gpu.framebuffer_len(),
             InodeBackend::Dir(_) => 0,
             InodeBackend::EasyFs(inode) => {
                 let mut offset = 0usize;
@@ -1623,6 +1667,7 @@ impl File for OSInode {
             InodeBackend::DevNull
             | InodeBackend::DevZero
             | InodeBackend::Console(_)
+            | InodeBackend::Framebuffer(_)
             | InodeBackend::LoopControl
             | InodeBackend::LoopDevice(_) => {}
             InodeBackend::TimensOffsets | InodeBackend::Ext4File { .. } | InodeBackend::Dir(_) => {
@@ -1653,5 +1698,39 @@ impl File for OSInode {
             }
             revents
         }
+    }
+
+    fn mmap_frames(
+        &self,
+        offset: usize,
+        page_count: usize,
+    ) -> Option<Vec<Arc<crate::mm::FrameTracker>>> {
+        let inner = self.inner.exclusive_access();
+        let InodeBackend::Framebuffer(gpu) = &inner.backend else {
+            return None;
+        };
+        if page_count == 0 || (offset & (crate::config::PAGE_SIZE - 1)) != 0 {
+            return None;
+        }
+        let start_page = offset / crate::config::PAGE_SIZE;
+        let end_page = start_page.checked_add(page_count)?;
+        let frames = gpu.framebuffer_frames();
+        if end_page > frames.len() {
+            return None;
+        }
+        Some(frames[start_page..end_page].to_vec())
+    }
+
+    fn sync(&self) -> isize {
+        let inner = self.inner.exclusive_access();
+        if let InodeBackend::Framebuffer(gpu) = &inner.backend {
+            let gpu = Arc::clone(gpu);
+            drop(inner);
+            return match gpu.flush() {
+                Ok(()) => 0,
+                Err(err) => err,
+            };
+        }
+        0
     }
 }

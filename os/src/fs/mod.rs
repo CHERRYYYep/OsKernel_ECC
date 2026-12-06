@@ -2,6 +2,7 @@
 
 /// Read-only ext4 helpers for judge disk.
 pub mod ext4;
+mod fb;
 mod inode;
 mod pipe;
 mod stdio;
@@ -80,6 +81,18 @@ pub trait File: Send + Sync {
         }
         revents
     }
+    /// Direct physical frames backing a `MAP_SHARED` device mapping (e.g. `/dev/fb0`).
+    fn mmap_frames(
+        &self,
+        _offset: usize,
+        _page_count: usize,
+    ) -> Option<alloc::vec::Vec<alloc::sync::Arc<crate::mm::FrameTracker>>> {
+        None
+    }
+    /// Synchronize/flush file or device state (`fsync` / `fdatasync`).
+    fn sync(&self) -> isize {
+        0
+    }
 }
 
 /// The stat of a inode
@@ -117,6 +130,10 @@ bitflags! {
     }
 }
 
+pub use fb::{
+    fb_fix_screeninfo, fb_var_screeninfo, FbBitfield, FbFixScreenInfo, FbVarScreenInfo,
+    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY, FBIOPUT_VSCREENINFO,
+};
 pub use inode::{
     chmod_path, chown_path, create_metadata, dirent_type, file_metadata, is_busybox_applet_path,
     link_path, list_apps, list_root_entries, mkdir_p, open_file, readlink_path, remove_path,

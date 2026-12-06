@@ -1,9 +1,11 @@
+use crate::drivers::gpu_device;
 use crate::fs::{
-    chmod_path, chown_path, create_metadata, dirent_type, file_metadata, is_busybox_applet_path,
-    link_path, make_pipe, mkdir_p, open_file, readlink_path, remove_path, rename_path,
-    resolve_symlink_path, symlink_path, tty_get_termios, tty_get_winsize, tty_set_termios,
-    tty_set_winsize, File, KernelTermios, OpenFlags, StatMode, Winsize, POLLERR, POLLHUP, POLLIN,
-    POLLNVAL, POLLOUT,
+    chmod_path, chown_path, create_metadata, dirent_type, fb_fix_screeninfo, fb_var_screeninfo,
+    file_metadata, is_busybox_applet_path, link_path, make_pipe, mkdir_p, open_file, readlink_path,
+    remove_path, rename_path, resolve_symlink_path, symlink_path, tty_get_termios, tty_get_winsize,
+    tty_set_termios, tty_set_winsize, FbFixScreenInfo, FbVarScreenInfo, File, KernelTermios,
+    OpenFlags, StatMode, Winsize, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, FBIOPAN_DISPLAY,
+    FBIOPUT_VSCREENINFO, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT,
 };
 use crate::fs::ext4;
 use crate::mm::{
@@ -73,6 +75,7 @@ const EROFS: isize = -30;
 const ELOOP: isize = -40;
 const ENAMETOOLONG: isize = -36;
 const ERANGE: isize = -34;
+const ENODEV: isize = -19;
 const EMFILE: isize = -24;
 const EINPROGRESS: isize = -115;
 const AF_INET: usize = 2;
@@ -672,7 +675,7 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
     let default_perms = if path.as_deref().map(is_tty_path).unwrap_or(false)
         || matches!(
             path.as_deref(),
-            Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/loop0")
+            Some("/dev/null" | "/dev/zero" | "/dev/fb0" | "/dev/loop-control" | "/dev/loop0")
         )
     {
         0o666
@@ -691,7 +694,14 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
     } else if path.as_deref().map(is_tty_path).unwrap_or(false)
         || matches!(
         path.as_deref(),
-        Some("/dev/null" | "/dev/zero" | "/dev/loop-control" | "/dev/tty" | "/dev/console")
+        Some(
+            "/dev/null"
+                | "/dev/zero"
+                | "/dev/fb0"
+                | "/dev/loop-control"
+                | "/dev/tty"
+                | "/dev/console"
+        )
     ) {
         StatMode::CHR.bits()
     } else if is_dir {
@@ -1082,6 +1092,8 @@ pub fn sys_openat(_dirfd: usize, path: *const u8, flags: u32, _mode: u32) -> isi
         };
         inner.fd_table[fd] = Some(inode);
         fd as isize
+    } else if path == "/dev/fb0" {
+        ENODEV
     } else {
         -2
     }
@@ -1878,6 +1890,95 @@ pub fn sys_ioctl(fd: usize, request: usize, arg: usize) -> isize {
                 0
             } else {
                 ENOTTY
+            }
+        }
+        FBIOGET_FSCREENINFO => {
+            if path.as_deref() != Some("/dev/fb0") {
+                return ENOTTY;
+            }
+            let Some(gpu) = gpu_device() else {
+                return ENODEV;
+            };
+            let info = fb_fix_screeninfo(gpu.as_ref());
+            let mut raw = [0u8; core::mem::size_of::<FbFixScreenInfo>()];
+            // SAFETY: `FbFixScreenInfo` is `#[repr(C)]` with verified 80-byte
+            // layout; zero-initializing `raw` and copying via raw bytes avoids
+            // exposing uninitialized padding.
+            unsafe {
+                core::ptr::write_bytes(raw.as_mut_ptr(), 0, raw.len());
+                core::ptr::copy_nonoverlapping(
+                    (&info as *const FbFixScreenInfo).cast::<u8>(),
+                    raw.as_mut_ptr(),
+                    raw.len(),
+                );
+            }
+            write_user_exact(token, arg, &raw)
+        }
+        FBIOGET_VSCREENINFO => {
+            if path.as_deref() != Some("/dev/fb0") {
+                return ENOTTY;
+            }
+            let Some(gpu) = gpu_device() else {
+                return ENODEV;
+            };
+            let info = fb_var_screeninfo(gpu.as_ref());
+            let mut raw = [0u8; core::mem::size_of::<FbVarScreenInfo>()];
+            // SAFETY: `FbVarScreenInfo` is `#[repr(C)]` with verified 160-byte
+            // layout containing only `u32` fields (no padding).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&info as *const FbVarScreenInfo).cast::<u8>(),
+                    raw.as_mut_ptr(),
+                    raw.len(),
+                );
+            }
+            write_user_exact(token, arg, &raw)
+        }
+        FBIOPUT_VSCREENINFO => {
+            if path.as_deref() != Some("/dev/fb0") {
+                return ENOTTY;
+            }
+            if gpu_device().is_none() {
+                return ENODEV;
+            }
+            let raw = match read_user_exact::<{ core::mem::size_of::<FbVarScreenInfo>() }>(
+                token, arg,
+            ) {
+                Ok(raw) => raw,
+                Err(err) => return err,
+            };
+            let mut vinfo = FbVarScreenInfo::default();
+            // SAFETY: `FbVarScreenInfo` is `#[repr(C)]` with 160 bytes of `u32`
+            // fields and all bit patterns are valid.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    raw.as_ptr(),
+                    (&mut vinfo as *mut FbVarScreenInfo).cast::<u8>(),
+                    raw.len(),
+                );
+            }
+            if vinfo.bits_per_pixel != 0 && vinfo.bits_per_pixel != 32 {
+                return EINVAL;
+            }
+            0
+        }
+        FBIOPAN_DISPLAY => {
+            if path.as_deref() != Some("/dev/fb0") {
+                return ENOTTY;
+            }
+            if arg != 0 {
+                if let Err(err) =
+                    read_user_exact::<{ core::mem::size_of::<FbVarScreenInfo>() }>(token, arg)
+                {
+                    return err;
+                }
+            }
+            let Some(gpu) = gpu_device() else {
+                return ENODEV;
+            };
+            match gpu.flush() {
+                Ok(()) => 0,
+                Err(err) => err,
             }
         }
         RTC_RD_TIME => zero_user_bytes(token, arg, 36),
@@ -3080,4 +3181,18 @@ pub fn sys_umount2(special: *const u8, _flags: usize) -> isize {
     } else {
         -1
     }
+}
+
+/// Synchronize a file descriptor or flush a device such as `/dev/fb0`.
+pub fn sys_fsync(fd: usize) -> isize {
+    let process = current_process();
+    let inner = process.inner_exclusive_access();
+    if fd >= inner.fd_table.len() {
+        return EBADF;
+    }
+    let Some(file) = inner.fd_table[fd].as_ref().cloned() else {
+        return EBADF;
+    };
+    drop(inner);
+    file.sync()
 }

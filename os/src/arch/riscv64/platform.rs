@@ -11,15 +11,15 @@ pub const CLOCK_FREQ: usize = 12_500_000;
 /// Kernel stack size per task on RISC-V 64.
 pub const KERNEL_STACK_SIZE: usize = 4096 * 2;
 
-/// End of physical memory used by the RISC-V frame allocator.
-pub const MEMORY_END: usize = 0x8800_0000;
+/// End of physical memory used by the RISC-V frame allocator (256 MiB window
+/// starting at `0x8000_0000`, compatible with `-m 256M` and larger RAM sizes).
+pub const MEMORY_END: usize = 0x9000_0000;
 
 /// Memory-mapped I/O ranges required by the RISC-V QEMU `virt` platform.
 pub const MMIO: &[(usize, usize)] = &[
     (0x0010_0000, 0x00_2000), // VIRT_TEST/RTC in virt machine
     (0x1000_0000, 0x00_1000), // UART0 in virt machine
-    (0x1000_1000, 0x00_1000), // Virtio Block (x0) in virt machine
-    (0x1000_2000, 0x00_1000), // Virtio Block (x1) in virt machine
+    (0x1000_1000, 0x00_8000), // VirtIO MMIO slots 0..7 in virt machine
 ];
 
 const VIRT_TEST_ADDR: u64 = 0x10_0000;

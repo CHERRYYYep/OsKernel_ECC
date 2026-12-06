@@ -80,6 +80,7 @@ pub extern "C" fn rust_main() -> ! {
     logging::init();
     mm::init();
     mm::remap_test();
+    drivers::gpu::init();
     trap::init();
     trap::enable_timer_interrupt();
     timer::set_next_trigger();

@@ -4,7 +4,7 @@
 mod virtio_blk;
 
 #[cfg(not(target_arch = "loongarch64"))]
-pub use virtio_blk::VirtIOBlock;
+pub use virtio_blk::{dma_frames_for_range, VirtIOBlock, VirtioHal};
 
 use alloc::sync::Arc;
 use easy_fs::BlockDevice;

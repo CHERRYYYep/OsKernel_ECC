@@ -1,8 +1,12 @@
-//! PCI ECAM discovery and persistent `virtio-blk` driver for QEMU LoongArch64 `virt`.
+//! PCI ECAM discovery and persistent VirtIO PCI drivers (`virtio-blk`, `virtio-gpu`)
+//! for QEMU LoongArch64 `virt`.
 
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_bytes, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
+use crate::mm::{frame_alloc_contiguous, FrameTracker, PhysAddr};
 use crate::sync::UPSafeCell;
 use easy_fs::BlockDevice;
 
@@ -20,8 +24,10 @@ pub const PCI_IO_BASE: usize = 0x1800_4000;
 
 const VIRTIO_VENDOR_ID: u16 = 0x1af4;
 const VIRTIO_BLOCK_DEVICE_ID: u16 = 0x1001;
+const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
 const PCI_CLASS_MASS_STORAGE: u8 = 0x01;
 const PCI_SUBCLASS_BLOCK: u8 = 0x80;
+const PCI_CLASS_DISPLAY: u8 = 0x03;
 const PCI_COMMAND_IO: u16 = 1 << 0;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
@@ -32,7 +38,8 @@ const PCI_CAPABILITY_MIN_OFFSET: u8 = 0x40;
 const PCI_CAPABILITY_WALK_LIMIT: usize = 32;
 const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
-const VIRTIO_BLK_BAR4_BASE: usize = PCI_MMIO_BASE;
+
+static PCI_MMIO_NEXT: AtomicUsize = AtomicUsize::new(PCI_MMIO_BASE);
 
 const VIRTIO_COMMON_DRIVER_FEATURE_SELECT: usize = 0x08;
 const VIRTIO_COMMON_DRIVER_FEATURE: usize = 0x0c;
@@ -296,11 +303,42 @@ fn find_virtio_block_device() -> Option<PciDevice> {
 }
 
 fn configure_virtio_block_bar(device: u8, info: PciDevice) -> PciDevice {
-    let bar4_size = probe_bar_size(info, 4);
-    if bar4_size == 0 || bar4_size > PCI_MMIO_SIZE {
-        return info;
+    configure_virtio_bar(device, info, 4)
+}
+
+fn alloc_pci_mmio_bar(size: usize) -> Option<usize> {
+    if size == 0 || size > PCI_MMIO_SIZE {
+        return None;
     }
-    write_bar(info, 4, VIRTIO_BLK_BAR4_BASE as u32);
+    let align = size.max(0x4000).next_power_of_two();
+    let mut cur = PCI_MMIO_NEXT.load(Ordering::Relaxed);
+    loop {
+        let aligned = cur.checked_add(align - 1)? & !(align - 1);
+        let next = aligned.checked_add(size)?;
+        if next > PCI_MMIO_BASE + PCI_MMIO_SIZE {
+            return None;
+        }
+        if PCI_MMIO_NEXT
+            .compare_exchange(cur, next, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(aligned);
+        }
+        cur = PCI_MMIO_NEXT.load(Ordering::Relaxed);
+    }
+}
+
+fn configure_virtio_bar(device: u8, info: PciDevice, bar: u8) -> PciDevice {
+    let existing = bar_base(info, bar);
+    if existing >= PCI_MMIO_BASE && existing < PCI_MMIO_BASE + PCI_MMIO_SIZE {
+        enable_device_memory(info);
+        return read_device(info.bus, device, info.function).unwrap_or(info);
+    }
+    let bar_size = probe_bar_size(info, bar);
+    let Some(base) = alloc_pci_mmio_bar(bar_size) else {
+        return info;
+    };
+    write_bar(info, bar, base as u32);
     enable_device_memory(info);
     read_device(info.bus, device, info.function).unwrap_or(info)
 }
@@ -677,4 +715,510 @@ fn write_le_u32(addr: usize, value: u32) {
 
 fn write_le_u64(addr: usize, value: u64) {
     write_mmio_u64(addr, value.to_le());
+}
+
+// ============================================================================
+// LoongArch64 PCI VirtIO-GPU 2D Driver (`virtio-gpu-pci`)
+// ============================================================================
+
+const GPU_VIRTQ_SIZE: u16 = 8;
+const GPU_CMD_BUF_SIZE: usize = 4096;
+
+const GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+const GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+const GPU_CMD_SET_SCANOUT: u32 = 0x0103;
+const GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+const GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+const GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+
+const GPU_RESP_OK_NODATA: u32 = 0x1100;
+const GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+
+const GPU_FORMAT_B8G8R8A8_UNORM: u32 = 1;
+const GPU_SCANOUT_ID: u32 = 0;
+const GPU_RESOURCE_ID_FB: u32 = 1;
+
+#[repr(C, align(4096))]
+struct GpuVirtqDescTable([u8; 16 * GPU_VIRTQ_SIZE as usize]);
+
+#[repr(C, align(4096))]
+struct GpuVirtqAvail([u8; 64]);
+
+#[repr(C, align(4096))]
+struct GpuVirtqUsed([u8; 128]);
+
+#[repr(C, align(4096))]
+struct GpuCmdBuffer([u8; GPU_CMD_BUF_SIZE]);
+
+static mut GPU_VIRTQ_DESC: GpuVirtqDescTable = GpuVirtqDescTable([0; 16 * GPU_VIRTQ_SIZE as usize]);
+static mut GPU_VIRTQ_AVAIL: GpuVirtqAvail = GpuVirtqAvail([0; 64]);
+static mut GPU_VIRTQ_USED: GpuVirtqUsed = GpuVirtqUsed([0; 128]);
+static mut GPU_CMD_REQ: GpuCmdBuffer = GpuCmdBuffer([0; GPU_CMD_BUF_SIZE]);
+static mut GPU_CMD_RESP: GpuCmdBuffer = GpuCmdBuffer([0; GPU_CMD_BUF_SIZE]);
+static mut GPU_VIRTQ_AVAIL_IDX: u16 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuCtrlHeader {
+    hdr_type: u32,
+    flags: u32,
+    fence_id: u64,
+    ctx_id: u32,
+    padding: u32,
+}
+
+impl GpuCtrlHeader {
+    const fn new(hdr_type: u32) -> Self {
+        Self {
+            hdr_type,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 0,
+            padding: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuDisplayOne {
+    rect: GpuRect,
+    enabled: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuRespDisplayInfo {
+    header: GpuCtrlHeader,
+    pmodes: [GpuDisplayOne; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuResourceCreate2d {
+    header: GpuCtrlHeader,
+    resource_id: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuResourceAttachBacking {
+    header: GpuCtrlHeader,
+    resource_id: u32,
+    nr_entries: u32,
+    addr: u64,
+    length: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuSetScanout {
+    header: GpuCtrlHeader,
+    rect: GpuRect,
+    scanout_id: u32,
+    resource_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuTransferToHost2d {
+    header: GpuCtrlHeader,
+    rect: GpuRect,
+    offset: u64,
+    resource_id: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GpuResourceFlush {
+    header: GpuCtrlHeader,
+    rect: GpuRect,
+    resource_id: u32,
+    padding: u32,
+}
+
+struct VirtioGpuTransport {
+    notify_addr: usize,
+    rect: GpuRect,
+}
+
+impl VirtioGpuTransport {
+    fn start(device: PciDevice, common_base: usize, queue0_size: u16) -> Option<Self> {
+        let notify = find_virtio_capability(device, VIRTIO_PCI_CAP_NOTIFY_CFG)?;
+        let notify_base = bar_base(device, notify.bar);
+        let notify_multiplier = notify.notify_multiplier.unwrap_or(0) as usize;
+        if notify_base == 0 || queue0_size < 2 {
+            return None;
+        }
+        write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE,
+        );
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
+        );
+        write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 0);
+        write_mmio_u32(
+            common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+            VIRTIO_FEATURE_VERSION_1_LOW,
+        );
+        write_mmio_u32(common_base + VIRTIO_COMMON_DRIVER_FEATURE_SELECT, 1);
+        write_mmio_u32(
+            common_base + VIRTIO_COMMON_DRIVER_FEATURE,
+            VIRTIO_FEATURE_VERSION_1_HIGH,
+        );
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
+        );
+        if read_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS) & VIRTIO_STATUS_FEATURES_OK == 0
+        {
+            write_mmio_u8(common_base + VIRTIO_COMMON_DEVICE_STATUS, 0);
+            return None;
+        }
+
+        // Configure queue 0 (`controlq`).
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, GPU_VIRTQ_SIZE);
+        let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
+        clear_gpu_virtq();
+        write_mmio_u64(
+            common_base + VIRTIO_COMMON_QUEUE_DESC,
+            dma_phys_addr(gpu_virtq_desc_addr()) as u64,
+        );
+        write_mmio_u64(
+            common_base + VIRTIO_COMMON_QUEUE_DRIVER,
+            dma_phys_addr(gpu_virtq_avail_addr()) as u64,
+        );
+        write_mmio_u64(
+            common_base + VIRTIO_COMMON_QUEUE_DEVICE,
+            dma_phys_addr(gpu_virtq_used_addr()) as u64,
+        );
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_ENABLE, 1);
+
+        write_mmio_u8(
+            common_base + VIRTIO_COMMON_DEVICE_STATUS,
+            VIRTIO_STATUS_ACKNOWLEDGE
+                | VIRTIO_STATUS_DRIVER
+                | VIRTIO_STATUS_FEATURES_OK
+                | VIRTIO_STATUS_DRIVER_OK,
+        );
+
+        let notify_phys = notify_base
+            .checked_add(notify.bar_offset as usize)?
+            .checked_add((queue_notify_off as usize).checked_mul(notify_multiplier)?)?;
+        let notify_addr = super::paging::phys_to_mmio_addr(notify_phys);
+        Some(Self {
+            notify_addr,
+            rect: GpuRect::default(),
+        })
+    }
+
+    fn send_cmd<Req: Copy, Resp: Copy>(&mut self, req: &Req) -> Option<Resp> {
+        let req_len = core::mem::size_of::<Req>();
+        let resp_len = core::mem::size_of::<Resp>();
+        if req_len > GPU_CMD_BUF_SIZE || resp_len > GPU_CMD_BUF_SIZE {
+            return None;
+        }
+        let req_va = gpu_cmd_req_addr();
+        let resp_va = gpu_cmd_resp_addr();
+        unsafe {
+            // SAFETY: Single-core GPU commands are serialized by
+            // `PciVirtioGpu::inner`; `req_va` and `resp_va` are 4 KiB static
+            // DMA buffers disjoint from `req`.
+            write_bytes(req_va as *mut u8, 0, req_len);
+            write_bytes(resp_va as *mut u8, 0, GPU_CMD_BUF_SIZE);
+            core::ptr::write(req_va as *mut Req, *req);
+        }
+        write_gpu_virtq_desc(
+            0,
+            dma_phys_addr(req_va) as u64,
+            req_len as u32,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        );
+        write_gpu_virtq_desc(
+            1,
+            dma_phys_addr(resp_va) as u64,
+            GPU_CMD_BUF_SIZE as u32,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        );
+        let avail_idx = next_gpu_virtq_avail_idx();
+        let next_used_idx = avail_idx.wrapping_add(1);
+        let ring_offset = 4 + (usize::from(avail_idx % GPU_VIRTQ_SIZE)) * 2;
+        write_le_u16(gpu_virtq_avail_addr() + ring_offset, 0);
+        fence(Ordering::Release);
+        write_le_u16(gpu_virtq_avail_addr() + 2, next_used_idx);
+        fence(Ordering::Release);
+        write_mmio_u16(self.notify_addr, 0);
+        for _ in 0..VIRTQ_POLL_LIMIT {
+            fence(Ordering::Acquire);
+            if read_le_u16(gpu_virtq_used_addr() + 2) == next_used_idx {
+                // SAFETY: Device has written the response into `resp_va` and
+                // we executed an Acquire fence after observing `used.idx`.
+                return Some(unsafe { core::ptr::read(resp_va as *const Resp) });
+            }
+        }
+        None
+    }
+
+    fn setup_scanout(&mut self) -> Option<(u32, u32, usize, Vec<Arc<FrameTracker>>)> {
+        let info: GpuRespDisplayInfo =
+            self.send_cmd(&GpuCtrlHeader::new(GPU_CMD_GET_DISPLAY_INFO))?;
+        if info.header.hdr_type != GPU_RESP_OK_DISPLAY_INFO {
+            return None;
+        }
+        let mut rect = info.pmodes[0].rect;
+        if rect.width == 0 || rect.height == 0 {
+            rect = GpuRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            };
+        }
+        if rect.width > 4096 || rect.height > 4096 {
+            return None;
+        }
+        let fb_len = (rect.width as usize)
+            .checked_mul(rect.height as usize)?
+            .checked_mul(4)?;
+        let fb_len_u32 = u32::try_from(fb_len).ok()?;
+        let page_count = fb_len.div_ceil(crate::config::PAGE_SIZE);
+        let raw_frames = frame_alloc_contiguous(page_count)?;
+        let fb_pa: PhysAddr = raw_frames[0].ppn.into();
+        let frames: Vec<Arc<FrameTracker>> = raw_frames.into_iter().map(Arc::new).collect();
+
+        let resp: GpuCtrlHeader = self.send_cmd(&GpuResourceCreate2d {
+            header: GpuCtrlHeader::new(GPU_CMD_RESOURCE_CREATE_2D),
+            resource_id: GPU_RESOURCE_ID_FB,
+            format: GPU_FORMAT_B8G8R8A8_UNORM,
+            width: rect.width,
+            height: rect.height,
+        })?;
+        if resp.hdr_type != GPU_RESP_OK_NODATA {
+            return None;
+        }
+
+        let resp: GpuCtrlHeader = self.send_cmd(&GpuResourceAttachBacking {
+            header: GpuCtrlHeader::new(GPU_CMD_RESOURCE_ATTACH_BACKING),
+            resource_id: GPU_RESOURCE_ID_FB,
+            nr_entries: 1,
+            addr: fb_pa.0 as u64,
+            length: fb_len_u32,
+            padding: 0,
+        })?;
+        if resp.hdr_type != GPU_RESP_OK_NODATA {
+            return None;
+        }
+
+        let resp: GpuCtrlHeader = self.send_cmd(&GpuSetScanout {
+            header: GpuCtrlHeader::new(GPU_CMD_SET_SCANOUT),
+            rect,
+            scanout_id: GPU_SCANOUT_ID,
+            resource_id: GPU_RESOURCE_ID_FB,
+        })?;
+        if resp.hdr_type != GPU_RESP_OK_NODATA {
+            return None;
+        }
+
+        self.rect = rect;
+        Some((rect.width, rect.height, fb_len, frames))
+    }
+
+    fn flush(&mut self) -> Result<(), isize> {
+        fence(Ordering::Release);
+        let resp: GpuCtrlHeader = self
+            .send_cmd(&GpuTransferToHost2d {
+                header: GpuCtrlHeader::new(GPU_CMD_TRANSFER_TO_HOST_2D),
+                rect: self.rect,
+                offset: 0,
+                resource_id: GPU_RESOURCE_ID_FB,
+                padding: 0,
+            })
+            .ok_or(-5isize)?;
+        if resp.hdr_type != GPU_RESP_OK_NODATA {
+            return Err(-5);
+        }
+        let resp: GpuCtrlHeader = self
+            .send_cmd(&GpuResourceFlush {
+                header: GpuCtrlHeader::new(GPU_CMD_RESOURCE_FLUSH),
+                rect: self.rect,
+                resource_id: GPU_RESOURCE_ID_FB,
+                padding: 0,
+            })
+            .ok_or(-5isize)?;
+        if resp.hdr_type != GPU_RESP_OK_NODATA {
+            return Err(-5);
+        }
+        Ok(())
+    }
+}
+
+/// Persistent LoongArch64 PCI `virtio-gpu` 2D framebuffer device.
+pub struct PciVirtioGpu {
+    inner: UPSafeCell<VirtioGpuTransport>,
+    width: u32,
+    height: u32,
+    fb_len: usize,
+    fb_pa: usize,
+    fb_frames: Vec<Arc<FrameTracker>>,
+}
+
+impl PciVirtioGpu {
+    /// Probe the PCI bus for a `virtio-gpu-pci` device and initialize its 2D scanout.
+    pub fn try_new() -> Option<Self> {
+        let mut device = find_virtio_gpu_device()?;
+        let common = find_virtio_capability(device, VIRTIO_PCI_CAP_COMMON_CFG)?;
+        let notify = find_virtio_capability(device, VIRTIO_PCI_CAP_NOTIFY_CFG)?;
+        device = configure_virtio_bar(device.device, device, common.bar);
+        if notify.bar != common.bar {
+            device = configure_virtio_bar(device.device, device, notify.bar);
+        }
+        let base = bar_base(device, common.bar);
+        if base == 0 {
+            return None;
+        }
+        let common_phys = base.checked_add(common.bar_offset as usize)?;
+        let common_base = super::paging::phys_to_mmio_addr(common_phys);
+        write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
+        let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
+        let mut transport = VirtioGpuTransport::start(device, common_base, queue0_size)?;
+        let (width, height, fb_len, fb_frames) = transport.setup_scanout()?;
+        let fb_pa = PhysAddr::from(fb_frames[0].ppn).0;
+        let _ = transport.flush();
+        Some(Self {
+            // SAFETY: Single-core GPU command submission is serialized by `UPSafeCell`.
+            inner: unsafe { UPSafeCell::new(transport) },
+            width,
+            height,
+            fb_len,
+            fb_pa,
+            fb_frames,
+        })
+    }
+
+    /// Return the active display resolution `(width, height)`.
+    pub fn resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Return the framebuffer byte length (`width * height * 4`).
+    pub fn framebuffer_len(&self) -> usize {
+        self.fb_len
+    }
+
+    /// Return the base physical address of the contiguous DMA framebuffer.
+    pub fn framebuffer_pa(&self) -> usize {
+        self.fb_pa
+    }
+
+    /// Return the reference-counted contiguous physical frames backing the framebuffer.
+    pub fn framebuffer_frames(&self) -> &[Arc<FrameTracker>] {
+        &self.fb_frames
+    }
+
+    /// Flush the framebuffer contents to the host VirtIO-GPU display.
+    pub fn flush(&self) -> Result<(), isize> {
+        self.inner.exclusive_access().flush()
+    }
+}
+
+fn find_virtio_gpu_device() -> Option<PciDevice> {
+    for device in 0..32 {
+        let Some(info) = read_device(0, device, 0) else {
+            continue;
+        };
+        let is_virtio_gpu = info.vendor_id == VIRTIO_VENDOR_ID
+            && (info.device_id == VIRTIO_GPU_DEVICE_ID || info.class_code == PCI_CLASS_DISPLAY);
+        if is_virtio_gpu {
+            return Some(info);
+        }
+    }
+    None
+}
+
+fn clear_gpu_virtq() {
+    unsafe {
+        // SAFETY: Static GPU virtqueue buffers are initialized before `DRIVER_OK`
+        // and serialized by `PciVirtioGpu::inner`.
+        write_bytes(
+            core::ptr::addr_of_mut!(GPU_VIRTQ_DESC.0) as *mut u8,
+            0,
+            16 * GPU_VIRTQ_SIZE as usize,
+        );
+        write_bytes(core::ptr::addr_of_mut!(GPU_VIRTQ_AVAIL.0) as *mut u8, 0, 64);
+        write_bytes(core::ptr::addr_of_mut!(GPU_VIRTQ_USED.0) as *mut u8, 0, 128);
+        GPU_VIRTQ_AVAIL_IDX = 0;
+    }
+}
+
+fn next_gpu_virtq_avail_idx() -> u16 {
+    unsafe {
+        // SAFETY: Serialized by `PciVirtioGpu::inner`.
+        let idx = GPU_VIRTQ_AVAIL_IDX;
+        GPU_VIRTQ_AVAIL_IDX = GPU_VIRTQ_AVAIL_IDX.wrapping_add(1);
+        idx
+    }
+}
+
+fn write_gpu_virtq_desc(index: usize, addr: u64, len: u32, flags: u16, next: u16) {
+    let desc = gpu_virtq_desc_addr() + index * 16;
+    write_le_u64(desc, addr);
+    write_le_u32(desc + 8, len);
+    write_le_u16(desc + 12, flags);
+    write_le_u16(desc + 14, next);
+}
+
+fn gpu_virtq_desc_addr() -> usize {
+    unsafe {
+        // SAFETY: Exposes the stable kernel virtual address of static DMA memory.
+        core::ptr::addr_of!(GPU_VIRTQ_DESC.0) as *const u8 as usize
+    }
+}
+
+fn gpu_virtq_avail_addr() -> usize {
+    unsafe {
+        // SAFETY: Exposes the stable kernel virtual address of static DMA memory.
+        core::ptr::addr_of!(GPU_VIRTQ_AVAIL.0) as *const u8 as usize
+    }
+}
+
+fn gpu_virtq_used_addr() -> usize {
+    unsafe {
+        // SAFETY: Exposes the stable kernel virtual address of static DMA memory.
+        core::ptr::addr_of!(GPU_VIRTQ_USED.0) as *const u8 as usize
+    }
+}
+
+fn gpu_cmd_req_addr() -> usize {
+    unsafe {
+        // SAFETY: Exposes the stable kernel virtual address of static DMA memory.
+        core::ptr::addr_of!(GPU_CMD_REQ.0) as *const u8 as usize
+    }
+}
+
+fn gpu_cmd_resp_addr() -> usize {
+    unsafe {
+        // SAFETY: Exposes the stable kernel virtual address of static DMA memory.
+        core::ptr::addr_of!(GPU_CMD_RESP.0) as *const u8 as usize
+    }
 }

@@ -86,6 +86,10 @@ pub const SYSCALL_FTRUNCATE: usize = 46;
 pub const SYSCALL_UMOUNT2: usize = 39;
 /// fstat syscall
 pub const SYSCALL_FSTAT: usize = 80;
+/// fsync syscall
+pub const SYSCALL_FSYNC: usize = 82;
+/// fdatasync syscall
+pub const SYSCALL_FDATASYNC: usize = 83;
 /// exit_group syscall
 pub const SYSCALL_EXIT_GROUP: usize = 94;
 /// set_tid_address syscall
@@ -309,6 +313,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         ),
         SYSCALL_UTIMENSAT => sys_utimensat(args[0], args[1] as *const u8, args[2], args[3] as u32),
         SYSCALL_FSTAT => sys_fstat(args[0], args[1] as *mut u8),
+        SYSCALL_FSYNC | SYSCALL_FDATASYNC => sys_fsync(args[0]),
         SYSCALL_MOUNT => sys_mount(
             args[0] as *const u8,
             args[1] as *const u8,

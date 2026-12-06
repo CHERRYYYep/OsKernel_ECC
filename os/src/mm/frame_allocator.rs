@@ -54,7 +54,6 @@ impl StackFrameAllocator {
         // trace!("last {} Physical Frames.", self.end - self.current);
     }
 
-    #[cfg(target_arch = "loongarch64")]
     fn alloc_contiguous(&mut self, count: usize) -> Option<Vec<PhysPageNum>> {
         if count == 0 || self.end.saturating_sub(self.current) < count {
             return None;
@@ -125,7 +124,6 @@ pub fn frame_alloc() -> Option<FrameTracker> {
 }
 
 /// Allocate physically contiguous frames in FrameTracker style.
-#[cfg(target_arch = "loongarch64")]
 pub fn frame_alloc_contiguous(count: usize) -> Option<Vec<FrameTracker>> {
     FRAME_ALLOCATOR
         .exclusive_access()

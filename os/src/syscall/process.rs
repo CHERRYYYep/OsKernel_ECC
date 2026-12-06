@@ -1078,22 +1078,34 @@ pub fn sys_mmap(
     let process = current_process();
     let mut mapped_file = None;
     let mut mapped_path = None;
+    let mut device_frames = None;
     let file_data = {
         let inner = process.inner_exclusive_access();
-        if fd == usize::MAX {
+        if (_flags & MAP_ANONYMOUS) != 0 || fd == usize::MAX {
             None
         } else if fd < inner.fd_table.len() {
-            inner.fd_table[fd].as_ref().and_then(|f| {
-                if !f.readable() {
+            let Some(f) = inner.fd_table[fd].as_ref() else {
+                return -9;
+            };
+            if !f.readable() {
+                None
+            } else if (_flags & MAP_SHARED) != 0 {
+                if let Some(frames) = f.mmap_frames(_off, map_len / PAGE_SIZE) {
+                    if (_port & 0x2) != 0 && !f.writable() {
+                        return -13;
+                    }
+                    device_frames = Some(frames);
                     None
                 } else {
-                    if (_flags & MAP_SHARED) != 0 && f.writable() {
+                    if f.writable() {
                         mapped_path = f.path();
                         mapped_file = Some(f.clone());
                     }
                     Some(f.snapshot_arc())
                 }
-            })
+            } else {
+                Some(f.snapshot_arc())
+            }
         } else {
             None
         }
@@ -1154,7 +1166,9 @@ pub fn sys_mmap(
         (start, end)
     };
     let shared = (_flags & MAP_SHARED) != 0;
-    let shared_frames = if shared {
+    let shared_frames = if device_frames.is_some() {
+        None
+    } else if shared {
         match (mapped_path.as_ref(), file_data.as_ref()) {
             (Some(path), Some(data)) => shared_mmap_frames(path, data, _off, end - start),
             _ => None,
@@ -1164,7 +1178,7 @@ pub fn sys_mmap(
     };
     {
         let mut inner = process.inner_exclusive_access();
-        if let Some(frames) = shared_frames.as_ref() {
+        if let Some(frames) = device_frames.as_ref().or(shared_frames.as_ref()) {
             if !inner.memory_set.insert_shared_frames_area(
                 VirtAddr::from(start),
                 VirtAddr::from(end),
@@ -1196,7 +1210,7 @@ pub fn sys_mmap(
             });
         }
     }
-    if shared_frames.is_none() {
+    if device_frames.is_none() && shared_frames.is_none() {
         if let Some(data) = file_data {
             let token = current_user_token();
             let user_buf = translated_byte_buffer(token, start as *mut u8, map_len);
