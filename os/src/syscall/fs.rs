@@ -1072,29 +1072,16 @@ pub fn sys_readlinkat(_dirfd: usize, path: *const u8, buf: *mut u8, bufsiz: usiz
     }
     let token = current_user_token();
     let raw_path = translated_str(token, path);
-    let target = if raw_path == "/proc/self/exe" {
-        let process = current_process();
-        let inner = process.inner_exclusive_access();
-        if inner.exe_path.is_empty() {
-            return ENOENT;
-        }
-        inner.exe_path.clone()
-    } else if raw_path == "/proc/self/cwd" {
-        let process = current_process();
-        let cwd = process.inner_exclusive_access().cwd.clone();
-        cwd
+    let Some(path) = resolve_path(_dirfd, raw_path.as_str()) else {
+        return ENOENT;
+    };
+    let target = if let Some(target) = readlink_path(path.as_str()) {
+        target
     } else {
-        let Some(path) = resolve_path(_dirfd, raw_path.as_str()) else {
-            return ENOENT;
-        };
-        if let Some(target) = readlink_path(path.as_str()) {
-            target
-        } else {
-            if open_file(path.as_str(), OpenFlags::RDONLY).is_some() {
-                return EINVAL;
-            }
-            return ENOENT;
+        if open_file(path.as_str(), OpenFlags::RDONLY).is_some() {
+            return EINVAL;
         }
+        return ENOENT;
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(bufsiz);

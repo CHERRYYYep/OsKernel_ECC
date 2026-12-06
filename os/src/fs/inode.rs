@@ -276,22 +276,46 @@ fn join_symlink_target(link_path: &str, target: &str) -> String {
     canonicalize_path(format!("{}/{}", parent, target).as_str())
 }
 
-fn path_is_symlink(path: &str) -> bool {
-    let path = canonicalize_path(path);
-    SYMLINKS.exclusive_access().contains_key(path.as_str())
+fn proc_magic_symlink_target(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/proc/")?;
+    let (who, leaf) = rest.split_once('/')?;
+    if !matches!(leaf, "exe" | "cwd") {
+        return None;
+    }
+    let process = if who == "self" {
+        current_task()?.process.upgrade()?
+    } else {
+        let pid = who.parse::<usize>().ok()?;
+        crate::task::pid2process(pid)?
+    };
+    let inner = process.inner_exclusive_access();
+    match leaf {
+        "exe" if !inner.exe_path.is_empty() => Some(inner.exe_path.clone()),
+        "cwd" => Some(inner.cwd.clone()),
+        _ => None,
+    }
 }
 
-/// Return the raw symbolic link target stored for an overlay path.
+fn path_is_symlink(path: &str) -> bool {
+    let path = canonicalize_path(path);
+    proc_magic_symlink_target(path.as_str()).is_some()
+        || SYMLINKS.exclusive_access().contains_key(path.as_str())
+}
+
+/// Return the raw symbolic link target stored for an overlay or `/proc` magic symlink.
 pub fn readlink_path(path: &str) -> Option<String> {
     let path = canonicalize_path(path);
+    if let Some(target) = proc_magic_symlink_target(path.as_str()) {
+        return Some(target);
+    }
     SYMLINKS.exclusive_access().get(path.as_str()).cloned()
 }
 
-/// Resolve an overlay symbolic link chain.
+/// Resolve an overlay or `/proc` symbolic link chain.
 pub fn resolve_symlink_path(path: &str) -> Option<String> {
     let mut current = canonicalize_path(path);
     for _ in 0..40 {
-        let Some(target) = SYMLINKS.exclusive_access().get(current.as_str()).cloned() else {
+        let Some(target) = readlink_path(current.as_str()) else {
             return Some(current);
         };
         current = join_symlink_target(current.as_str(), target.as_str());
@@ -410,6 +434,8 @@ fn mem_dir_entries(path: &str) -> Vec<String> {
             out.insert(String::from("sys"));
         }
         "/proc/self" => {
+            out.insert(String::from("cwd"));
+            out.insert(String::from("exe"));
             out.insert(String::from("status"));
             out.insert(String::from("stat"));
         }
@@ -1072,12 +1098,12 @@ fn resolve_abi_lib_path(path: &str) -> String {
 /// Open a file or directory by canonical absolute path.
 pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let name = canonicalize_path(name);
+    let name = resolve_symlink_path(name.as_str())?;
     let name = resolve_abi_lib_path(name.as_str());
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
     if let Some(target) = busybox_applet_target(name.as_str()) {
         return open_file(target.as_str(), flags);
     }
-    let name = resolve_symlink_path(name.as_str())?;
     let (readable, writable) = flags.read_write();
     let directory_only = flags.contains(OpenFlags::DIRECTORY);
 

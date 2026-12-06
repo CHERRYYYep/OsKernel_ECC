@@ -83,15 +83,17 @@ fn normalize_path(path: &str) -> String {
 }
 
 fn resolve_exec_path(raw_path: &str) -> String {
-    if raw_path.starts_with('/') {
-        return normalize_path(raw_path);
-    }
-    let cwd = current_process().inner_exclusive_access().cwd.clone();
-    if cwd == "/" {
-        normalize_path(&format!("/{}", raw_path))
+    let normalized = if raw_path.starts_with('/') {
+        normalize_path(raw_path)
     } else {
-        normalize_path(&format!("{}/{}", cwd, raw_path))
-    }
+        let cwd = current_process().inner_exclusive_access().cwd.clone();
+        if cwd == "/" {
+            normalize_path(&format!("/{}", raw_path))
+        } else {
+            normalize_path(&format!("{}/{}", cwd, raw_path))
+        }
+    };
+    crate::fs::resolve_symlink_path(normalized.as_str()).unwrap_or(normalized)
 }
 
 fn resolve_interpreter_path(raw_path: &str, script_path: &str) -> String {
