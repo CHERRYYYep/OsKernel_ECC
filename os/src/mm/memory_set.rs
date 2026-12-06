@@ -266,7 +266,7 @@ impl MapArea {
     }
 
     pub(super) fn map_one_checked(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> bool {
-        let Some(pte_flags) = PTEFlags::from_bits(self.map_perm.bits) else {
+        let Some(pte_flags) = PTEFlags::from_bits(u16::from(self.map_perm.bits)) else {
             return false;
         };
         let ppn: PhysPageNum;

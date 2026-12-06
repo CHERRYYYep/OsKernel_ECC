@@ -8,7 +8,7 @@ use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
 use crate::arch::trap_context::TLS_TP_OFFSET;
 use crate::fs::{File, Stdin, Stdout};
-use crate::mm::{translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
+use crate::mm::{translated_ref, translated_refmut, ElfInfo, MemorySet, KERNEL_SPACE};
 use crate::sync::UPSafeCell;
 use crate::trap::{trap_handler, TrapContext};
 use alloc::format;
@@ -234,7 +234,7 @@ impl ProcessControlBlock {
                 *translated_refmut(token, (tls_data + i) as *mut u8) = 0;
             }
             for i in 0..elf_info.tls_filesz {
-                let byte = *translated_refmut(token, (elf_info.tls_vaddr + i) as *mut u8);
+                let byte = *translated_ref(token, (elf_info.tls_vaddr + i) as *const u8);
                 *translated_refmut(token, (tls_data + i) as *mut u8) = byte;
             }
         }
@@ -564,8 +564,8 @@ impl ProcessControlBlock {
         trace!("kernel: fork");
         let mut parent = self.inner_exclusive_access();
         assert_eq!(parent.thread_count(), 1);
-        // clone parent's memory_set completely including trampoline/ustacks/trap_cxs
-        let memory_set = MemorySet::from_existed_user(&parent.memory_set);
+        // clone parent's memory_set using Copy-on-Write for private user pages
+        let memory_set = MemorySet::from_existed_user(&mut parent.memory_set);
         // alloc a pid
         let pid = pid_alloc();
         // copy fd table

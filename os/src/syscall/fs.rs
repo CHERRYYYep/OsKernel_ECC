@@ -5,8 +5,8 @@ use crate::fs::{
 };
 use crate::fs::ext4;
 use crate::mm::{
-    translated_byte_buffer, translated_ref, translated_refmut, translated_str, PageTable,
-    UserBuffer, VirtAddr,
+    ensure_current_user_range_writable, translated_byte_buffer, translated_ref, translated_refmut,
+    translated_str, translated_writable_byte_buffer, PageTable, UserBuffer, VirtAddr,
 };
 use crate::sync::UPSafeCell;
 use crate::task::{current_process, current_task, current_user_token, MAX_FD};
@@ -327,7 +327,7 @@ fn write_sockaddr_in(token: usize, addr: usize, addrlen: usize, port: u16) {
     raw[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
     raw[2..4].copy_from_slice(&port.to_be_bytes());
     raw[4..8].copy_from_slice(&0x7f00_0001u32.to_be_bytes());
-    let user_buf = translated_byte_buffer(token, addr as *mut u8, n);
+    let user_buf = translated_writable_byte_buffer(token, addr as *mut u8, n);
     let mut pos = 0usize;
     for slice in user_buf {
         if pos >= n {
@@ -455,6 +455,9 @@ fn check_user_range(token: usize, ptr: usize, len: usize, write: bool) -> isize 
     };
     const USER_LOW_HALF_TOP: usize = 1usize << 38;
     if end > USER_LOW_HALF_TOP {
+        return EFAULT;
+    }
+    if write && !ensure_current_user_range_writable(token, ptr, len) {
         return EFAULT;
     }
     let page_table = PageTable::from_token(token);
@@ -893,7 +896,11 @@ pub fn sys_read(fd: usize, buf: *const u8, len: usize) -> isize {
         // release current task TCB manually to avoid multi-borrow
         drop(inner);
         trace!("kernel: sys_read .. file.read");
-        file.read(UserBuffer::new(translated_byte_buffer(token, buf, len))) as isize
+        file.read(UserBuffer::new(translated_writable_byte_buffer(
+            token,
+            buf as *mut u8,
+            len,
+        ))) as isize
     } else {
         EBADF
     }
@@ -924,7 +931,11 @@ pub fn sys_pread64(fd: usize, buf: *const u8, len: usize, offset: usize) -> isiz
     if file.seek(offset as isize, 0).is_none() {
         return -1;
     }
-    let nread = file.read(UserBuffer::new(translated_byte_buffer(token, buf, len)));
+    let nread = file.read(UserBuffer::new(translated_writable_byte_buffer(
+        token,
+        buf as *mut u8,
+        len,
+    )));
     if let Some(saved) = saved {
         let _ = file.seek(saved as isize, 0);
     }
@@ -1085,7 +1096,7 @@ pub fn sys_readlinkat(_dirfd: usize, path: *const u8, buf: *mut u8, bufsiz: usiz
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(bufsiz);
-    let user_buf = translated_byte_buffer(token, buf, n);
+    let user_buf = translated_writable_byte_buffer(token, buf, n);
     let mut pos = 0usize;
     for slice in user_buf {
         if pos >= n {
@@ -1190,6 +1201,7 @@ pub fn sys_pipe(pipe: *mut u32) -> isize {
     }
     inner.fd_flags[write_fd] = LINUX_O_WRONLY;
     inner.fd_table[write_fd] = Some(pipe_write);
+    drop(inner);
     *translated_refmut(token, pipe) = read_fd as u32;
     *translated_refmut(token, unsafe { pipe.add(1) }) = write_fd as u32;
     0
@@ -1576,7 +1588,7 @@ fn zero_user_bytes(token: usize, arg: usize, len: usize) -> isize {
     if arg == 0 {
         return EFAULT;
     }
-    let user_buf = translated_byte_buffer(token, arg as *mut u8, len);
+    let user_buf = translated_writable_byte_buffer(token, arg as *mut u8, len);
     for slice in user_buf {
         unsafe { core::ptr::write_bytes(slice.as_ptr() as *mut u8, 0, slice.len()) };
     }
@@ -1588,7 +1600,7 @@ fn write_user_u32(token: usize, arg: usize, value: u32) -> isize {
         return EFAULT;
     }
     let raw = value.to_ne_bytes();
-    let user_buf = translated_byte_buffer(token, arg as *mut u8, raw.len());
+    let user_buf = translated_writable_byte_buffer(token, arg as *mut u8, raw.len());
     let mut pos = 0usize;
     for slice in user_buf {
         let n = (raw.len() - pos).min(slice.len());
@@ -1912,7 +1924,7 @@ pub fn sys_recvfrom(
     };
     let n = len.min(data.len());
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf, n);
+    let user_buf = translated_writable_byte_buffer(token, buf, n);
     let mut pos = 0usize;
     for slice in user_buf {
         if pos >= n {
@@ -2037,7 +2049,7 @@ pub fn sys_getcwd(buf: *mut u8, len: usize) -> isize {
         return EFAULT;
     }
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf, write_len);
+    let user_buf = translated_writable_byte_buffer(token, buf, write_len);
     let mapped_len: usize = user_buf.iter().map(|slice| slice.len()).sum();
     if mapped_len < write_len {
         return EFAULT;
@@ -2318,7 +2330,7 @@ pub fn sys_getdents64(fd: usize, buf: *mut u8, len: usize) -> isize {
         consumed += 1;
     }
     file.set_dir_offset(start_idx + consumed);
-    let user_buf = translated_byte_buffer(token, buf, kbuf.len());
+    let user_buf = translated_writable_byte_buffer(token, buf, kbuf.len());
     let copied: usize = user_buf.iter().map(|s| s.len()).sum();
     if copied < kbuf.len() {
         return -1;

@@ -92,6 +92,12 @@ pub const PTE_MAT_MASK: usize = 0b11 << PTE_MAT_SHIFT;
 /// Global mapping bit in a LoongArch64 PTE.
 pub const PTE_FLAG_GLOBAL: usize = 1 << 6;
 
+/// Software-defined Copy-on-Write bit in a LoongArch64 in-memory PTE (bit 9).
+///
+/// Cleared before loading into `CSR.TLBRELO0`/`CSR.TLBRELO1` in `trap.S` so
+/// reserved TLBELO bits `[11:7]` stay strictly zero in hardware.
+pub const PTE_FLAG_COW: usize = 1 << 9;
+
 /// No-read protection bit in a LoongArch64 PTE.
 pub const PTE_FLAG_NO_READ: usize = 1usize << 61;
 
@@ -219,12 +225,12 @@ pub const fn pte_ppn(bits: usize) -> usize {
 
 /// Build raw LoongArch64 PTE bits from a physical page number and generic flags.
 pub const fn pte_bits(ppn: usize, flags: usize) -> usize {
-    ((ppn & PTE_PPN_MASK) << PTE_PPN_SHIFT) | encode_generic_flags(flags as u8)
+    ((ppn & PTE_PPN_MASK) << PTE_PPN_SHIFT) | encode_generic_flags(flags as u16)
 }
 
 /// Extract generic page-table flags from raw LoongArch64 PTE bits.
-pub const fn pte_flags(bits: usize) -> u8 {
-    let mut flags = 0u8;
+pub const fn pte_flags(bits: usize) -> u16 {
+    let mut flags = 0u16;
     if bits & PTE_FLAG_VALID != 0 {
         flags |= 1 << 0;
     }
@@ -242,6 +248,9 @@ pub const fn pte_flags(bits: usize) -> u8 {
     }
     if bits & PTE_FLAG_GLOBAL != 0 {
         flags |= 1 << 5;
+    }
+    if bits & PTE_FLAG_COW != 0 {
+        flags |= 1 << 8;
     }
     flags
 }
@@ -266,7 +275,7 @@ pub fn vpn_indexes(mut vpn: usize) -> [usize; PAGE_TABLE_LEVELS] {
     idx
 }
 
-const fn encode_generic_flags(flags: u8) -> usize {
+const fn encode_generic_flags(flags: u16) -> usize {
     let mut bits = 0usize;
     if flags & (1 << 0) != 0 {
         bits |= PTE_FLAG_VALID;
@@ -281,6 +290,9 @@ const fn encode_generic_flags(flags: u8) -> usize {
     }
     if flags & (1 << 5) != 0 {
         bits |= PTE_FLAG_GLOBAL;
+    }
+    if flags & (1 << 8) != 0 {
+        bits |= PTE_FLAG_COW;
     }
     bits |= PTE_MAT_COHERENT_CACHED;
     if flags & (1 << 1) == 0 {

@@ -278,7 +278,7 @@ fn handle_scheduled_user_trap(
                 let handled = crate::task::current_process()
                     .inner_exclusive_access()
                     .memory_set
-                    .handle_lazy_page_fault(badv.into(), store, instruction);
+                    .handle_user_page_fault(badv.into(), store, instruction);
                 if handled {
                     crate::trap::trap_return();
                 }

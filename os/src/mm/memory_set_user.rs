@@ -168,12 +168,12 @@ impl MemorySet {
         permission: MapPermission,
         shared: bool,
     ) {
-        let pte_flags = PTEFlags::from_bits(permission.bits()).unwrap();
+        let pte_flags = PTEFlags::from_bits(u16::from(permission.bits())).unwrap();
         let mut run_start: Option<VirtPageNum> = None;
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
         for vpn in VPNRange::new(start_vpn, end_vpn) {
-            if self.translate(vpn).is_some() {
+            if let Some(pte) = self.translate(vpn) {
                 if let Some(start) = run_start.take() {
                     self.push(
                         MapArea::new_with_shared(
@@ -185,6 +185,9 @@ impl MemorySet {
                         ),
                         None,
                     );
+                }
+                if permission.contains(MapPermission::W) && pte.is_cow() {
+                    let _ = self.handle_cow_page_fault(vpn.into());
                 }
                 self.page_table.add_flags(vpn, pte_flags);
             } else if run_start.is_none() {
@@ -216,12 +219,9 @@ impl MemorySet {
         if paging::overlaps_reserved_kernel_va(start_va.0, end_va.0) {
             return;
         }
-        let pte_flags = PTEFlags::from_bits(permission.bits()).unwrap();
+        let pte_flags = PTEFlags::from_bits(u16::from(permission.bits())).unwrap();
         let start_vpn = start_va.floor();
         let end_vpn = end_va.ceil();
-        for vpn in VPNRange::new(start_vpn, end_vpn) {
-            self.page_table.add_flags(vpn, pte_flags);
-        }
         for area in self.areas.iter_mut() {
             let area_start = area.vpn_range.get_start();
             let area_end = area.vpn_range.get_end();
@@ -229,7 +229,131 @@ impl MemorySet {
                 area.map_perm |= permission;
             }
         }
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            if permission.contains(MapPermission::W)
+                && self
+                    .page_table
+                    .translate(vpn)
+                    .map_or(false, |pte| pte.is_cow())
+            {
+                let _ = self.handle_cow_page_fault(vpn.into());
+            }
+            self.page_table.add_flags(vpn, pte_flags);
+        }
         paging::flush_tlb_all();
+    }
+
+    /// Resolve a Copy-on-Write store fault on `fault_va`.
+    ///
+    /// - Fast path (`Arc::strong_count == 1`): restore `W` and clear `COW` in-place
+    ///   without allocating or copying a physical frame.
+    /// - Slow path (`Arc::strong_count > 1`): allocate a fresh frame, copy 4 KiB,
+    ///   remap the PTE writable without `COW`, and release the shared `Arc`.
+    pub fn handle_cow_page_fault(&mut self, fault_va: VirtAddr) -> bool {
+        let vpn = fault_va.floor();
+        let Some(pte) = self.page_table.translate(vpn) else {
+            return false;
+        };
+        let flags = pte.flags();
+        if !flags.contains(PTEFlags::U) || !flags.contains(PTEFlags::COW) {
+            return false;
+        }
+        let Some(area) = self
+            .areas
+            .iter_mut()
+            .find(|area| area.contains(vpn) && area.data_frames.contains_key(&vpn))
+        else {
+            return false;
+        };
+        if area.map_type != MapType::Framed
+            || area.shared
+            || !area.map_perm.contains(MapPermission::W)
+        {
+            return false;
+        }
+        let Some(old_frame) = area.data_frames.get(&vpn) else {
+            return false;
+        };
+        let new_flags = (flags & !PTEFlags::COW) | PTEFlags::W;
+        if Arc::strong_count(old_frame) == 1 {
+            let ppn = old_frame.ppn;
+            if !self.page_table.remap_in_place(vpn, ppn, new_flags) {
+                return false;
+            }
+            paging::flush_tlb_all();
+            return true;
+        }
+        let Some(new_frame) = frame_alloc() else {
+            return false;
+        };
+        new_frame
+            .ppn
+            .get_bytes_array()
+            .copy_from_slice(old_frame.ppn.get_bytes_array());
+        let new_ppn = new_frame.ppn;
+        if !self.page_table.remap_in_place(vpn, new_ppn, new_flags) {
+            return false;
+        }
+        area.data_frames.insert(vpn, Arc::new(new_frame));
+        if new_flags.contains(PTEFlags::X) {
+            crate::arch::sync_exec_code();
+        }
+        paging::flush_tlb_all();
+        true
+    }
+
+    /// Handle a user-mode page fault (Copy-on-Write store or lazy anonymous mmap).
+    pub fn handle_user_page_fault(
+        &mut self,
+        fault_va: VirtAddr,
+        store: bool,
+        instruction: bool,
+    ) -> bool {
+        if store && self.handle_cow_page_fault(fault_va) {
+            return true;
+        }
+        self.handle_lazy_page_fault(fault_va, store, instruction)
+    }
+
+    /// Ensure every page in `[start, start + len)` is mapped and writable by
+    /// user space, materializing lazy anonymous pages and breaking Copy-on-Write
+    /// pages before kernel syscalls write through the kernel direct map.
+    pub fn ensure_user_range_writable(&mut self, start: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if start == 0 {
+            return false;
+        }
+        let Some(end_inclusive) = start.checked_add(len - 1) else {
+            return false;
+        };
+        let Some(end_exclusive) = end_inclusive.checked_add(1) else {
+            return false;
+        };
+        if paging::overlaps_reserved_kernel_va(start, end_exclusive) {
+            return false;
+        }
+        let start_vpn = VirtAddr::from(start).floor();
+        let end_vpn = VirtAddr::from(end_exclusive).ceil();
+        for vpn in VPNRange::new(start_vpn, end_vpn) {
+            let va = VirtAddr::from(vpn);
+            match self.page_table.translate(vpn) {
+                Some(pte) if pte.flags().contains(PTEFlags::U) && pte.writable() => {}
+                Some(pte) if pte.flags().contains(PTEFlags::U) && pte.is_cow() => {
+                    if !self.handle_cow_page_fault(va) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !self.handle_lazy_page_fault(va, true, false) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Allocate one page for an anonymous mmap area after a user page fault.
@@ -290,7 +414,7 @@ impl MemorySet {
         }
         let mut map_area =
             MapArea::new_with_shared(start_va, end_va, MapType::Framed, permission, true);
-        let pte_flags = PTEFlags::from_bits(permission.bits()).unwrap();
+        let pte_flags = PTEFlags::from_bits(u16::from(permission.bits())).unwrap();
         for (idx, vpn) in VPNRange::new(start_vpn, end_vpn).into_iter().enumerate() {
             let frame = Arc::clone(&frames[idx]);
             self.page_table.map(vpn, frame.ppn, pte_flags);
@@ -328,8 +452,8 @@ impl MemorySet {
             let end_va = VirtAddr::from(seg.end_va);
             let start_vpn = start_va.floor();
             let end_vpn = end_va.ceil();
-            let pte_flags =
-                PTEFlags::from_bits(seg.perm.bits()).ok_or(ElfLoadError::InvalidFormat)?;
+            let pte_flags = PTEFlags::from_bits(u16::from(seg.perm.bits()))
+                .ok_or(ElfLoadError::InvalidFormat)?;
 
             let mut run_start: Option<VirtPageNum> = None;
             for vpn in VPNRange::new(start_vpn, end_vpn) {
@@ -436,35 +560,77 @@ impl MemorySet {
         Ok((memory_set, loaded.plan.user_stack_base, loaded.plan.info))
     }
 
-    /// Create a new address space by copying user mappings from an existing process.
-    pub fn from_existed_user(user_space: &Self) -> Self {
+    /// Create a new address space by sharing user mappings from an existing
+    /// process using Copy-on-Write for private writable user pages.
+    ///
+    /// - Kernel-private per-task frames (without `MapPermission::U`, e.g.
+    ///   `TrapContext`) are eagerly copied so child mutations cannot affect the
+    ///   parent.
+    /// - `MAP_SHARED` areas (`area.shared == true`) keep shared writable frames.
+    /// - Read-only user pages (`.text`, `.rodata`) share `Arc<FrameTracker>`
+    ///   directly with zero copies.
+    /// - Private writable user pages downgrade both parent and child PTEs to
+    ///   `W = 0, COW = 1` and flush the parent's TLB before returning.
+    pub fn from_existed_user(user_space: &mut Self) -> Self {
         let mut memory_set = Self::new_bare();
         memory_set.map_trampoline();
         memory_set.map_user_kernel_mappings();
+        let mut parent_tlb_dirty = false;
         for area in user_space.areas.iter() {
             if area.shared {
                 let mut new_area = MapArea::from_another(area);
-                let flags = PTEFlags::from_bits(area.map_perm.bits()).unwrap();
+                let flags = PTEFlags::from_bits(u16::from(area.map_perm.bits())).unwrap();
                 for vpn in area.vpn_range {
-                    let frame = Arc::clone(area.data_frames.get(&vpn).unwrap());
-                    memory_set.page_table.map(vpn, frame.ppn, flags);
-                    new_area.data_frames.insert(vpn, frame);
+                    if let Some(frame) = area.data_frames.get(&vpn) {
+                        let frame = Arc::clone(frame);
+                        memory_set.page_table.map(vpn, frame.ppn, flags);
+                        new_area.data_frames.insert(vpn, frame);
+                    }
                 }
                 memory_set.areas.push(new_area);
             } else if area.map_type == MapType::Framed {
                 let mut new_area = MapArea::from_another(area);
-                let flags = PTEFlags::from_bits(area.map_perm.bits()).unwrap();
-                for vpn in area.vpn_range {
-                    if let Some(src_pte) = user_space.translate(vpn) {
-                        let Some(frame) = frame_alloc() else {
+                if !area.map_perm.contains(MapPermission::U) {
+                    let flags = PTEFlags::from_bits(u16::from(area.map_perm.bits())).unwrap();
+                    for vpn in area.vpn_range {
+                        if let Some(src_pte) = user_space.translate(vpn) {
+                            let Some(frame) = frame_alloc() else {
+                                continue;
+                            };
+                            let frame = Arc::new(frame);
+                            memory_set.page_table.map(vpn, frame.ppn, flags);
+                            frame
+                                .ppn
+                                .get_bytes_array()
+                                .copy_from_slice(src_pte.ppn().get_bytes_array());
+                            new_area.data_frames.insert(vpn, frame);
+                        }
+                    }
+                } else {
+                    for vpn in area.vpn_range {
+                        let Some(src_pte) = user_space.translate(vpn) else {
                             continue;
                         };
-                        let frame = Arc::new(frame);
-                        memory_set.page_table.map(vpn, frame.ppn, flags);
-                        frame
-                            .ppn
-                            .get_bytes_array()
-                            .copy_from_slice(src_pte.ppn().get_bytes_array());
+                        let Some(src_frame) = area.data_frames.get(&vpn) else {
+                            continue;
+                        };
+                        let src_flags = src_pte.flags();
+                        let needs_cow = area.map_perm.contains(MapPermission::W)
+                            && (src_flags.contains(PTEFlags::W)
+                                || src_flags.contains(PTEFlags::COW));
+                        let shared_flags = if needs_cow {
+                            (src_flags & !PTEFlags::W) | PTEFlags::COW
+                        } else {
+                            src_flags & !PTEFlags::COW
+                        };
+                        if needs_cow && src_flags.contains(PTEFlags::W) {
+                            user_space
+                                .page_table
+                                .remap_in_place(vpn, src_frame.ppn, shared_flags);
+                            parent_tlb_dirty = true;
+                        }
+                        let frame = Arc::clone(src_frame);
+                        memory_set.page_table.map(vpn, frame.ppn, shared_flags);
                         new_area.data_frames.insert(vpn, frame);
                     }
                 }
@@ -473,6 +639,12 @@ impl MemorySet {
                 let new_area = MapArea::from_another(area);
                 memory_set.push(new_area, None);
             }
+        }
+        if parent_tlb_dirty {
+            // Higher-half kernels do not switch page tables on fork return;
+            // flush parent TLB immediately so stale writable entries cannot
+            // bypass Copy-on-Write protection.
+            paging::flush_tlb_all();
         }
         memory_set
     }

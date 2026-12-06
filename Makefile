@@ -186,7 +186,7 @@ selftest-rv:
 		--mem 256M \
 		--qemu $(QEMU_RISCV) \
 		--timeout 60 \
-		--min-total 12 \
+		--min-total 16 \
 		--max-failed 0 \
 		--log $(SELFTEST_LOG_RV)
 
@@ -213,7 +213,7 @@ selftest-la:
 		--mem $(MEM) \
 		--qemu $(QEMU_LA) \
 		--timeout 60 \
-		--min-total 12 \
+		--min-total 16 \
 		--max-failed 0 \
 		--log $(SELFTEST_LOG_LA)
 

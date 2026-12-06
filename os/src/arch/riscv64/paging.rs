@@ -105,14 +105,15 @@ pub const fn pte_ppn(bits: usize) -> usize {
     (bits >> PTE_PPN_SHIFT) & PTE_PPN_MASK
 }
 
-/// Build raw SV39 PTE bits from a physical page number and flag bits.
+/// Build raw SV39 PTE bits from a physical page number and flag bits
+/// (including `RSW[0]` at bit 8 for software Copy-on-Write).
 pub const fn pte_bits(ppn: usize, flags: usize) -> usize {
-    (ppn << PTE_PPN_SHIFT) | flags
+    (ppn << PTE_PPN_SHIFT) | (flags & 0x1ff)
 }
 
-/// Extract generic page-table flags from raw SV39 PTE bits.
-pub const fn pte_flags(bits: usize) -> u8 {
-    bits as u8
+/// Extract generic page-table flags (`V..D` and `RSW[0]` COW bit) from raw SV39 PTE bits.
+pub const fn pte_flags(bits: usize) -> u16 {
+    (bits & 0x1ff) as u16
 }
 
 /// Extract the root physical page number from an SV39 `satp` token.

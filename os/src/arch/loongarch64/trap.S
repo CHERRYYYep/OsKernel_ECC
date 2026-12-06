@@ -385,8 +385,10 @@ loongarch_tlb_refill_entry:
     ori $t1, $t0, 12
     csrwr $t1, 0x8e
     ld.d $t2, $sp, 80
+    bstrins.d $t2, $zero, 11, 7
     csrwr $t2, 0x8c
     ld.d $t2, $sp, 88
+    bstrins.d $t2, $zero, 11, 7
     csrwr $t2, 0x8d
     tlbfill
 

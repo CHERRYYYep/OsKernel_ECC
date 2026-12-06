@@ -6,7 +6,7 @@ use bitflags::*;
 
 bitflags! {
     /// Generic page table entry flags used by the memory manager.
-    pub struct PTEFlags: u8 {
+    pub struct PTEFlags: u16 {
         /// Entry is valid.
         const V = 1 << 0;
         /// Mapping is readable.
@@ -23,6 +23,8 @@ bitflags! {
         const A = 1 << 6;
         /// Mapping is dirty.
         const D = 1 << 7;
+        /// Software-managed Copy-on-Write marker (cleared when write access is materialized).
+        const COW = 1 << 8;
     }
 }
 
@@ -75,5 +77,10 @@ impl PageTableEntry {
     /// Is the page pointed by this page table entry executable?
     pub fn executable(&self) -> bool {
         (self.flags() & PTEFlags::X) != PTEFlags::empty()
+    }
+
+    /// Is the page marked for Copy-on-Write?
+    pub fn is_cow(&self) -> bool {
+        (self.flags() & PTEFlags::COW) != PTEFlags::empty()
     }
 }

@@ -61,6 +61,7 @@ enum {
     SYS_CLONE = 220,
     SYS_EXECVE = 221,
     SYS_MMAP = 222,
+    SYS_MPROTECT = 226,
     SYS_WAIT4 = 260,
 };
 
@@ -243,6 +244,145 @@ static void test_shared_page_nmagic(void) {
     record("elf_shared_page_nmagic", wp == pid && ((status >> 8) & 0xff) == 42);
 }
 
+static void test_cow_write_isolation(void) {
+    const long len = 4 * 4096;
+    long addr = sys6(SYS_MMAP, 0, len, 3, 0x22, -1, 0);
+    if (addr <= 0) {
+        record("cow_write_isolation", 0);
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)addr;
+    p[0] = 0x11;
+    p[4096] = 0x22;
+    p[2 * 4096] = 0x33;
+    p[3 * 4096] = 0x44;
+
+    long pid = sys4(SYS_CLONE, 17, 0, 0, 0);
+    if (pid == 0) {
+        p[0] = 0x91;
+        p[2 * 4096] = 0x93;
+        int ok = (p[0] == 0x91 && p[4096] == 0x22 && p[2 * 4096] == 0x93 && p[3 * 4096] == 0x44);
+        sys1(SYS_EXIT_GROUP, ok ? 0 : 1);
+    }
+    if (pid < 0) {
+        sys2(SYS_MUNMAP, addr, len);
+        record("cow_write_isolation", 0);
+        return;
+    }
+    int status = 0;
+    long wp = sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    int parent_intact =
+        (p[0] == 0x11 && p[4096] == 0x22 && p[2 * 4096] == 0x33 && p[3 * 4096] == 0x44);
+    /* Child exited -> fast-path COW promotion (strong_count == 1) on parent write. */
+    p[0] = 0x55;
+    p[4096] = 0x66;
+    int fastpath_ok = (p[0] == 0x55 && p[4096] == 0x66);
+    sys2(SYS_MUNMAP, addr, len);
+    record("cow_write_isolation",
+           wp == pid && ((status >> 8) & 0xff) == 0 && parent_intact && fastpath_ok);
+}
+
+static void test_cow_nested_fork_3gen(void) {
+    const long len = 2 * 4096;
+    long addr = sys6(SYS_MMAP, 0, len, 3, 0x22, -1, 0);
+    if (addr <= 0) {
+        record("cow_nested_fork_3gen", 0);
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)addr;
+    p[0] = 0xAA;
+    p[4096] = 0xBB;
+
+    long child = sys4(SYS_CLONE, 17, 0, 0, 0);
+    if (child == 0) {
+        /* Child forks grandchild WITHOUT writing p[] first (strong_count -> 3). */
+        long grand = sys4(SYS_CLONE, 17, 0, 0, 0);
+        if (grand == 0) {
+            p[0] = 0x55;
+            int g_ok = (p[0] == 0x55 && p[4096] == 0xBB);
+            sys1(SYS_EXIT_GROUP, g_ok ? 0 : 1);
+        }
+        int gstatus = 0;
+        long gw = sys4(SYS_WAIT4, grand, (long)&gstatus, 0, 0);
+        int c_before = (p[0] == 0xAA && p[4096] == 0xBB);
+        p[0] = 0x66;
+        int c_ok = (gw == grand && ((gstatus >> 8) & 0xff) == 0 && c_before && p[0] == 0x66);
+        sys1(SYS_EXIT_GROUP, c_ok ? 0 : 1);
+    }
+    int cstatus = 0;
+    long cw = sys4(SYS_WAIT4, child, (long)&cstatus, 0, 0);
+    int p_ok = (cw == child && ((cstatus >> 8) & 0xff) == 0 && p[0] == 0xAA && p[4096] == 0xBB);
+    sys2(SYS_MUNMAP, addr, len);
+    record("cow_nested_fork_3gen", p_ok);
+}
+
+static void test_cow_kernel_write_isolation(void) {
+    const long len = 2 * 4096;
+    long addr = sys6(SYS_MMAP, 0, len, 3, 0x22, -1, 0);
+    if (addr <= 0) {
+        record("cow_kernel_write_isolation", 0);
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)addr;
+    const char *orig = "PARENT_ORIGINAL!";
+    const char *repl = "CHILD_FROM_PIPE!";
+    for (int i = 0; i < 16; i++) {
+        p[i] = (uint8_t)orig[i];
+    }
+    p[4096] = 0xCD;
+
+    int fds[2] = {-1, -1};
+    if (sys2(SYS_PIPE2, (long)fds, 0) != 0 || sys3(SYS_WRITE, fds[1], (long)repl, 16) != 16) {
+        sys2(SYS_MUNMAP, addr, len);
+        record("cow_kernel_write_isolation", 0);
+        return;
+    }
+
+    long pid = sys4(SYS_CLONE, 17, 0, 0, 0);
+    if (pid == 0) {
+        long rn = sys3(SYS_READ, fds[0], addr, 16);
+        long clk = sys2(SYS_CLOCK_GETTIME, 1, addr + 4096);
+        int match = (rn == 16 && clk == 0);
+        for (int i = 0; i < 16; i++) {
+            if (p[i] != (uint8_t)repl[i]) match = 0;
+        }
+        sys1(SYS_EXIT_GROUP, match ? 0 : 1);
+    }
+    int status = 0;
+    long wp = sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    sys1(SYS_CLOSE, fds[0]);
+    sys1(SYS_CLOSE, fds[1]);
+    int intact = (p[4096] == 0xCD);
+    for (int i = 0; i < 16; i++) {
+        if (p[i] != (uint8_t)orig[i]) intact = 0;
+    }
+    sys2(SYS_MUNMAP, addr, len);
+    record("cow_kernel_write_isolation", wp == pid && ((status >> 8) & 0xff) == 0 && intact);
+}
+
+static void test_cow_mprotect_isolation(void) {
+    const long len = 4096;
+    long addr = sys6(SYS_MMAP, 0, len, 3, 0x22, -1, 0);
+    if (addr <= 0) {
+        record("cow_mprotect_isolation", 0);
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)addr;
+    p[0] = 0x77;
+
+    long pid = sys4(SYS_CLONE, 17, 0, 0, 0);
+    if (pid == 0) {
+        long mp = sys3(SYS_MPROTECT, addr, len, 3);
+        p[0] = 0x88;
+        sys1(SYS_EXIT_GROUP, (mp == 0 && p[0] == 0x88) ? 0 : 1);
+    }
+    int status = 0;
+    long wp = sys4(SYS_WAIT4, pid, (long)&status, 0, 0);
+    int intact = (p[0] == 0x77);
+    sys2(SYS_MUNMAP, addr, len);
+    record("cow_mprotect_isolation", wp == pid && ((status >> 8) & 0xff) == 0 && intact);
+}
+
 void _start(void) {
     test_getpid();
     test_clock_gettime();
@@ -250,6 +390,10 @@ void _start(void) {
     test_pipe_io();
     test_fork_wait4();
     test_fp_context_isolation();
+    test_cow_write_isolation();
+    test_cow_nested_fork_3gen();
+    test_cow_kernel_write_isolation();
+    test_cow_mprotect_isolation();
     test_elf_reject("elf_reject_trunc", "/tmp/bad_trunc", -8);
     test_elf_reject("elf_reject_overflow", "/tmp/bad_overflow", -8);
     test_elf_reject("elf_reject_kernel_va", "/tmp/bad_kernel_va", -8);

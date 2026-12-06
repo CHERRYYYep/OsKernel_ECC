@@ -2,8 +2,9 @@ use crate::{
     config::PAGE_SIZE,
     fs::{open_file, OpenFlags},
     mm::{
-        frame_alloc, translated_byte_buffer, translated_ref, translated_refmut, translated_str,
-        FrameTracker, MapPermission, PageTable, UserBuffer, VirtAddr,
+        ensure_current_user_range_writable, frame_alloc, translated_byte_buffer, translated_ref,
+        translated_refmut, translated_str, translated_writable_byte_buffer, FrameTracker,
+        MapPermission, PageTable, UserBuffer, VirtAddr,
     },
     sync::UPSafeCell,
     task::{
@@ -170,7 +171,7 @@ fn write_user_bytes(ptr: usize, raw: &[u8]) -> isize {
         return -14;
     }
     let token = current_user_token();
-    let buffers = translated_byte_buffer(token, ptr as *mut u8, raw.len());
+    let buffers = translated_writable_byte_buffer(token, ptr as *mut u8, raw.len());
     if buffers.iter().map(|slice| slice.len()).sum::<usize>() < raw.len() {
         return -14;
     }
@@ -202,7 +203,11 @@ fn user_range_accessible(ptr: usize, len: usize, write: bool) -> bool {
     let Some(end) = ptr.checked_add(len - 1) else {
         return false;
     };
-    let page_table = PageTable::from_token(current_user_token());
+    let token = current_user_token();
+    if write && !ensure_current_user_range_writable(token, ptr, len) {
+        return false;
+    }
+    let page_table = PageTable::from_token(token);
     let mut addr = ptr;
     loop {
         let virt = VirtAddr::from(addr);
@@ -904,7 +909,7 @@ pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
         );
     }
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, _ts as *mut u8, raw.len());
+    let user_buf = translated_writable_byte_buffer(token, _ts as *mut u8, raw.len());
     let mut pos = 0usize;
     for slice in user_buf.iter() {
         if pos >= raw.len() {
@@ -1520,11 +1525,14 @@ pub fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> isize {
         return -1;
     }
     let token = current_user_token();
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    *translated_refmut(token, ruid) = inner.uid;
-    *translated_refmut(token, euid) = inner.euid;
-    *translated_refmut(token, suid) = inner.suid;
+    let (uid, euid_val, suid_val) = {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        (inner.uid, inner.euid, inner.suid)
+    };
+    *translated_refmut(token, ruid) = uid;
+    *translated_refmut(token, euid) = euid_val;
+    *translated_refmut(token, suid) = suid_val;
     0
 }
 
@@ -1534,11 +1542,14 @@ pub fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> isize {
         return -1;
     }
     let token = current_user_token();
-    let process = current_process();
-    let inner = process.inner_exclusive_access();
-    *translated_refmut(token, rgid) = inner.gid;
-    *translated_refmut(token, egid) = inner.egid;
-    *translated_refmut(token, sgid) = inner.sgid;
+    let (gid, egid_val, sgid_val) = {
+        let process = current_process();
+        let inner = process.inner_exclusive_access();
+        (inner.gid, inner.egid, inner.sgid)
+    };
+    *translated_refmut(token, rgid) = gid;
+    *translated_refmut(token, egid) = egid_val;
+    *translated_refmut(token, sgid) = sgid_val;
     0
 }
 
@@ -1577,7 +1588,7 @@ pub fn sys_getrandom(buf: *mut u8, len: usize, _flags: usize) -> isize {
         return -1;
     }
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf, len);
+    let user_buf = translated_writable_byte_buffer(token, buf, len);
     let mut seed = get_time_us() as u8;
     for slice in user_buf {
         for byte in slice.iter_mut() {
@@ -1592,7 +1603,7 @@ pub fn sys_getrandom(buf: *mut u8, len: usize, _flags: usize) -> isize {
 pub fn sys_syslog(_typ: usize, buf: *mut u8, len: usize) -> isize {
     if !buf.is_null() && len > 0 {
         let token = current_user_token();
-        let user_buf = translated_byte_buffer(token, buf, len);
+        let user_buf = translated_writable_byte_buffer(token, buf, len);
         if let Some(slice) = user_buf.first() {
             unsafe { (slice.as_ptr() as *mut u8).write(0) };
         }
@@ -1639,9 +1650,8 @@ pub fn sys_rt_sigaction(signum: usize, act: usize, oldact: usize, sigsetsize: us
     }
     let token = current_user_token();
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
     if oldact != 0 {
-        let old = inner.sigactions[signum];
+        let old = process.inner_exclusive_access().sigactions[signum];
         for (idx, value) in old.iter().enumerate() {
             *translated_refmut(token, (oldact + idx * size_of::<usize>()) as *mut usize) = *value;
         }
@@ -1654,7 +1664,7 @@ pub fn sys_rt_sigaction(signum: usize, act: usize, oldact: usize, sigsetsize: us
         for (idx, slot) in new_action.iter_mut().enumerate() {
             *slot = *translated_ref(token, (act + idx * size_of::<usize>()) as *const usize);
         }
-        inner.sigactions[signum] = new_action;
+        process.inner_exclusive_access().sigactions[signum] = new_action;
     }
     0
 }
@@ -1669,12 +1679,13 @@ pub fn sys_rt_sigprocmask(how: usize, set: usize, oldset: usize, sigsetsize: usi
     const SIG_SETMASK: usize = 2;
     let token = current_user_token();
     let process = current_process();
-    let mut inner = process.inner_exclusive_access();
     if oldset != 0 {
-        *translated_refmut(token, oldset as *mut usize) = inner.sigmask;
+        let old_mask = process.inner_exclusive_access().sigmask;
+        *translated_refmut(token, oldset as *mut usize) = old_mask;
     }
     if set != 0 {
         let new_mask = *translated_ref(token, set as *const usize) & !UNBLOCKABLE_SIGNAL_MASK;
+        let mut inner = process.inner_exclusive_access();
         match how {
             SIG_BLOCK => inner.sigmask |= new_mask,
             SIG_UNBLOCK => inner.sigmask &= !new_mask,
@@ -1909,7 +1920,7 @@ pub fn sys_times(buf: *mut usize) -> isize {
         tms_cstime: 0,
     };
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf as *mut u8, size_of::<Tms>());
+    let user_buf = translated_writable_byte_buffer(token, buf as *mut u8, size_of::<Tms>());
     let mut raw = [0u8; size_of::<Tms>()];
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -1952,7 +1963,7 @@ pub fn sys_uname(buf: *mut u8) -> isize {
         out[start..start + n].copy_from_slice(&field[..n]);
     }
     let token = current_user_token();
-    let user_buf = translated_byte_buffer(token, buf, out.len());
+    let user_buf = translated_writable_byte_buffer(token, buf, out.len());
     let mut pos = 0usize;
     for slice in user_buf.iter() {
         if pos >= out.len() {

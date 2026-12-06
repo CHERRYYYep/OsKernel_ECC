@@ -72,15 +72,15 @@ pub fn trap_handler() -> ! {
                 Trap::Exception(Exception::StorePageFault) => current_process()
                     .inner_exclusive_access()
                     .memory_set
-                    .handle_lazy_page_fault(stval.into(), true, false),
+                    .handle_user_page_fault(stval.into(), true, false),
                 Trap::Exception(Exception::LoadPageFault) => current_process()
                     .inner_exclusive_access()
                     .memory_set
-                    .handle_lazy_page_fault(stval.into(), false, false),
+                    .handle_user_page_fault(stval.into(), false, false),
                 Trap::Exception(Exception::InstructionPageFault) => current_process()
                     .inner_exclusive_access()
                     .memory_set
-                    .handle_lazy_page_fault(stval.into(), false, true),
+                    .handle_user_page_fault(stval.into(), false, true),
                 _ => false,
             };
             if handled {

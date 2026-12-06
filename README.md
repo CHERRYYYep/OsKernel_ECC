@@ -27,12 +27,17 @@ OsKernel_ECC 是一个使用 Rust 编写的双架构裸机操作系统内核，�
   - 内核运行在 `DMW1`（`0x9000_0000_9000_0000`，Cached，PLV0），MMIO 访问经由 `DMW0`（`0x8000_0000_xxxx_xxxx`，SUC，PLV0），内核态执行完全绕过页表与 TLB。
   - 用户页表仅映射纯用户态页面与 `rt_sigreturn` stub；同进程 trap 往返不改写 `CSR.PGDL`、不刷 TLB，并完整支持每任务独立标量 FPU 上下文（`$f0..$f31`、`$fcsr0`、`$fcc0..$fcc7`）。
 
-### 3. 两阶段校验 ELF 装载与原子 `execve` / `spawn`
+### 3. 双架构 Copy-on-Write (`fork` COW) 与内核写用户页透明解分裂
+
+- `PTEFlags` 扩展软件 `COW` 标志位，对称映射到 **RISC-V SV39 `RSW[0]` (bit 8)** 与 **LoongArch64 内存 PTE bit 9**（`trap.S` 写入硬件 `TLBRELO` 前清零 `[11:7]` 软件位，严格遵循手册）。
+- `fork()` 时只读用户页（`.text`/`.rodata`）零拷贝共享 `Arc<FrameTracker>`，私有可写用户页将父子 PTE 降权为 `W=0, COW=1` 并刷新父进程 TLB；硬件写缺页（RV64 `StorePageFault` / LA64 `PME`）按 `Arc::strong_count` 走原地升权快路径（计数为 1，零拷贝）或分配复制慢路径（计数 > 1），内核写用户缓冲区（`read`/`pipe2`/`wait4`/`clock_gettime` 等）与 `mprotect` 均会透明触发 COW 分裂，防止绕过 MMU 改写共享页。
+
+### 4. 两阶段校验 ELF 装载与原子 `execve` / `spawn`
 
 - [elf_loader.rs](os/src/task/elf_loader.rs) 与 [memory_set_user.rs](os/src/mm/memory_set_user.rs) 采用两阶段设计：先校验 ELF64 头、目标 `e_machine`、程序头表边界、`PT_LOAD`/`PT_TLS` 范围与溢出检查、保留内核 VA 边界、入口地址与 `PT_INTERP` 解释器，生成 `ElfLoadPlan`；再通过 `MemorySet::try_from_loaded_elf` 无 panic 提交新地址空间。
 - 相邻 `PT_LOAD` 共享 4 KiB 边界页（如 `--nmagic`）会合并页权限而非 panic；`execve` 在新地址空间与用户栈/TrapContext 全部构造成功后再切换，失败时完整保留调用进程原状态并返回标准负 errno（`-ENOENT` / `-ENOEXEC` / `-ENOMEM`）。
 
-### 4. 标准根文件系统优先 + 可关闭兼容层
+### 5. 标准根文件系统优先 + 可关闭兼容层
 
 - 普通启动入口（[initproc.rs](os/src/task/initproc.rs)）与测试编排（[test_runner.rs](os/src/task/test_runner.rs)）解耦：
   - 常规启动按 `/sbin/init` → 真实 `/bin/sh` 顺序探测；仅在启用赛事镜像兼容层时回退到 `/musl/busybox sh -i`。
@@ -55,6 +60,17 @@ OsKernel_ECC 是一个使用 Rust 编写的双架构裸机操作系统内核，�
 | **LoongArch64** | `getpid()` × 100,000 | `2165.1 ms` | `87.2 ms` | **24.84×** (-96.0%) |
 | **LoongArch64** | 交错 `getpid()` + 64 页用户读写 × 3,000 轮 | `128.71 ms` | `3.43 ms` | **37.48×** (-97.3%) |
 | **LoongArch64** | `fork + exit + wait4` × 30 | `24.20 ms` | `19.01 ms` | **1.27×** (-21.5%) |
+
+### Copy-on-Write (`fork` COW) A/B 对比（`4bfc113` 急切拷贝 vs COW）
+
+在同等 QEMU `virt` 配置下（三轮顺序取均值，父进程持有 4 MiB = 1024 页脏私有内存）：
+
+| 架构 | 指标 | 急切拷贝 `fork` | COW `fork` | 提升倍数 |
+| :--- | :--- | ---: | ---: | ---: |
+| **RISC-V 64** | 4 MiB 脏内存 `fork + 写 1 页 + exit + wait4` × 30 | `96.71 ms` | `17.51 ms` | **5.52×** (-81.9%) |
+| **RISC-V 64** | 4 MiB 脏内存 `fork + execve` × 20 | `68.57 ms` | `14.21 ms` | **4.83×** (-79.3%) |
+| **LoongArch64** | 4 MiB 脏内存 `fork + 写 1 页 + exit + wait4` × 30 | `108.13 ms` | `21.33 ms` | **5.07×** (-80.3%) |
+| **LoongArch64** | 4 MiB 脏内存 `fork + execve` × 20 | `78.01 ms` | `16.88 ms` | **4.62×** (-78.4%) |
 
 ---
 

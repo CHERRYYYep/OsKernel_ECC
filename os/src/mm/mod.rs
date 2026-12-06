@@ -25,8 +25,8 @@ pub use memory_set::{kernel_token, MapPermission, MemorySet, KERNEL_SPACE};
 pub use memory_set_user::ElfInfo;
 pub use page_table::PageTable;
 pub use page_table_user::{
-    translated_byte_buffer, translated_ref, translated_refmut, translated_str, UserBuffer,
-    UserBufferIterator,
+    ensure_current_user_range_writable, translated_byte_buffer, translated_ref, translated_refmut,
+    translated_str, translated_writable_byte_buffer, UserBuffer, UserBufferIterator,
 };
 pub use pte::PTEFlags;
 pub use pte::PageTableEntry;
