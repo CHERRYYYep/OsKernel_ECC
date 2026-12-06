@@ -50,8 +50,11 @@ SELFTEST_IMG_RV ?= /tmp/osk-ecc-minimal-rv.img
 SELFTEST_IMG_LA ?= /tmp/osk-ecc-minimal-la.img
 SELFTEST_LOG_RV ?= /tmp/osk-ecc-selftest-rv.log
 SELFTEST_LOG_LA ?= /tmp/osk-ecc-selftest-la.log
+DEMO_IMG_RV ?= /tmp/osk-ecc-demo-rv.img
+DEMO_IMG_LA ?= /tmp/osk-ecc-demo-la.img
 RUN_QEMU_TESTS := $(ROOT_DIR)scripts/run-qemu-tests.py
 MK_MINIMAL_ROOTFS := $(ROOT_DIR)scripts/mk-minimal-rootfs.sh
+MK_DEMO_ROOTFS := $(ROOT_DIR)scripts/mk-demo-rootfs.sh
 FULL_MAX_FAILED ?= 0
 CARGO ?= cargo
 RUSTC ?= rustc
@@ -64,7 +67,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la demo-rv demo-la demo-img-rv demo-img-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -160,6 +163,61 @@ run-la: kernel-la
 		-nographic \
 		-smp 1 \
 		-drive file=$(LA_FS_IMG),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-no-reboot
+
+demo-img-rv:
+	@$(MK_DEMO_ROOTFS) --arch riscv64 --out $(DEMO_IMG_RV)
+
+demo-img-la:
+	@$(MK_DEMO_ROOTFS) --arch loongarch64 --out $(DEMO_IMG_LA)
+
+demo-rv: demo-img-rv
+	@echo Platform: qemu-demo-rv \(OSKERNEL_STRICT_ROOTFS=1\)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_RISCV) \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_RV) \
+		-m 256M \
+		-nographic \
+		-monitor none \
+		-smp 1 \
+		-bios default \
+		-drive file=$(DEMO_IMG_RV),if=none,format=raw,readonly=on,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+		-no-reboot \
+		-rtc base=utc
+
+demo-la: demo-img-la
+	@echo Platform: qemu-demo-la \(OSKERNEL_STRICT_ROOTFS=1\)
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_LA) \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_LA) \
+		-m $(MEM) \
+		-nographic \
+		-smp 1 \
+		-drive file=$(DEMO_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
 		-device virtio-blk-pci,drive=la0 \
 		-no-reboot
 
@@ -314,4 +372,4 @@ test-la:
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
 	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR) $(SMOKE_RV_TARGET_DIR) $(SMOKE_LA_TARGET_DIR) $(SELFTEST_RV_TARGET_DIR) $(SELFTEST_LA_TARGET_DIR)
-	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(SELFTEST_IMG_RV) $(SELFTEST_IMG_LA) $(ROOT_DIR)disk.img
+	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(SELFTEST_IMG_RV) $(SELFTEST_IMG_LA) $(DEMO_IMG_RV) $(DEMO_IMG_LA) $(ROOT_DIR)disk.img
