@@ -226,25 +226,63 @@ impl TaskUserRes {
         }
         task_user_res
     }
+    /// Fallibly allocate the user stack and trap-context pages for `(ustack_base, tid)`
+    /// directly inside `memory_set` before committing a new process image.
+    pub fn try_alloc_in_memory_set(
+        memory_set: &mut crate::mm::MemorySet,
+        ustack_base: usize,
+        tid: usize,
+    ) -> bool {
+        let Some(ustack_offset) = tid.checked_mul(PAGE_SIZE + USER_STACK_SIZE) else {
+            return false;
+        };
+        let Some(ustack_bottom) = ustack_base.checked_add(ustack_offset) else {
+            return false;
+        };
+        let Some(ustack_top) = ustack_bottom.checked_add(USER_STACK_SIZE) else {
+            return false;
+        };
+        if crate::arch::paging::overlaps_reserved_kernel_va(ustack_bottom, ustack_top) {
+            return false;
+        }
+        let Some(trap_cx_offset) = tid.checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        let Some(trap_cx_bottom) = TRAP_CONTEXT_BASE.checked_sub(trap_cx_offset) else {
+            return false;
+        };
+        let Some(trap_cx_top) = trap_cx_bottom.checked_add(PAGE_SIZE) else {
+            return false;
+        };
+        if !memory_set.try_insert_framed_area(
+            ustack_bottom.into(),
+            ustack_top.into(),
+            MapPermission::R | MapPermission::W | MapPermission::U,
+        ) {
+            return false;
+        }
+        if !memory_set.try_insert_framed_area(
+            trap_cx_bottom.into(),
+            trap_cx_top.into(),
+            MapPermission::R | MapPermission::W,
+        ) {
+            memory_set.remove_area_with_start_vpn(VirtAddr::from(ustack_bottom).floor());
+            return false;
+        }
+        true
+    }
+
     /// Allocate user resource for a task
     pub fn alloc_user_res(&self) {
         let process = self.process.upgrade().unwrap();
         let mut process_inner = process.inner_exclusive_access();
-        // alloc user stack
-        let ustack_bottom = ustack_bottom_from_tid(self.ustack_base, self.tid);
-        let ustack_top = ustack_bottom + USER_STACK_SIZE;
-        process_inner.memory_set.insert_framed_area(
-            ustack_bottom.into(),
-            ustack_top.into(),
-            MapPermission::R | MapPermission::W | MapPermission::U,
-        );
-        // alloc trap_cx
-        let trap_cx_bottom = trap_cx_bottom_from_tid(self.tid);
-        let trap_cx_top = trap_cx_bottom + PAGE_SIZE;
-        process_inner.memory_set.insert_framed_area(
-            trap_cx_bottom.into(),
-            trap_cx_top.into(),
-            MapPermission::R | MapPermission::W,
+        assert!(
+            Self::try_alloc_in_memory_set(
+                &mut process_inner.memory_set,
+                self.ustack_base,
+                self.tid
+            ),
+            "TaskUserRes::alloc_user_res out of memory or invalid range"
         );
     }
     /// Deallocate user resource for a task

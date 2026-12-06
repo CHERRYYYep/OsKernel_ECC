@@ -73,7 +73,7 @@ impl MapArea {
 }
 
 /// Metadata needed to build a Linux-compatible initial user stack.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ElfInfo {
     /// Entry address where the kernel transfers control.
     pub entry: usize,
@@ -102,6 +102,29 @@ pub struct ElfInfo {
 }
 
 impl MemorySet {
+    /// Fallibly insert and map a framed user area, returning `false` on OOM or
+    /// mapping conflict without leaving partial mappings behind.
+    pub fn try_insert_framed_area(
+        &mut self,
+        start_va: VirtAddr,
+        end_va: VirtAddr,
+        permission: MapPermission,
+    ) -> bool {
+        let mut map_area = MapArea::new(start_va, end_va, MapType::Framed, permission);
+        for vpn in map_area.vpn_range {
+            if !map_area.map_one_checked(&mut self.page_table, vpn) {
+                let mapped_vpns: alloc::vec::Vec<VirtPageNum> =
+                    map_area.data_frames.keys().copied().collect();
+                for mapped_vpn in mapped_vpns {
+                    map_area.unmap_one(&mut self.page_table, mapped_vpn);
+                }
+                return false;
+            }
+        }
+        self.areas.push(map_area);
+        true
+    }
+
     /// Assume that no conflicts.
     pub fn insert_framed_area(
         &mut self,
@@ -292,212 +315,125 @@ impl MemorySet {
         }
     }
 
-    fn map_elf_loads(
+    fn map_validated_elf_image(
         memory_set: &mut Self,
-        elf: &xmas_elf::ElfFile,
-        load_bias: usize,
-    ) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-        let elf_header = elf.header;
-        let ph_count = elf_header.pt2.ph_count();
-        let ph_offset = elf_header.pt2.ph_offset() as usize;
-        let ph_entry_size = elf_header.pt2.ph_entry_size() as usize;
-        let mut phdr = 0usize;
-        let mut tls_vaddr = 0usize;
-        let mut tls_filesz = 0usize;
-        let mut tls_memsz = 0usize;
-        let mut tls_align = 1usize;
-        let mut max_end_vpn = VirtPageNum(0);
-        for i in 0..ph_count {
-            let ph = elf.program_header(i).unwrap();
-            let ph_type = ph.get_type().unwrap();
-            if ph_type == xmas_elf::program::Type::Tls {
-                tls_vaddr = load_bias + ph.virtual_addr() as usize;
-                tls_filesz = ph.file_size() as usize;
-                tls_memsz = ph.mem_size() as usize;
-                tls_align = ph.align() as usize;
-            }
-            if ph_type == xmas_elf::program::Type::Load {
-                let file_start = ph.offset() as usize;
-                let file_end = file_start + ph.file_size() as usize;
-                if phdr == 0 && ph_offset >= file_start && ph_offset < file_end {
-                    phdr = load_bias + ph.virtual_addr() as usize + (ph_offset - file_start);
-                }
-                let start_va: VirtAddr = (load_bias + ph.virtual_addr() as usize).into();
-                let end_va: VirtAddr =
-                    (load_bias + (ph.virtual_addr() + ph.mem_size()) as usize).into();
-                let mut map_perm = MapPermission::U;
-                let ph_flags = ph.flags();
-                if ph_flags.is_read() {
-                    map_perm |= MapPermission::R;
-                }
-                if ph_flags.is_write() {
-                    map_perm |= MapPermission::W;
-                }
-                if ph_flags.is_execute() {
-                    map_perm |= MapPermission::X;
-                }
-                let map_area = MapArea::new(start_va, end_va, MapType::Framed, map_perm);
-                let end_vpn = map_area.vpn_range.get_end();
-                if end_vpn > max_end_vpn {
-                    max_end_vpn = end_vpn;
-                }
-                memory_set.push(map_area, None);
-                let area = memory_set.areas.last_mut().unwrap();
-                area.copy_data_with_offset(
-                    &mut memory_set.page_table,
-                    start_va.page_offset(),
-                    &elf.input[ph.offset() as usize..(ph.offset() + ph.file_size()) as usize],
-                );
-                if ph_flags.is_execute() {
-                    let mut exec_pages = alloc::vec::Vec::new();
-                    for vpn in area.vpn_range {
-                        if let Some(pte) = memory_set.page_table.translate(vpn) {
-                            exec_pages.push(pte.ppn().get_bytes_array());
+        image_plan: &crate::task::elf_loader::ElfImagePlan,
+        image_bytes: &[u8],
+    ) -> Result<(), crate::task::elf_loader::ElfLoadError> {
+        use crate::task::elf_loader::ElfLoadError;
+        use super::StepByOne;
+
+        for seg in &image_plan.segments {
+            let start_va = VirtAddr::from(seg.start_va);
+            let end_va = VirtAddr::from(seg.end_va);
+            let start_vpn = start_va.floor();
+            let end_vpn = end_va.ceil();
+            let pte_flags =
+                PTEFlags::from_bits(seg.perm.bits()).ok_or(ElfLoadError::InvalidFormat)?;
+
+            let mut run_start: Option<VirtPageNum> = None;
+            for vpn in VPNRange::new(start_vpn, end_vpn) {
+                if memory_set.page_table.translate(vpn).is_some() {
+                    if let Some(run) = run_start.take() {
+                        if !memory_set.try_insert_framed_area(run.into(), vpn.into(), seg.perm) {
+                            return Err(ElfLoadError::OutOfMemory);
                         }
                     }
-                    crate::arch::patch_user_exec_pages(&mut exec_pages);
+                    // Adjacent PT_LOAD segments (e.g. --nmagic) may legitimately share a
+                    // 4 KiB boundary page: widen both PTE and owning MapArea permissions.
+                    memory_set.page_table.add_flags(vpn, pte_flags);
+                    for area in memory_set.areas.iter_mut() {
+                        if area.contains(vpn) {
+                            area.map_perm |= seg.perm;
+                        }
+                    }
+                } else if run_start.is_none() {
+                    run_start = Some(vpn);
                 }
             }
+            if let Some(run) = run_start {
+                if !memory_set.try_insert_framed_area(run.into(), end_vpn.into(), seg.perm) {
+                    return Err(ElfLoadError::OutOfMemory);
+                }
+            }
+
+            let src = image_bytes
+                .get(seg.file_start..seg.file_end)
+                .ok_or(ElfLoadError::InvalidFormat)?;
+            if !src.is_empty() {
+                let mut copied = 0usize;
+                let mut current_vpn = start_vpn;
+                let mut page_offset = start_va.page_offset();
+                while copied < src.len() {
+                    let copy_len = (PAGE_SIZE - page_offset).min(src.len() - copied);
+                    let pte = memory_set
+                        .page_table
+                        .translate(current_vpn)
+                        .ok_or(ElfLoadError::InvalidFormat)?;
+                    let dst = &mut pte.ppn().get_bytes_array()[page_offset..page_offset + copy_len];
+                    dst.copy_from_slice(&src[copied..copied + copy_len]);
+                    copied += copy_len;
+                    current_vpn.step();
+                    page_offset = 0;
+                }
+            }
+
+            if seg.executable {
+                let mut exec_pages = alloc::vec::Vec::new();
+                for vpn in VPNRange::new(start_vpn, end_vpn) {
+                    if let Some(pte) = memory_set.page_table.translate(vpn) {
+                        exec_pages.push(pte.ppn().get_bytes_array());
+                    }
+                }
+                crate::arch::patch_user_exec_pages(&mut exec_pages);
+            }
         }
-        (
-            phdr,
-            ph_entry_size,
-            ph_count as usize,
-            tls_vaddr,
-            tls_filesz,
-            tls_memsz,
-            tls_align,
-            usize::from(VirtAddr::from(max_end_vpn)),
-        )
+        Ok(())
     }
 
-    /// Include sections in elf and trampoline and TrapContext and user stack,
-    /// also returns user_sp_base and entry point.
-    pub fn from_elf(elf_data: &[u8]) -> (Self, usize, ElfInfo) {
-        let mut memory_set = Self::new_bare();
-        memory_set.map_trampoline();
-        let elf = xmas_elf::ElfFile::new(elf_data).unwrap();
-        let elf_header = elf.header;
-        let magic = elf_header.pt1.magic;
-        assert_eq!(magic, [0x7f, 0x45, 0x4c, 0x46], "invalid elf!");
-        let (
-            phdr,
-            ph_entry_size,
-            ph_count,
-            tls_vaddr,
-            tls_filesz,
-            tls_memsz,
-            tls_align,
-            max_end_va,
-        ) = Self::map_elf_loads(&mut memory_set, &elf, 0);
-        Self::finish_elf_load(
-            memory_set,
-            elf.header.pt2.entry_point() as usize,
-            elf.header.pt2.entry_point() as usize,
-            phdr,
-            ph_entry_size,
-            ph_count,
-            0,
-            tls_vaddr,
-            tls_filesz,
-            tls_memsz,
-            tls_align,
-            max_end_va,
-        )
-    }
+    /// Build a fresh user address space from a pre-validated [`LoadedElf`].
+    ///
+    /// Performs zero panicking `.unwrap()` calls on ELF content or page
+    /// allocation, merges permissions on boundary-shared `PT_LOAD` pages, and
+    /// returns `Err(ElfLoadError::OutOfMemory)` if physical frames run out.
+    pub fn try_from_loaded_elf(
+        loaded: &crate::task::elf_loader::LoadedElf,
+    ) -> Result<(Self, usize, ElfInfo), crate::task::elf_loader::ElfLoadError> {
+        use crate::task::elf_loader::{ElfInterp, ElfLoadError};
 
-    /// Load an ELF together with its PT_INTERP dynamic loader.
-    pub fn from_elf_with_interp(elf_data: &[u8], interp_data: &[u8]) -> (Self, usize, ElfInfo) {
-        const INTERP_BASE: usize = 0x4000_0000;
-        let mut memory_set = Self::new_bare();
-        memory_set.map_trampoline();
-        let elf = xmas_elf::ElfFile::new(elf_data).unwrap();
-        let interp = xmas_elf::ElfFile::new(interp_data).unwrap();
-        assert_eq!(
-            elf.header.pt1.magic,
-            [0x7f, 0x45, 0x4c, 0x46],
-            "invalid elf!"
-        );
-        assert_eq!(
-            interp.header.pt1.magic,
-            [0x7f, 0x45, 0x4c, 0x46],
-            "invalid interpreter elf!"
-        );
-        let (
-            phdr,
-            ph_entry_size,
-            ph_count,
-            tls_vaddr,
-            tls_filesz,
-            tls_memsz,
-            tls_align,
-            app_end_va,
-        ) = Self::map_elf_loads(&mut memory_set, &elf, 0);
-        let (_, _, _, _, _, _, _, interp_end_va) =
-            Self::map_elf_loads(&mut memory_set, &interp, INTERP_BASE);
-        Self::finish_elf_load(
-            memory_set,
-            INTERP_BASE + interp.header.pt2.entry_point() as usize,
-            elf.header.pt2.entry_point() as usize,
-            phdr,
-            ph_entry_size,
-            ph_count,
-            INTERP_BASE,
-            tls_vaddr,
-            tls_filesz,
-            tls_memsz,
-            tls_align,
-            app_end_va.max(interp_end_va),
-        )
-    }
+        let mut memory_set = Self::try_new_bare().ok_or(ElfLoadError::OutOfMemory)?;
+        if !memory_set.try_map_trampoline() {
+            return Err(ElfLoadError::OutOfMemory);
+        }
 
-    fn finish_elf_load(
-        mut memory_set: Self,
-        entry: usize,
-        at_entry: usize,
-        phdr: usize,
-        ph_entry_size: usize,
-        ph_count: usize,
-        at_base: usize,
-        tls_vaddr: usize,
-        tls_filesz: usize,
-        tls_memsz: usize,
-        tls_align: usize,
-        max_end_va: usize,
-    ) -> (Self, usize, ElfInfo) {
-        let heap_bottom: usize = max_end_va;
-        let mut user_stack_base: usize = heap_bottom + 0x0100_0000;
-        let mut tls_base = 0usize;
-        if tls_memsz != 0 {
-            tls_base = user_stack_base;
-            let tls_len = (0x1000usize).max(0x800 + tls_memsz + 256);
-            let tls_len = (tls_len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-            memory_set.insert_framed_area(
+        Self::map_validated_elf_image(
+            &mut memory_set,
+            &loaded.plan.app,
+            loaded.image.as_slice(),
+        )?;
+
+        if let (Some(interp_plan), ElfInterp::Loaded(interp_image)) =
+            (&loaded.plan.interp, &loaded.interp)
+        {
+            Self::map_validated_elf_image(
+                &mut memory_set,
+                interp_plan,
+                interp_image.as_slice(),
+            )?;
+        }
+
+        if let Some((tls_base, tls_end)) = loaded.plan.tls_region {
+            if !memory_set.try_insert_framed_area(
                 tls_base.into(),
-                (tls_base + tls_len).into(),
+                tls_end.into(),
                 MapPermission::R | MapPermission::W | MapPermission::U,
-            );
-            user_stack_base = tls_base + tls_len + PAGE_SIZE;
+            ) {
+                return Err(ElfLoadError::OutOfMemory);
+            }
         }
+
         memory_set.map_user_kernel_mappings();
-        (
-            memory_set,
-            user_stack_base,
-            ElfInfo {
-                entry,
-                at_entry,
-                phdr,
-                phent: ph_entry_size,
-                phnum: ph_count,
-                at_base,
-                tls_vaddr,
-                tls_filesz,
-                tls_memsz,
-                tls_align,
-                tls_base,
-                heap_bottom,
-            },
-        )
+        Ok((memory_set, loaded.plan.user_stack_base, loaded.plan.info))
     }
 
     /// Create a new address space by copying user mappings from an existing process.

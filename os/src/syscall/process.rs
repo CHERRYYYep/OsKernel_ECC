@@ -581,7 +581,16 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
         "kernel:pid[{}] sys_exec",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
+    if path.is_null() {
+        return -14;
+    }
     let token = current_user_token();
+    if PageTable::from_token(token)
+        .translate_va(VirtAddr::from(path as usize))
+        .is_none()
+    {
+        return -14;
+    }
     let raw_path = translated_str(token, path);
     let mut path = resolve_exec_path(raw_path.as_str());
     let mut args_vec: Vec<String> = Vec::new();
@@ -684,39 +693,13 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
         Err(err) => return err.to_errno(),
     };
     let process = current_process();
-    {
-        let mut inner = process.inner_exclusive_access();
-        inner.exe_path = path.clone();
-    }
     let envs = if envs_vec.is_empty() {
         None
     } else {
         Some(envs_vec)
     };
-    match loaded.interp {
-        crate::task::elf_loader::ElfInterp::Loaded(interp_data) => {
-            if let Some(envs) = envs {
-                process.exec_with_interp_env(
-                    loaded.image.as_slice(),
-                    interp_data.as_slice(),
-                    args_vec,
-                    envs,
-                );
-            } else {
-                process.exec_with_interp(
-                    loaded.image.as_slice(),
-                    interp_data.as_slice(),
-                    args_vec,
-                );
-            }
-        }
-        crate::task::elf_loader::ElfInterp::None => {
-            if let Some(envs) = envs {
-                process.exec_with_env(loaded.image.as_slice(), args_vec, envs);
-            } else {
-                process.exec(loaded.image.as_slice(), args_vec);
-            }
-        }
+    if let Err(err) = process.try_exec(&loaded, args_vec, envs, path) {
+        return err.to_errno();
     }
     // Linux ELF entry receives argc/argv on the user stack. Keep a0 zero so
     // glibc does not treat argc as the rtld_fini callback at process exit.
@@ -1415,17 +1398,11 @@ pub fn sys_spawn(path_ptr: *const u8) -> isize {
         Ok(loaded) => loaded,
         Err(err) => return err.to_errno(),
     };
-    let interp_slice = match &loaded.interp {
-        crate::task::elf_loader::ElfInterp::Loaded(interp) => Some(interp.as_slice()),
-        crate::task::elf_loader::ElfInterp::None => None,
-    };
     let current = current_process();
-    let child = current.spawn_child(
-        loaded.image.as_slice(),
-        interp_slice,
-        alloc::vec![path.clone()],
-        path,
-    );
+    let child = match current.try_spawn_child(&loaded, alloc::vec![path.clone()], path) {
+        Ok(child) => child,
+        Err(err) => return err.to_errno(),
+    };
     child.getpid() as isize
 }
 

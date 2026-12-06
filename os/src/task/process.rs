@@ -1,6 +1,7 @@
 //! Implementation of  [`ProcessControlBlock`]
 
-use super::id::RecycleAllocator;
+use super::elf_loader::{ElfLoadError, LoadedElf};
+use super::id::{RecycleAllocator, TaskUserRes};
 use super::manager::insert_into_pid2process;
 use super::TaskControlBlock;
 use super::{add_task, SignalFlags};
@@ -189,7 +190,7 @@ impl ProcessControlBlock {
         let task = Arc::new(TaskControlBlock::new(
             Arc::clone(process),
             ustack_base,
-            true,
+            false,
         ));
         let task_inner = task.inner_exclusive_access();
         let trap_cx = task_inner.get_trap_cx();
@@ -341,96 +342,23 @@ impl ProcessControlBlock {
     pub fn inner_exclusive_access(&self) -> RefMut<'_, ProcessControlBlockInner> {
         self.inner.exclusive_access()
     }
-    /// new process from elf file
-    pub fn new(elf_data: &[u8]) -> Arc<Self> {
-        trace!("kernel: ProcessControlBlock::new");
-        // memory_set with elf program headers/trampoline/trap context/user stack
-        let (memory_set, ustack_base, elf_info) = MemorySet::from_elf(elf_data);
-        // allocate a pid
+    /// Fallibly spawn a top-level user process from a validated [`LoadedElf`]
+    /// with argv and cwd supplied by the kernel.
+    pub fn try_spawn_root(
+        loaded: &LoadedElf,
+        args: Vec<String>,
+        cwd: String,
+    ) -> Result<Arc<Self>, ElfLoadError> {
+        let (mut memory_set, ustack_base, elf_info) = MemorySet::try_from_loaded_elf(loaded)?;
+        if !TaskUserRes::try_alloc_in_memory_set(&mut memory_set, ustack_base, 0) {
+            return Err(ElfLoadError::OutOfMemory);
+        }
         let pid_handle = pid_alloc();
         let pid_value = pid_handle.0;
         let process = Arc::new(Self {
             pid: pid_handle,
-            inner: unsafe {
-                UPSafeCell::new(ProcessControlBlockInner {
-                    is_zombie: false,
-                    memory_set,
-                    parent: None,
-                    children: Vec::new(),
-                    exit_code: 0,
-                    fd_table: vec![
-                        // 0 -> stdin
-                        Some(Arc::new(Stdin)),
-                        // 1 -> stdout
-                        Some(Arc::new(Stdout)),
-                        // 2 -> stderr
-                        Some(Arc::new(Stdout)),
-                    ],
-                    fd_flags: vec![0, 1, 1],
-                    fd_limit: MAX_FD,
-                    cwd: String::from("/"),
-                    exe_path: String::new(),
-                    pgid: 0,
-                    uid: 0,
-                    euid: 0,
-                    suid: 0,
-                    gid: 0,
-                    egid: 0,
-                    sgid: 0,
-                    umask: 0,
-                    signals: SignalFlags::empty(),
-                    sigactions: [[0; 4]; 65],
-                    sigmask: 0,
-                    robust_list: 0,
-                    alarm_deadline_us: None,
-                    time_namespace: TimeNamespace::default(),
-                    time_namespace_for_children: TimeNamespace::default(),
-                    heap_bottom: elf_info.heap_bottom,
-                    program_brk: elf_info.heap_bottom,
-                    next_mmap: 0x1000_0000,
-                    next_linux_tid: pid_value + 1,
-                    mmap_files: Vec::new(),
-                    tasks: Vec::new(),
-                    task_res_allocator: RecycleAllocator::new(),
-                    managed_root: false,
-                })
-            },
-        });
-        process.inner_exclusive_access().pgid = process.getpid();
-        Self::init_main_task(&process, ustack_base, elf_info, Vec::new());
-        process
-    }
-
-    /// spawn a top-level user process with argv and cwd supplied by the kernel.
-    pub fn spawn_root(elf_data: &[u8], args: Vec<String>, cwd: String) -> Arc<Self> {
-        Self::spawn_root_inner(elf_data, None, args, cwd)
-    }
-
-    /// Spawn a top-level user process with an ELF interpreter preloaded.
-    pub fn spawn_root_with_interp(
-        elf_data: &[u8],
-        interp_data: &[u8],
-        args: Vec<String>,
-        cwd: String,
-    ) -> Arc<Self> {
-        Self::spawn_root_inner(elf_data, Some(interp_data), args, cwd)
-    }
-
-    fn spawn_root_inner(
-        elf_data: &[u8],
-        interp_data: Option<&[u8]>,
-        args: Vec<String>,
-        cwd: String,
-    ) -> Arc<Self> {
-        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
-            MemorySet::from_elf_with_interp(elf_data, interp_data)
-        } else {
-            MemorySet::from_elf(elf_data)
-        };
-        let pid_handle = pid_alloc();
-        let pid_value = pid_handle.0;
-        let process = Arc::new(Self {
-            pid: pid_handle,
+            // SAFETY: `UPSafeCell` enforces single-hart interior mutability for
+            // process state initialized before publishing to the scheduler.
             inner: unsafe {
                 UPSafeCell::new(ProcessControlBlockInner {
                     is_zombie: false,
@@ -475,29 +403,27 @@ impl ProcessControlBlock {
         });
         process.inner_exclusive_access().pgid = process.getpid();
         Self::init_main_task(&process, ustack_base, elf_info, args);
-        process
+        Ok(process)
     }
 
-    /// Spawn a child process directly from a validated ELF image (and optional
-    /// dynamic interpreter) without cloning the parent's user address space.
+    /// Fallibly spawn a child process directly from a validated [`LoadedElf`]
+    /// without cloning the parent's user address space.
     ///
     /// Inherits parent credentials, working directory, process group, and
     /// non-`O_CLOEXEC` file descriptors, resets signal handlers to default, and
-    /// only publishes the child to `PID2PROCESS` and the scheduler after its
-    /// address space, stack, and initial `TrapContext` are fully constructed.
-    pub fn spawn_child(
+    /// only allocates a PID or publishes the child after its address space,
+    /// stack, and trap context page are fully constructed.
+    pub fn try_spawn_child(
         self: &Arc<Self>,
-        elf_data: &[u8],
-        interp_data: Option<&[u8]>,
+        loaded: &LoadedElf,
         args: Vec<String>,
         exe_path: String,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, ElfLoadError> {
         const LINUX_O_CLOEXEC: u32 = 0x80000;
-        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
-            MemorySet::from_elf_with_interp(elf_data, interp_data)
-        } else {
-            MemorySet::from_elf(elf_data)
-        };
+        let (mut memory_set, ustack_base, elf_info) = MemorySet::try_from_loaded_elf(loaded)?;
+        if !TaskUserRes::try_alloc_in_memory_set(&mut memory_set, ustack_base, 0) {
+            return Err(ElfLoadError::OutOfMemory);
+        }
         let pid_handle = pid_alloc();
         let pid_value = pid_handle.0;
         let child = {
@@ -518,7 +444,7 @@ impl ProcessControlBlock {
             let child = Arc::new(Self {
                 pid: pid_handle,
                 // SAFETY: `UPSafeCell` upholds single-hart interior mutability
-                // invariants consistent with `ProcessControlBlock::new`/`fork`.
+                // invariants consistent with `try_spawn_root` and `fork`.
                 inner: unsafe {
                     UPSafeCell::new(ProcessControlBlockInner {
                         is_zombie: false,
@@ -561,59 +487,38 @@ impl ProcessControlBlock {
             child
         };
         Self::init_main_task(&child, ustack_base, elf_info, args);
-        child
+        Ok(child)
     }
 
-    /// Only support processes with a single thread.
-    pub fn exec(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>) {
-        self.exec_inner(elf_data, None, args, None);
-    }
-
-    /// Replace the process image with an ELF and a separately loaded interpreter.
-    pub fn exec_with_interp(
+    /// Atomically replace this single-threaded process image from a validated
+    /// [`LoadedElf`].
+    ///
+    /// Builds the new `MemorySet`, user stack, and trap-context frame *before*
+    /// mutating the caller's address space or `exe_path`, so any mapping or
+    /// out-of-memory error leaves the caller completely intact.
+    pub fn try_exec(
         self: &Arc<Self>,
-        elf_data: &[u8],
-        interp_data: &[u8],
-        args: Vec<String>,
-    ) {
-        self.exec_inner(elf_data, Some(interp_data), args, None);
-    }
-
-    /// Replace the process image and provide an explicit environment.
-    pub fn exec_with_env(self: &Arc<Self>, elf_data: &[u8], args: Vec<String>, envs: Vec<String>) {
-        self.exec_inner(elf_data, None, args, Some(envs));
-    }
-
-    /// Replace the process image with an interpreter and an explicit environment.
-    pub fn exec_with_interp_env(
-        self: &Arc<Self>,
-        elf_data: &[u8],
-        interp_data: &[u8],
-        args: Vec<String>,
-        envs: Vec<String>,
-    ) {
-        self.exec_inner(elf_data, Some(interp_data), args, Some(envs));
-    }
-
-    fn exec_inner(
-        self: &Arc<Self>,
-        elf_data: &[u8],
-        interp_data: Option<&[u8]>,
+        loaded: &LoadedElf,
         args: Vec<String>,
         envs: Option<Vec<String>>,
-    ) {
-        trace!("kernel: exec");
-        assert_eq!(self.inner_exclusive_access().thread_count(), 1);
-        // memory_set with elf program headers/trampoline/trap context/user stack
-        trace!("kernel: exec .. MemorySet::from_elf");
-        let (memory_set, ustack_base, elf_info) = if let Some(interp_data) = interp_data {
-            MemorySet::from_elf_with_interp(elf_data, interp_data)
-        } else {
-            MemorySet::from_elf(elf_data)
+        exe_path: String,
+    ) -> Result<(), ElfLoadError> {
+        trace!("kernel: try_exec");
+        let (task, task_tid) = {
+            let inner = self.inner_exclusive_access();
+            assert_eq!(inner.thread_count(), 1);
+            let task = inner.get_task(0);
+            let tid = task.inner_exclusive_access().res.as_ref().unwrap().tid;
+            (task, tid)
         };
-        // substitute memory_set: detach hardware page-table root CSR from the
-        // old user root page table before dropping it.
-        trace!("kernel: exec .. substitute memory_set");
+        trace!("kernel: try_exec .. MemorySet::try_from_loaded_elf");
+        let (mut memory_set, ustack_base, elf_info) = MemorySet::try_from_loaded_elf(loaded)?;
+        if !TaskUserRes::try_alloc_in_memory_set(&mut memory_set, ustack_base, task_tid) {
+            return Err(ElfLoadError::OutOfMemory);
+        }
+        // Point of no return: detach hardware page-table root CSR from the old
+        // user root page table before dropping it.
+        trace!("kernel: try_exec .. substitute memory_set");
         #[cfg(target_arch = "riscv64")]
         crate::arch::paging::activate_token(crate::mm::kernel_token());
         #[cfg(target_arch = "loongarch64")]
@@ -621,30 +526,25 @@ impl ProcessControlBlock {
         {
             let mut inner = self.inner_exclusive_access();
             inner.memory_set = memory_set;
+            inner.exe_path = exe_path;
             inner.heap_bottom = elf_info.heap_bottom;
             inner.program_brk = elf_info.heap_bottom;
             inner.next_mmap = 0x1000_0000;
             inner.next_linux_tid = self.getpid() + 1;
             inner.mmap_files.clear();
         }
-        // then we alloc user resource for main thread again
-        // since memory_set has been changed
-        trace!("kernel: exec .. alloc user resource for main thread again");
-        let task = self.inner_exclusive_access().get_task(0);
         let mut task_inner = task.inner_exclusive_access();
         task_inner.res.as_mut().unwrap().ustack_base = ustack_base;
-        task_inner.res.as_mut().unwrap().alloc_user_res();
         task_inner.trap_cx_ppn = task_inner.res.as_mut().unwrap().trap_cx_ppn();
-        trace!("kernel: exec .. push arguments on user stack");
+        trace!("kernel: try_exec .. push arguments on user stack");
         let (user_sp, _argc, _argv_base, tp) = Self::push_args(
             self,
-            args.clone(),
+            args,
             envs,
             task_inner.res.as_mut().unwrap().ustack_top(),
             elf_info,
         );
-        // initialize trap_cx
-        trace!("kernel: exec .. initialize trap_cx");
+        trace!("kernel: try_exec .. initialize trap_cx");
         let kstack_top = task.kstack.get_top();
         let mut trap_cx = TrapContext::app_init_context(
             elf_info.entry,
@@ -656,6 +556,7 @@ impl ProcessControlBlock {
         trap_cx.set_thread_pointer(tp);
         *task_inner.get_trap_cx() = trap_cx;
         crate::arch::sync_exec_code();
+        Ok(())
     }
 
     /// Only support processes with a single thread.

@@ -46,6 +46,13 @@ pub struct MemorySet {
 }
 
 impl MemorySet {
+    /// Fallibly create a new empty `MemorySet`, returning `None` on OOM.
+    pub fn try_new_bare() -> Option<Self> {
+        Some(Self {
+            page_table: PageTable::try_new()?,
+            areas: Vec::new(),
+        })
+    }
     /// Create a new empty `MemorySet`.
     pub fn new_bare() -> Self {
         Self {
@@ -67,13 +74,13 @@ impl MemorySet {
         }
         self.areas.push(map_area);
     }
-    /// Map per-architecture user trampoline pages (not tracked in `self.areas`).
+    /// Fallibly map per-architecture user trampoline pages (not tracked in `self.areas`).
     ///
     /// - RISC-V 64 runs a higher-half kernel with shared `L2[256..512]` and needs
     ///   no user trampoline page.
     /// - LoongArch64 runs its kernel in hardware `DMW1` and only maps the
     ///   user-executable `rt_sigreturn` stub at `SIGRETURN_TRAMPOLINE`.
-    pub(super) fn map_trampoline(&mut self) {
+    pub(super) fn try_map_trampoline(&mut self) -> bool {
         #[cfg(target_arch = "loongarch64")]
         {
             extern "C" {
@@ -82,12 +89,24 @@ impl MemorySet {
             let sigtramp_pa = crate::arch::paging::kernel_to_phys_addr(
                 loongarch_sigreturn_trampoline as *const () as usize,
             );
-            self.page_table.map(
+            return self.page_table.try_map(
                 VirtAddr::from(crate::arch::paging::SIGRETURN_TRAMPOLINE).into(),
                 PhysAddr::from(sigtramp_pa).into(),
                 PTEFlags::R | PTEFlags::X | PTEFlags::U,
             );
         }
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            true
+        }
+    }
+
+    /// Map per-architecture user trampoline pages (not tracked in `self.areas`).
+    pub(super) fn map_trampoline(&mut self) {
+        assert!(
+            self.try_map_trampoline(),
+            "map_trampoline failed due to out of memory or conflict"
+        );
     }
     /// Build the kernel address space.
     ///
@@ -247,12 +266,18 @@ impl MapArea {
     }
 
     pub(super) fn map_one_checked(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) -> bool {
+        let Some(pte_flags) = PTEFlags::from_bits(self.map_perm.bits) else {
+            return false;
+        };
         let ppn: PhysPageNum;
         match self.map_type {
             MapType::Identical => {
                 let va: usize = VirtAddr::from(vpn).into();
                 let pa = crate::arch::paging::kernel_to_phys_addr(va);
                 ppn = PhysAddr::from(pa).floor();
+                if !page_table.try_map(vpn, ppn, pte_flags) {
+                    return false;
+                }
             }
             MapType::Framed => {
                 let Some(frame) = frame_alloc() else {
@@ -260,11 +285,12 @@ impl MapArea {
                 };
                 let frame = Arc::new(frame);
                 ppn = frame.ppn;
+                if !page_table.try_map(vpn, ppn, pte_flags) {
+                    return false;
+                }
                 self.data_frames.insert(vpn, frame);
             }
         }
-        let pte_flags = PTEFlags::from_bits(self.map_perm.bits).unwrap();
-        page_table.map(vpn, ppn, pte_flags);
         true
     }
     pub fn map_one(&mut self, page_table: &mut PageTable, vpn: VirtPageNum) {

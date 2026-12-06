@@ -78,17 +78,14 @@ fn run_init_tasks() -> ! {
             };
             let args = vec![String::from(user_path)];
             let cwd = String::from(user_cwd(user_path));
-            let process = match loaded.interp {
-                task::elf_loader::ElfInterp::Loaded(interp) => {
-                    task::ProcessControlBlock::spawn_root_with_interp(
-                        loaded.image.as_slice(),
-                        interp.as_slice(),
-                        args,
-                        cwd,
-                    )
-                }
-                task::elf_loader::ElfInterp::None => {
-                    task::ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+            let process = match task::ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
+                Ok(process) => process,
+                Err(err) => {
+                    println!(
+                        "[kernel] failed to spawn user binary {}: {:?}",
+                        user_path, err
+                    );
+                    arch::platform::exit_failure();
                 }
             };
             process.inner_exclusive_access().exe_path = String::from(user_path);

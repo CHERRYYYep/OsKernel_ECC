@@ -582,17 +582,12 @@ fn spawn_next_action() -> bool {
                         continue;
                     }
                 };
-                let proc = match loaded.interp {
-                    super::elf_loader::ElfInterp::Loaded(interp_image) => {
-                        ProcessControlBlock::spawn_root_with_interp(
-                            loaded.image.as_slice(),
-                            interp_image.as_slice(),
-                            args,
-                            cwd,
-                        )
-                    }
-                    super::elf_loader::ElfInterp::None => {
-                        ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+                let proc = match ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
+                    Ok(proc) => proc,
+                    Err(err) => {
+                        println!("[test] spawn fail {} ({:?})", display, err);
+                        RUNNER_STATE.exclusive_access().failed += 1;
+                        continue;
                     }
                 };
                 proc.inner_exclusive_access().exe_path = path;
@@ -650,17 +645,11 @@ pub fn add_shell_initproc() {
         }
     };
     let args = vec![String::from("busybox"), String::from("sh"), String::from("-i")];
-    let proc = match loaded.interp {
-        super::elf_loader::ElfInterp::Loaded(interp_image) => {
-            ProcessControlBlock::spawn_root_with_interp(
-                loaded.image.as_slice(),
-                interp_image.as_slice(),
-                args,
-                cwd,
-            )
-        }
-        super::elf_loader::ElfInterp::None => {
-            ProcessControlBlock::spawn_root(loaded.image.as_slice(), args, cwd)
+    let proc = match ProcessControlBlock::try_spawn_root(&loaded, args, cwd) {
+        Ok(proc) => proc,
+        Err(err) => {
+            println!("[kernel] shell spawn failed for {}: {:?}", path, err);
+            exit_failure();
         }
     };
     proc.inner_exclusive_access().exe_path = path;
