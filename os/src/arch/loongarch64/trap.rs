@@ -23,9 +23,6 @@ const CSR_TLBRENTRY: usize = 0x88;
 const CSR_TLBRELO0: usize = 0x8c;
 const CSR_TLBRELO1: usize = 0x8d;
 const CSR_TLBREHI: usize = 0x8e;
-const DMW_PABITS: usize = 48;
-const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
-const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
 
 const ESTAT_IS_MASK: usize = 0x1fff;
 const ESTAT_IS_TI: usize = 1 << 11;
@@ -124,17 +121,22 @@ fn enable_fpu() {
 }
 
 /// Set the trap entry and TLB refill vector used while executing in kernel mode.
+///
+/// `CSR.EENTRY` points directly at `loongarch_trap_entry` inside hardware
+/// `DMW1` (`0x9000_0000_9000_xxxx`), so trap entry never uses page tables or
+/// TLB. `CSR.TLBRENTRY` uses the physical address of `loongarch_tlb_refill_entry`
+/// because TLB refill exceptions execute in `DA = 1` direct physical mode.
 pub fn set_kernel_trap_entry() {
     let entry = loongarch_trap_entry as *const () as usize;
-    let refill_entry = loongarch_tlb_refill_entry as *const () as usize;
-    let refill_alias = DMW1_BASE | (refill_entry & PA_MASK);
+    let refill_entry = super::paging::kernel_to_phys_addr(
+        loongarch_tlb_refill_entry as *const () as usize,
+    );
     unsafe {
-        // SAFETY: `loongarch_trap_entry` and `loongarch_tlb_refill_entry` are
-        // linked in the kernel text image; `CSR.TLBRENTRY` uses the cached
-        // `DMW1` direct-map alias so TLB refill never depends on translated
-        // mappings.
+        // SAFETY: `loongarch_trap_entry` is in `DMW1` kernel `.text`, and
+        // `refill_entry` is the 64-byte-aligned physical entry of
+        // `loongarch_tlb_refill_entry`.
         asm!("csrwr {entry}, 0xc", entry = inout(reg) entry => _);
-        asm!("csrwr {entry}, 0x88", entry = inout(reg) refill_alias => _);
+        asm!("csrwr {entry}, 0x88", entry = inout(reg) refill_entry => _);
     }
 }
 
@@ -194,14 +196,13 @@ pub fn restore_va(_trampoline: usize) -> usize {
 }
 
 /// Jump to the LoongArch64 trap restore path.
-pub fn jump_to_restore(_restore_va: usize, trap_cx_user_va: usize, user_token: usize) -> ! {
-    crate::arch::paging::activate_token_and_enable_paging(user_token);
-    let context = trap_cx_user_va as *const TrapContext;
+pub fn jump_to_restore(_restore_va: usize, trap_cx_ptr: usize, user_token: usize) -> ! {
+    crate::arch::paging::activate_user_token_if_needed(user_token);
+    let context = trap_cx_ptr as *const TrapContext;
     unsafe {
-        // SAFETY: The generic scheduler passes the current task's trap-context
-        // user virtual address from the active user address space. The
-        // LoongArch64 restore assembly reads the fixed `TrapContext` layout and
-        // returns with `ertn`.
+        // SAFETY: `trap_cx_ptr` is the `DMW1` direct-mapped kernel address of
+        // the current task's `TrapContext`, so restoring never faults or misses
+        // in the TLB before `ertn` returns to PLV3.
         loongarch_restore_from_trap_context(context);
     }
 }
@@ -247,8 +248,10 @@ fn handle_scheduled_user_trap(
     badv: usize,
     is_timer_irq: bool,
 ) -> ! {
+    // Kernel code, data, heap, and stacks run directly in hardware `DMW1`, and
+    // MMIO runs in `DMW0`, so `CSR.PGDL` stays intact across traps without any
+    // page-table switch or TLB flush.
     save_user_trap_context(context);
-    crate::arch::paging::activate_token(crate::mm::kernel_token());
 
     if is_timer_irq {
         crate::timer::set_next_trigger();

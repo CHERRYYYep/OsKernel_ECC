@@ -404,6 +404,7 @@ loongarch_tlb_refill_entry:
     ertn
 
 1:
+    beqz $t6, 2f
     srli.d $t3, $t1, 36
     andi $t3, $t3, 0xff8
     add.d $t4, $t8, $t3

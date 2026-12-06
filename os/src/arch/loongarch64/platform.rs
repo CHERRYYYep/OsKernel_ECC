@@ -66,13 +66,8 @@ const UART_THR: usize = 0;
 const UART_LSR: usize = 5;
 const UART_LSR_DR: u8 = 1 << 0;
 const UART_LSR_THRE: u8 = 1 << 5;
-const CSR_CRMD: usize = 0x0;
 const CSR_TCFG: usize = 0x41;
 const CSR_TICLR: usize = 0x44;
-const CRMD_PG: usize = 1 << 4;
-const DMW_PABITS: usize = 48;
-const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
-const PA_MASK: usize = (1usize << DMW_PABITS) - 1;
 const TCFG_ENABLE: usize = 1 << 0;
 const TCFG_INITVAL_SHIFT: usize = 2;
 
@@ -203,20 +198,6 @@ unsafe fn write_uart(offset: usize, value: u8) {
     unsafe { write_volatile(mmio_addr(UART_BASE + offset) as *mut u8, value) };
 }
 
-fn mmio_addr(physical: usize) -> usize {
-    if paging_enabled() {
-        DMW0_BASE | (physical & PA_MASK)
-    } else {
-        physical
-    }
-}
-
-fn paging_enabled() -> bool {
-    let crmd: usize;
-    unsafe {
-        // SAFETY: `CSR.CRMD` is readable in kernel privilege. The read only
-        // snapshots processor state and does not access Rust-managed memory.
-        asm!("csrrd {crmd}, {csr}", crmd = out(reg) crmd, csr = const CSR_CRMD, options(nomem, nostack));
-    }
-    crmd & CRMD_PG != 0
+const fn mmio_addr(physical: usize) -> usize {
+    super::paging::phys_to_mmio_addr(physical)
 }

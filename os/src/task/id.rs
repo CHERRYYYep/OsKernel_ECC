@@ -1,10 +1,14 @@
 //! Allocator for pid, task user resource, kernel stack using a simple recycle strategy.
 
 use super::ProcessControlBlock;
-use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAMPOLINE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
+#[cfg(not(target_arch = "loongarch64"))]
+use crate::config::TRAMPOLINE;
+use crate::config::{KERNEL_STACK_SIZE, PAGE_SIZE, TRAP_CONTEXT_BASE, USER_STACK_SIZE};
 #[cfg(target_arch = "loongarch64")]
-use crate::mm::frame_alloc_contiguous;
-use crate::mm::{MapPermission, PhysPageNum, VirtAddr, KERNEL_SPACE};
+use crate::mm::{frame_alloc_contiguous, FrameTracker};
+#[cfg(not(target_arch = "loongarch64"))]
+use crate::mm::KERNEL_SPACE;
+use crate::mm::{MapPermission, PhysPageNum, VirtAddr};
 use crate::sync::UPSafeCell;
 use alloc::{
     sync::{Arc, Weak},
@@ -55,7 +59,11 @@ lazy_static! {
     static ref IDLE_PID_HANDLE: PidHandle = PidHandle(PID_ALLOCATOR.exclusive_access().alloc());
     /// Reserve pid 1 so LTP test processes are not mistaken for init by libc helpers.
     static ref INIT_PID_HANDLE: PidHandle = PidHandle(PID_ALLOCATOR.exclusive_access().alloc());
-    /// Global allocator for kernel stack
+}
+
+#[cfg(not(target_arch = "loongarch64"))]
+lazy_static! {
+    /// Global allocator for mapped kernel stacks (RISC-V 64).
     static ref KSTACK_ALLOCATOR: UPSafeCell<RecycleAllocator> =
         unsafe { UPSafeCell::new(RecycleAllocator::new()) };
 }
@@ -84,41 +92,51 @@ impl Drop for PidHandle {
     }
 }
 
-/// Return (bottom, top) of a kernel stack in kernel space.
+/// Return (bottom, top) of a kernel stack in kernel space (RISC-V 64).
+#[cfg(not(target_arch = "loongarch64"))]
 pub fn kernel_stack_position(kstack_id: usize) -> (usize, usize) {
     let top = TRAMPOLINE - kstack_id * (KERNEL_STACK_SIZE + PAGE_SIZE);
     let bottom = top - KERNEL_STACK_SIZE;
     (bottom, top)
 }
 
-/// Kernel stack for a task
+/// Kernel stack for a task.
+///
+/// - On RISC-V 64, mapped into shared `KERNEL_SPACE` `L2[511]`.
+/// - On LoongArch64, backed directly by contiguous physical frames accessed
+///   through hardware `DMW1` (`0x9000_0000_xxxx_xxxx`) with zero page tables.
+#[cfg(not(target_arch = "loongarch64"))]
 pub struct KernelStack(pub usize);
 
-/// Allocate a kernel stack for a task
+/// Kernel stack for a LoongArch64 task backed directly by `DMW1` frames.
+#[cfg(target_arch = "loongarch64")]
+pub struct KernelStack {
+    frames: Vec<FrameTracker>,
+}
+
+/// Allocate a kernel stack for a task.
 pub fn kstack_alloc() -> KernelStack {
-    let kstack_id = KSTACK_ALLOCATOR.exclusive_access().alloc();
-    let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
     #[cfg(target_arch = "loongarch64")]
     {
         let page_count = KERNEL_STACK_SIZE / PAGE_SIZE;
         let frames = frame_alloc_contiguous(page_count)
             .expect("failed to allocate contiguous LoongArch64 kernel stack frames");
-        KERNEL_SPACE.exclusive_access().insert_framed_area_with_frames(
+        KernelStack { frames }
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        let kstack_id = KSTACK_ALLOCATOR.exclusive_access().alloc();
+        let (kstack_bottom, kstack_top) = kernel_stack_position(kstack_id);
+        KERNEL_SPACE.exclusive_access().insert_framed_area(
             kstack_bottom.into(),
             kstack_top.into(),
             MapPermission::R | MapPermission::W,
-            frames,
         );
+        KernelStack(kstack_id)
     }
-    #[cfg(not(target_arch = "loongarch64"))]
-    KERNEL_SPACE.exclusive_access().insert_framed_area(
-        kstack_bottom.into(),
-        kstack_top.into(),
-        MapPermission::R | MapPermission::W,
-    );
-    KernelStack(kstack_id)
 }
 
+#[cfg(not(target_arch = "loongarch64"))]
 impl Drop for KernelStack {
     fn drop(&mut self) {
         let (kernel_stack_bottom, _) = kernel_stack_position(self.0);
@@ -146,20 +164,17 @@ impl KernelStack {
     }
     /// Return the active top address of this kernel stack for context switching and trap entry.
     pub fn get_top(&self) -> usize {
-        let (_, kernel_stack_top) = kernel_stack_position(self.0);
         #[cfg(target_arch = "loongarch64")]
         {
-            let top_byte_va = VirtAddr::from(kernel_stack_top - 1);
-            let ppn = KERNEL_SPACE
-                .exclusive_access()
-                .page_table
-                .translate(top_byte_va.floor())
-                .expect("kernel stack top must be mapped")
-                .ppn();
-            return ppn.0 * PAGE_SIZE + PAGE_SIZE;
+            let top_ppn = self.frames.last().expect("kernel stack must be non-empty").ppn;
+            let top_pa = (top_ppn.0 + 1) * PAGE_SIZE;
+            return crate::arch::paging::phys_to_kernel_addr(top_pa);
         }
         #[cfg(not(target_arch = "loongarch64"))]
-        kernel_stack_top
+        {
+            let (_, kernel_stack_top) = kernel_stack_position(self.0);
+            kernel_stack_top
+        }
     }
 }
 
@@ -264,10 +279,6 @@ impl TaskUserRes {
         let process = self.process.upgrade().unwrap();
         let mut process_inner = process.inner_exclusive_access();
         process_inner.dealloc_tid(self.tid);
-    }
-    /// The bottom usr vaddr (low addr) of the trap context for a task with tid
-    pub fn trap_cx_user_va(&self) -> usize {
-        trap_cx_bottom_from_tid(self.tid)
     }
     /// The physical page number(ppn) of the trap context for a task with tid
     pub fn trap_cx_ppn(&self) -> PhysPageNum {

@@ -1,6 +1,8 @@
 OUTPUT_ARCH(loongarch)
 ENTRY(_start)
-BASE_ADDRESS = 0x90000000;
+
+KERNEL_DMW_BASE = 0x9000000000000000;
+BASE_ADDRESS = 0x9000000090000000;
 
 SECTIONS
 {
@@ -8,10 +10,10 @@ SECTIONS
     skernel = .;
 
     stext = .;
-    .text : {
+    .text : AT(ADDR(.text) - KERNEL_DMW_BASE) {
         *(.text.entry)
         . = ALIGN(4K);
-        strampoline = .;
+        *(.text.sigtramp)
         . = ALIGN(4K);
         *(.text .text.*)
     }
@@ -19,7 +21,7 @@ SECTIONS
     . = ALIGN(4K);
     etext = .;
     srodata = .;
-    .rodata : {
+    .rodata : AT(ADDR(.rodata) - KERNEL_DMW_BASE) {
         *(.rodata .rodata.*)
         *(.srodata .srodata.*)
     }
@@ -27,7 +29,7 @@ SECTIONS
     . = ALIGN(4K);
     erodata = .;
     sdata = .;
-    .data : {
+    .data : AT(ADDR(.data) - KERNEL_DMW_BASE) {
         *(.data .data.*)
         *(.sdata .sdata.*)
     }
@@ -35,7 +37,7 @@ SECTIONS
     . = ALIGN(4K);
     edata = .;
     sbss_with_stack = .;
-    .bss : {
+    .bss : AT(ADDR(.bss) - KERNEL_DMW_BASE) {
         *(.bss.stack)
         sbss = .;
         *(.bss .bss.*)

@@ -34,8 +34,8 @@ pub use id::{init_idle_pid, kstack_alloc, pid_alloc, KernelStack, PidHandle, IDL
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
 pub use process::{MmapFileRegion, ProcessControlBlock, MAX_FD};
 pub use processor::{
-    current_kstack_top, current_process, current_task, current_trap_cx, current_trap_cx_user_va,
-    current_user_token, run_tasks, schedule, take_current_task,
+    current_kstack_top, current_process, current_task, current_trap_cx, current_user_token,
+    run_tasks, schedule, take_current_task,
 };
 pub use signal::SignalFlags;
 pub use task::{TaskControlBlock, TaskStatus};
@@ -214,10 +214,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         drop(process_inner);
         recycle_res.clear();
 
-        // Ensure hardware `satp` is off the dying process's root page table
-        // before recycling its frames and dropping `process`.
+        // Ensure hardware page-table root CSR is off the dying process's root
+        // page table before recycling its frames and dropping `process`.
         #[cfg(target_arch = "riscv64")]
         crate::arch::paging::activate_token(crate::mm::kernel_token());
+        #[cfg(target_arch = "loongarch64")]
+        crate::arch::paging::clear_active_user_token();
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
         // deallocate other data in user space i.e. program code/data section

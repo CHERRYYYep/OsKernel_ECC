@@ -4,15 +4,16 @@ use super::{frame_alloc, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
-use crate::config::{MEMORY_END, MMIO, PAGE_SIZE};
-#[cfg(target_arch = "loongarch64")]
-use crate::config::TRAMPOLINE;
+#[cfg(target_arch = "riscv64")]
+use crate::config::{MEMORY_END, MMIO};
+use crate::config::PAGE_SIZE;
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use lazy_static::*;
 
+#[cfg(target_arch = "riscv64")]
 extern "C" {
     fn stext();
     fn etext();
@@ -23,8 +24,6 @@ extern "C" {
     fn sbss_with_stack();
     fn ebss();
     fn ekernel();
-    #[cfg(target_arch = "loongarch64")]
-    fn strampoline();
 }
 
 lazy_static! {
@@ -68,49 +67,57 @@ impl MemorySet {
         }
         self.areas.push(map_area);
     }
-    /// Mention that trampoline is not collected by areas.
+    /// Map per-architecture user trampoline pages (not tracked in `self.areas`).
     ///
-    /// RISC-V 64 runs a higher-half kernel with shared `L2[256..512]`, so no
-    /// separate trampoline page is needed.
+    /// - RISC-V 64 runs a higher-half kernel with shared `L2[256..512]` and needs
+    ///   no user trampoline page.
+    /// - LoongArch64 runs its kernel in hardware `DMW1` and only maps the
+    ///   user-executable `rt_sigreturn` stub at `SIGRETURN_TRAMPOLINE`.
     pub(super) fn map_trampoline(&mut self) {
         #[cfg(target_arch = "loongarch64")]
         {
-            self.page_table.map(
-                VirtAddr::from(TRAMPOLINE).into(),
-                PhysAddr::from(strampoline as *const () as usize).into(),
-                PTEFlags::R | PTEFlags::X,
-            );
             extern "C" {
                 fn loongarch_sigreturn_trampoline();
             }
+            let sigtramp_pa = crate::arch::paging::kernel_to_phys_addr(
+                loongarch_sigreturn_trampoline as *const () as usize,
+            );
             self.page_table.map(
                 VirtAddr::from(crate::arch::paging::SIGRETURN_TRAMPOLINE).into(),
-                PhysAddr::from(loongarch_sigreturn_trampoline as *const () as usize).into(),
+                PhysAddr::from(sigtramp_pa).into(),
                 PTEFlags::R | PTEFlags::X | PTEFlags::U,
             );
         }
     }
-    /// Without kernel stacks.
+    /// Build the kernel address space.
+    ///
+    /// - On RISC-V 64, maps higher-half kernel sections, linear RAM, and MMIO,
+    ///   and pre-allocates `L2[511]` for dynamic `KernelStack`s.
+    /// - On LoongArch64, the kernel runs entirely in hardware `DMW0`/`DMW1`
+    ///   windows, bypassing page tables and TLB completely (0 kernel mappings).
     pub fn new_kernel() -> Self {
-        let mut memory_set = Self::new_bare();
-        // map trampoline (LA64) or pre-allocate shared kernel stack L2 slot (RV64)
-        memory_set.map_trampoline();
         #[cfg(target_arch = "riscv64")]
-        memory_set
-            .page_table
-            .ensure_kernel_l2_slot(crate::arch::paging::KERNEL_STACK_L2_INDEX);
-        memory_set.map_kernel_linear_sections();
-        memory_set.map_mmio_ranges();
-        memory_set
+        {
+            let mut memory_set = Self::new_bare();
+            memory_set
+                .page_table
+                .ensure_kernel_l2_slot(crate::arch::paging::KERNEL_STACK_L2_INDEX);
+            memory_set.map_kernel_linear_sections();
+            memory_set.map_mmio_ranges();
+            memory_set
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            Self::new_bare()
+        }
     }
 
     /// Install architecture-required kernel mappings into a newly built user address space.
     ///
-    /// - On RISC-V 64, shares `KERNEL_SPACE`'s entire higher-half top-level
-    ///   entries (`L2[256..512]`), so kernel code, linear RAM, MMIO, and
-    ///   dynamic `KernelStack`s stay visible without switching `satp` on traps.
-    /// - On LoongArch64, shares `KERNEL_SPACE`'s `L1[2]` subtree (replaced by
-    ///   hardware DMW higher-half direct mapping in the next step).
+    /// - On RISC-V 64, shares `KERNEL_SPACE`'s higher-half top-level entries
+    ///   (`L2[256..512]`).
+    /// - On LoongArch64, this is a no-op: the kernel runs in hardware `DMW0`/`DMW1`
+    ///   and user page tables contain purely user-space mappings.
     pub(super) fn map_user_kernel_mappings(&mut self) {
         #[cfg(target_arch = "riscv64")]
         {
@@ -118,17 +125,9 @@ impl MemorySet {
             self.page_table
                 .share_kernel_high_half(&kernel_space.page_table);
         }
-        #[cfg(target_arch = "loongarch64")]
-        {
-            let kernel_space = KERNEL_SPACE.exclusive_access();
-            self.page_table.share_kernel_l1_subtree(
-                &kernel_space.page_table,
-                crate::arch::paging::KERNEL_SHARED_L0_INDEX,
-                crate::arch::paging::KERNEL_SHARED_L1_INDEX,
-            );
-        }
     }
 
+    #[cfg(target_arch = "riscv64")]
     fn map_kernel_linear_sections(&mut self) {
         // map kernel sections
         let stext = stext as *const () as usize;
@@ -197,6 +196,7 @@ impl MemorySet {
         );
     }
 
+    #[cfg(target_arch = "riscv64")]
     fn map_mmio_ranges(&mut self) {
         info!("mapping memory-mapped registers");
         for pair in MMIO {
@@ -216,28 +216,6 @@ impl MemorySet {
     /// Translate a virtual page number to a page table entry
     pub fn translate(&self, vpn: VirtPageNum) -> Option<PageTableEntry> {
         self.page_table.translate(vpn)
-    }
-
-    /// Add a framed area backed by caller-provided frames in virtual-page order.
-    #[cfg(target_arch = "loongarch64")]
-    pub fn insert_framed_area_with_frames(
-        &mut self,
-        start_va: VirtAddr,
-        end_va: VirtAddr,
-        permission: MapPermission,
-        frames: Vec<FrameTracker>,
-    ) {
-        let mut map_area = MapArea::new(start_va, end_va, MapType::Framed, permission);
-        let flags = PTEFlags::from_bits(permission.bits).unwrap();
-        let mut frames = frames.into_iter();
-        for vpn in map_area.vpn_range {
-            let frame = Arc::new(frames.next().expect("not enough frames for mapped area"));
-            let ppn = frame.ppn;
-            self.page_table.map(vpn, ppn, flags);
-            map_area.data_frames.insert(vpn, frame);
-        }
-        assert!(frames.next().is_none(), "too many frames for mapped area");
-        self.areas.push(map_area);
     }
 }
 
@@ -354,30 +332,35 @@ bitflags! {
     }
 }
 
-/// test map function in page table
+/// Verify kernel page-table section permissions (RISC-V 64 SV39).
+///
+/// LoongArch64 runs its kernel in hardware `DMW1` direct mapping without
+/// kernel page-table entries, so this test is a no-op there.
 #[allow(unused)]
 pub fn remap_test() {
-    let mut kernel_space = KERNEL_SPACE.exclusive_access();
-    let mid_text: VirtAddr =
-        ((stext as *const () as usize + etext as *const () as usize) / 2).into();
-    let mid_rodata: VirtAddr =
-        ((srodata as *const () as usize + erodata as *const () as usize) / 2).into();
-    let mid_data: VirtAddr =
-        ((sdata as *const () as usize + edata as *const () as usize) / 2).into();
-    assert!(!kernel_space
-        .page_table
-        .translate(mid_text.floor())
-        .unwrap()
-        .writable(),);
-    assert!(!kernel_space
-        .page_table
-        .translate(mid_rodata.floor())
-        .unwrap()
-        .writable(),);
-    assert!(!kernel_space
-        .page_table
-        .translate(mid_data.floor())
-        .unwrap()
-        .executable(),);
-    //println!("remap_test passed!");
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut kernel_space = KERNEL_SPACE.exclusive_access();
+        let mid_text: VirtAddr =
+            ((stext as *const () as usize + etext as *const () as usize) / 2).into();
+        let mid_rodata: VirtAddr =
+            ((srodata as *const () as usize + erodata as *const () as usize) / 2).into();
+        let mid_data: VirtAddr =
+            ((sdata as *const () as usize + edata as *const () as usize) / 2).into();
+        assert!(!kernel_space
+            .page_table
+            .translate(mid_text.floor())
+            .unwrap()
+            .writable(),);
+        assert!(!kernel_space
+            .page_table
+            .translate(mid_rodata.floor())
+            .unwrap()
+            .writable(),);
+        assert!(!kernel_space
+            .page_table
+            .translate(mid_data.floor())
+            .unwrap()
+            .executable(),);
+    }
 }

@@ -42,29 +42,27 @@ pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
 /// Reserved user-executable virtual address for the LoongArch64 `rt_sigreturn` stub.
 pub const SIGRETURN_TRAMPOLINE: usize = TRAP_CONTEXT_BASE - 64 * PAGE_SIZE;
 
-/// Virtual start of the 1 GiB L1 slot (`L0 = 0, L1 = 2`) that contains the
-/// kernel's identical RAM mapping `[0x9000_0000, 0xc000_0000)` and is shared as
-/// a kernel-only (`PLV = 0`) page-table subtree into every user address space.
-pub const KERNEL_SHARED_L1_START: usize = 0x8000_0000;
+const USER_VA_LIMIT: usize = SIGRETURN_TRAMPOLINE - 64 * PAGE_SIZE;
 
-/// Exclusive virtual end of the shared kernel-only L1 slot.
-pub const KERNEL_SHARED_L1_END: usize = 0xc000_0000;
+/// Hardware DMW0 base (`VSEG = 0x8`, Strongly-Ordered Uncached, PLV0) for MMIO.
+pub const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
 
-/// Top-level (L0) page-table index for the shared kernel-only L1 subtree.
-pub const KERNEL_SHARED_L0_INDEX: usize = 0;
+/// Hardware DMW1 base (`VSEG = 0x9`, Coherent Cached, PLV0) for kernel & RAM.
+pub const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
 
-/// Second-level (L1) page-table index for the shared kernel-only L1 subtree.
-pub const KERNEL_SHARED_L1_INDEX: usize = 2;
-
-/// Optional `[start, end)` low virtual-address window reserved for shared
-/// kernel-only page-table subtrees in user address spaces.
+/// Optional `[start, end)` mid-low virtual-address window reserved for shared
+/// kernel page-table subtrees in user address spaces.
+///
+/// With the LoongArch64 kernel running in hardware DMW1 (`0x9000_0000_xxxx_xxxx`),
+/// user page tables contain no kernel mappings and no low VA hole is reserved.
 pub const fn reserved_user_va_range() -> Option<(usize, usize)> {
-    Some((KERNEL_SHARED_L1_START, KERNEL_SHARED_L1_END))
+    None
 }
 
-/// Return whether `[start, end)` overlaps the reserved shared kernel VA window.
+/// Return whether `[start, end)` overlaps the reserved upper user guard or
+/// non-user address space.
 pub const fn overlaps_reserved_kernel_va(start: usize, end: usize) -> bool {
-    start < KERNEL_SHARED_L1_END && end > KERNEL_SHARED_L1_START
+    start >= USER_VA_LIMIT || end > USER_VA_LIMIT
 }
 
 /// Bit shift of the physical page number inside a LoongArch64 PTE.
@@ -109,7 +107,6 @@ pub const PTE_PLV_USER: usize = 3 << PTE_PLV_SHIFT;
 /// Coherent cached memory attribute used for normal RAM.
 pub const PTE_MAT_COHERENT_CACHED: usize = 1 << PTE_MAT_SHIFT;
 
-const CSR_CRMD: usize = 0x0;
 const CSR_PGDL: usize = 0x19;
 const CSR_PGDH: usize = 0x1a;
 const CSR_PWCTL0: usize = 0x1c;
@@ -119,13 +116,9 @@ const CSR_RVACFG: usize = 0x1f;
 const CSR_DMWIN0: usize = 0x180;
 const CSR_DMWIN1: usize = 0x181;
 
-const CRMD_DA: usize = 1 << 3;
-const CRMD_PG: usize = 1 << 4;
 const DMW_PABITS: usize = 48;
 const DMW_PLV0: usize = 1 << 0;
 const DMW_MAT_COHERENT_CACHED: usize = 1 << 4;
-const DMW0_BASE: usize = 0x8000usize << DMW_PABITS;
-const DMW1_BASE: usize = 0x9000usize << DMW_PABITS;
 
 const PWCTL0_PTBASE_SHIFT: usize = 0;
 const PWCTL0_PTWIDTH_SHIFT: usize = 5;
@@ -185,17 +178,17 @@ pub const fn mask_phys_page_num(ppn: usize) -> usize {
     ppn & PTE_PPN_MASK
 }
 
-/// Convert a physical address to a kernel-accessible address.
-pub fn phys_to_kernel_addr(addr: usize) -> usize {
-    let pa = mask_phys_addr(addr);
-    if (read_csr::<CSR_CRMD>() & CRMD_PG) != 0 {
-        DMW1_BASE | pa
-    } else {
-        pa
-    }
+/// Convert a physical address to its cached `DMW1` kernel direct-map address.
+pub const fn phys_to_kernel_addr(addr: usize) -> usize {
+    DMW1_BASE | mask_phys_addr(addr)
 }
 
-/// Convert a kernel linear/direct-mapped address back to its physical address.
+/// Convert a physical MMIO address to its uncached `DMW0` kernel address.
+pub const fn phys_to_mmio_addr(addr: usize) -> usize {
+    DMW0_BASE | mask_phys_addr(addr)
+}
+
+/// Convert a kernel `DMW0`/`DMW1` direct-mapped address back to physical.
 pub const fn kernel_to_phys_addr(addr: usize) -> usize {
     mask_phys_addr(addr)
 }
@@ -308,30 +301,48 @@ pub fn flush_tlb_all() {
     }
 }
 
-/// Install a LoongArch64 address-space root token and flush local TLB entries.
+/// Install a LoongArch64 user address-space root token and flush local TLB entries.
 pub fn activate_token(token: usize) {
-    install_token_root(token, planned_page_walk_config());
-    flush_tlb_all();
-}
-
-/// Prepare the kernel address space during early boot.
-///
-/// LoongArch64 remains in `DA=1` direct addressing until the first user
-/// `trap_return` enables `CRMD.PG`.
-pub fn init_kernel_space(_token: usize) {}
-
-/// Install a LoongArch64 address-space root token and enable translated access.
-pub fn activate_token_and_enable_paging(token: usize) {
-    install_token_root(token, planned_page_walk_config());
-    flush_tlb_all();
-    let target_crmd = (read_csr::<CSR_CRMD>() | CRMD_PG) & !CRMD_DA;
-    compiler_fence(Ordering::SeqCst);
-    write_csr::<CSR_CRMD>(target_crmd);
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn install_token_root(token: usize, plan: PageWalkConfig) {
     let root_addr = token_ppn(token) << PAGE_SIZE_BITS;
+    compiler_fence(Ordering::Release);
+    write_csr::<CSR_PGDL>(root_addr);
+    write_csr::<CSR_PGDH>(0);
+    compiler_fence(Ordering::Acquire);
+    flush_tlb_all();
+}
+
+/// Install a user address-space root token only if `CSR.PGDL` differs.
+///
+/// Because the kernel runs entirely inside hardware `DMW0`/`DMW1`, returning
+/// to the same process requires neither a `PGDL` write nor a TLB flush.
+pub fn activate_user_token_if_needed(token: usize) {
+    let root_addr = token_ppn(token) << PAGE_SIZE_BITS;
+    if read_csr::<CSR_PGDL>() == root_addr {
+        return;
+    }
+    compiler_fence(Ordering::Release);
+    write_csr::<CSR_PGDL>(root_addr);
+    write_csr::<CSR_PGDH>(0);
+    compiler_fence(Ordering::Acquire);
+    flush_tlb_all();
+}
+
+/// Clear active user `PGDL`/`PGDH` before dropping a dying or replaced user
+/// page table so hardware never references a freed root page-table frame.
+pub fn clear_active_user_token() {
+    compiler_fence(Ordering::Release);
+    write_csr::<CSR_PGDL>(0);
+    write_csr::<CSR_PGDH>(0);
+    compiler_fence(Ordering::Acquire);
+    flush_tlb_all();
+}
+
+/// Configure LoongArch64 hardware page-walk CSRs and DMW windows during `mm::init()`.
+///
+/// The kernel itself runs in `DMW1` (`0x9000_0000_xxxx_xxxx`) and accesses MMIO
+/// via `DMW0` (`0x8000_0000_xxxx_xxxx`), completely bypassing page tables and TLB.
+pub fn init_kernel_space(_token: usize) {
+    let plan = planned_page_walk_config();
     compiler_fence(Ordering::Release);
     write_csr::<CSR_PWCTL0>(plan.pwctl0);
     write_csr::<CSR_PWCTL1>(plan.pwctl1);
@@ -339,9 +350,10 @@ fn install_token_root(token: usize, plan: PageWalkConfig) {
     write_csr::<CSR_RVACFG>(plan.rvacfg);
     write_csr::<CSR_DMWIN0>(DMW0_BASE | DMW_PLV0);
     write_csr::<CSR_DMWIN1>(DMW1_BASE | DMW_MAT_COHERENT_CACHED | DMW_PLV0);
-    write_csr::<CSR_PGDL>(root_addr);
-    write_csr::<CSR_PGDH>(root_addr);
+    write_csr::<CSR_PGDL>(0);
+    write_csr::<CSR_PGDH>(0);
     compiler_fence(Ordering::Acquire);
+    flush_tlb_all();
 }
 
 fn read_csr<const CSR: usize>() -> usize {

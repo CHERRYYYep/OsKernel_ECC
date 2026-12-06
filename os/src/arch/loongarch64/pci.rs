@@ -147,14 +147,17 @@ impl VirtioBlockTransport {
         write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE, VIRTQ_SIZE);
         let queue_notify_off = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_NOTIFY_OFF);
         clear_virtq();
-        write_mmio_u64(common_base + VIRTIO_COMMON_QUEUE_DESC, virtq_desc_addr() as u64);
+        write_mmio_u64(
+            common_base + VIRTIO_COMMON_QUEUE_DESC,
+            dma_phys_addr(virtq_desc_addr()) as u64,
+        );
         write_mmio_u64(
             common_base + VIRTIO_COMMON_QUEUE_DRIVER,
-            virtq_avail_addr() as u64,
+            dma_phys_addr(virtq_avail_addr()) as u64,
         );
         write_mmio_u64(
             common_base + VIRTIO_COMMON_QUEUE_DEVICE,
-            virtq_used_addr() as u64,
+            dma_phys_addr(virtq_used_addr()) as u64,
         );
         write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_ENABLE, 1);
         write_mmio_u8(
@@ -164,9 +167,10 @@ impl VirtioBlockTransport {
                 | VIRTIO_STATUS_FEATURES_OK
                 | VIRTIO_STATUS_DRIVER_OK,
         );
-        let notify_addr = notify_base
+        let notify_phys = notify_base
             + notify.bar_offset as usize
             + queue_notify_off as usize * notify_multiplier;
+        let notify_addr = super::paging::phys_to_mmio_addr(notify_phys);
         Some(Self { notify_addr })
     }
 
@@ -205,9 +209,10 @@ impl PciVirtioBlockDevice {
             .expect("missing virtio-pci common cfg capability");
         let base = bar_base(device, common.bar);
         assert!(base != 0, "virtio-pci common cfg BAR base is zero");
-        let common_base = base
+        let common_phys = base
             .checked_add(common.bar_offset as usize)
             .expect("virtio-pci common cfg address overflow");
+        let common_base = super::paging::phys_to_mmio_addr(common_phys);
         write_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SELECT, 0);
         let queue0_size = read_mmio_u16(common_base + VIRTIO_COMMON_QUEUE_SIZE);
         let block = VirtioBlockTransport::start(device, common_base, queue0_size)
@@ -242,15 +247,21 @@ fn issue_virtio_block_read(notify_addr: usize, sector: u64) -> Option<u8> {
     write_le_u32(header_addr, VIRTIO_BLK_T_IN);
     write_le_u32(header_addr + 4, 0);
     write_le_u64(header_addr + 8, sector);
-    write_virtq_desc(0, header_addr as u64, 16, VIRTQ_DESC_F_NEXT, 1);
+    write_virtq_desc(
+        0,
+        dma_phys_addr(header_addr) as u64,
+        16,
+        VIRTQ_DESC_F_NEXT,
+        1,
+    );
     write_virtq_desc(
         1,
-        data_addr as u64,
+        dma_phys_addr(data_addr) as u64,
         VIRTIO_BLK_SECTOR_SIZE as u32,
         VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
         2,
     );
-    write_virtq_desc(2, status_addr as u64, 1, VIRTQ_DESC_F_WRITE, 0);
+    write_virtq_desc(2, dma_phys_addr(status_addr) as u64, 1, VIRTQ_DESC_F_WRITE, 0);
     let avail_idx = next_virtq_avail_idx();
     let next_used_idx = avail_idx.wrapping_add(1);
     let ring_offset = 4 + (usize::from(avail_idx % VIRTQ_SIZE)) * 2;
@@ -565,20 +576,25 @@ fn virtio_blk_status_addr() -> usize {
     core::ptr::addr_of!(VIRTIO_BLK_STATUS) as *const u8 as usize
 }
 
+fn dma_phys_addr(kernel_va: usize) -> usize {
+    super::paging::kernel_to_phys_addr(kernel_va)
+}
+
 fn read_config_u8(bus: u8, device: u8, function: u8, offset: usize) -> u8 {
     let aligned = read_config_u32(bus, device, function, offset & !0x3);
     ((aligned >> ((offset & 0x3) * 8)) & 0xff) as u8
 }
 
 fn read_config_u32(bus: u8, device: u8, function: u8, offset: usize) -> u32 {
-    let addr = PCI_ECAM_BASE
+    let phys = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((device as usize) << 15)
         + ((function as usize) << 12)
         + offset;
+    let addr = super::paging::phys_to_mmio_addr(phys);
     unsafe {
-        // SAFETY: `addr` lies in the QEMU `virt` PCI ECAM window and requires
-        // volatile MMIO access.
+        // SAFETY: `addr` is the uncached `DMW0` alias of the QEMU `virt` PCI
+        // ECAM window and requires volatile MMIO access.
         read_volatile(addr as *const u32)
     }
 }
@@ -592,14 +608,15 @@ fn write_config_u16(bus: u8, device: u8, function: u8, offset: usize, value: u16
 }
 
 fn write_config_u32(bus: u8, device: u8, function: u8, offset: usize, value: u32) {
-    let addr = PCI_ECAM_BASE
+    let phys = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((device as usize) << 15)
         + ((function as usize) << 12)
         + offset;
+    let addr = super::paging::phys_to_mmio_addr(phys);
     unsafe {
-        // SAFETY: `addr` lies in the QEMU `virt` PCI ECAM window and requires
-        // volatile MMIO access.
+        // SAFETY: `addr` is the uncached `DMW0` alias of the QEMU `virt` PCI
+        // ECAM window and requires volatile MMIO access.
         write_volatile(addr as *mut u32, value);
     }
 }
