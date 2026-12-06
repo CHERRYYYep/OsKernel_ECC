@@ -42,7 +42,16 @@ SMOKE_RV_TARGET_DIR ?= /tmp/osk-ecc-smoke-rv
 SMOKE_LA_TARGET_DIR ?= /tmp/osk-ecc-smoke-la
 SMOKE_KERNEL_RV := $(SMOKE_RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
 SMOKE_KERNEL_LA := $(SMOKE_LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
+SELFTEST_RV_TARGET_DIR ?= /tmp/osk-ecc-selftest-rv
+SELFTEST_LA_TARGET_DIR ?= /tmp/osk-ecc-selftest-la
+SELFTEST_KERNEL_RV := $(SELFTEST_RV_TARGET_DIR)/$(RV_TARGET)/$(MODE)/os
+SELFTEST_KERNEL_LA := $(SELFTEST_LA_TARGET_DIR)/$(LA_TARGET)/$(MODE)/os
+SELFTEST_IMG_RV ?= /tmp/osk-ecc-minimal-rv.img
+SELFTEST_IMG_LA ?= /tmp/osk-ecc-minimal-la.img
+SELFTEST_LOG_RV ?= /tmp/osk-ecc-selftest-rv.log
+SELFTEST_LOG_LA ?= /tmp/osk-ecc-selftest-la.log
 RUN_QEMU_TESTS := $(ROOT_DIR)scripts/run-qemu-tests.py
+MK_MINIMAL_ROOTFS := $(ROOT_DIR)scripts/mk-minimal-rootfs.sh
 FULL_MAX_FAILED ?= 0
 CARGO ?= cargo
 RUSTC ?= rustc
@@ -55,7 +64,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la smoke smoke-rv smoke-la test-rv test-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -154,6 +163,60 @@ run-la: kernel-la
 		-device virtio-blk-pci,drive=la0 \
 		-no-reboot
 
+selftest: selftest-rv selftest-la
+
+selftest-rv:
+	@echo Platform: qemu-selftest-rv \(OSKERNEL_STRICT_ROOTFS=1\)
+	@$(MK_MINIMAL_ROOTFS) --arch riscv64 --out $(SELFTEST_IMG_RV)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch riscv64 \
+		--kernel $(SELFTEST_KERNEL_RV) \
+		--img $(SELFTEST_IMG_RV) \
+		--suite minimal \
+		--mem 256M \
+		--qemu $(QEMU_RISCV) \
+		--timeout 60 \
+		--min-total 12 \
+		--max-failed 0 \
+		--log $(SELFTEST_LOG_RV)
+
+selftest-la:
+	@echo Platform: qemu-selftest-la \(OSKERNEL_STRICT_ROOTFS=1\)
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@$(MK_MINIMAL_ROOTFS) --arch loongarch64 --out $(SELFTEST_IMG_LA)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@python3 $(RUN_QEMU_TESTS) \
+		--arch loongarch64 \
+		--kernel $(SELFTEST_KERNEL_LA) \
+		--img $(SELFTEST_IMG_LA) \
+		--suite minimal \
+		--mem $(MEM) \
+		--qemu $(QEMU_LA) \
+		--timeout 60 \
+		--min-total 12 \
+		--max-failed 0 \
+		--log $(SELFTEST_LOG_LA)
+
 smoke: smoke-rv smoke-la
 
 smoke-rv:
@@ -250,5 +313,5 @@ test-la:
 
 clean:
 	@RUSTC='$(RUSTC)' $(CARGO) clean --manifest-path $(OS_DIR)/Cargo.toml
-	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR) $(SMOKE_RV_TARGET_DIR) $(SMOKE_LA_TARGET_DIR)
-	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(ROOT_DIR)disk.img
+	@rm -rf $(CARGO_TARGET_DIR) $(OS_DIR)/target $(RV_TARGET_DIR) $(LA_TARGET_DIR) $(RUN_TARGET_DIR) $(TEST_RV_TARGET_DIR) $(TEST_LA_TARGET_DIR) $(SMOKE_RV_TARGET_DIR) $(SMOKE_LA_TARGET_DIR) $(SELFTEST_RV_TARGET_DIR) $(SELFTEST_LA_TARGET_DIR)
+	@rm -f $(KERNEL_RV) $(KERNEL_LA) $(RUN_KERNEL_RV) $(SELFTEST_IMG_RV) $(SELFTEST_IMG_LA) $(ROOT_DIR)disk.img

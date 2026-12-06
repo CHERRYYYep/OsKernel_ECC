@@ -112,7 +112,15 @@ make test-la    # 运行 sdcard-la.img 中的全套脚本
 
 ### 5. 无大镜像自测（标准 ext4 最小 rootfs）
 
-不依赖 4 GiB 赛事镜像时，可使用 `scripts/mk-minimal-rootfs.sh` 生成约 4 MiB 的标准 ext4 自测镜像（仅包含 `/sbin/init` 与畸形 ELF 负例），并以 `OSKERNEL_STRICT_ROOTFS=1` 启动验证（详见 GitHub Actions CI 工作流）。
+不依赖 4 GiB 赛事镜像时，直接运行：
+
+```bash
+make selftest      # 双架构严格模式（OSKERNEL_STRICT_ROOTFS=1）极简自测，各约 0.1s
+make selftest-rv   # 仅 RISC-V 64
+make selftest-la   # 仅 LoongArch64
+```
+
+该目标会自动调用 [scripts/mk-minimal-rootfs.sh](scripts/mk-minimal-rootfs.sh) 编译独立静态 `/sbin/init`（[scripts/selftest_init.c](scripts/selftest_init.c)）与畸形 ELF 负例，打包约 4 MiB 的标准 Linux ext4 镜像，并以 `OSKERNEL_STRICT_ROOTFS=1` 启动验证（亦作为 [GitHub Actions CI](.github/workflows/ci.yml) 的默认门禁）。
 
 ---
 

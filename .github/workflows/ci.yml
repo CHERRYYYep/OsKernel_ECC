@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, CHERRY]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-dual-arch:
+    name: Build & QEMU Self-Test (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: riscv64
+            make_kernel: kernel-rv
+            make_selftest: selftest-rv
+            apt_cc: gcc-riscv64-linux-gnu
+            log_file: /tmp/osk-ecc-selftest-rv.log
+          - arch: loongarch64
+            make_kernel: kernel-la
+            make_selftest: selftest-la
+            apt_cc: clang lld
+            log_file: /tmp/osk-ecc-selftest-la.log
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (pinned nightly-2025-01-18)
+        run: |
+          rustup toolchain install nightly-2025-01-18 \
+            --profile minimal \
+            --component rust-src \
+            --target riscv64gc-unknown-none-elf
+          rustup default nightly-2025-01-18
+
+      - name: Install QEMU, e2fsprogs, and user cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-misc \
+            e2fsprogs \
+            python3 \
+            ${{ matrix.apt_cc }}
+
+      - name: Build default kernel (${{ matrix.make_kernel }})
+        run: make ${{ matrix.make_kernel }}
+
+      - name: Build & boot strict-rootfs minimal self-test (${{ matrix.arch }})
+        run: |
+          chmod +x scripts/mk-minimal-rootfs.sh scripts/run-qemu-tests.py
+          make ${{ matrix.make_selftest }}
+
+      - name: Upload serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-log-${{ matrix.arch }}
+          path: ${{ matrix.log_file }}
+          if-no-files-found: ignore
+
+  verifier-checks:
+    name: Host Verifier Negative Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify run-qemu-tests.py rejects missing summary, zero total, failures, and panics
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+
+          with tempfile.TemporaryDirectory() as tmp:
+              dummy = os.path.join(tmp, "dummy")
+              open(dummy, "wb").close()
+              cases = [
+                  ("missing_summary", "echo 'boot ok'; exit 0", 1),
+                  ("zero_total", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=0 failed=0 total=0'; exit 0", 1),
+                  ("la_failed_rc0", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=11 failed=1 total=12'; exit 0", 1),
+                  ("kernel_panic", "echo 'Panicked at test.rs:1'; echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=12 failed=0 total=12'; exit 0", 1),
+                  ("suite_mismatch", "echo 'TEST_SUMMARY arch=loongarch64 suite=smoke passed=12 failed=0 total=12'; exit 0", 1),
+                  ("valid_pass", "echo 'TEST_SUMMARY arch=loongarch64 suite=minimal passed=12 failed=0 total=12'; exit 0", 0),
+              ]
+              for name, body, expect in cases:
+                  fake = os.path.join(tmp, f"fake_{name}.sh")
+                  with open(fake, "w") as fh:
+                      fh.write("#!/bin/sh\n" + body + "\n")
+                  os.chmod(fake, 0o755)
+                  res = subprocess.run(
+                      ["python3", "scripts/run-qemu-tests.py",
+                       "--arch", "loongarch64", "--kernel", dummy, "--img", dummy,
+                       "--suite", "minimal", "--min-total", "12", "--qemu", fake],
+                      capture_output=True, text=True,
+                  )
+                  assert res.returncode == expect, f"{name}: got {res.returncode}, expected {expect}"
+                  print(f"[OK] {name} -> rc={res.returncode}")
+          PY
