@@ -6,7 +6,8 @@ use core::arch::asm;
 const SBI_SET_TIMER: usize = 0;
 /// shutdown sbi call id
 const SBI_SHUTDOWN: usize = 8;
-const UART0: usize = 0x1000_0000;
+const UART0_PHYS: usize = 0x1000_0000;
+const UART0: usize = super::paging::phys_to_kernel_addr(UART0_PHYS);
 const UART_REG_THR: usize = 0;
 const UART_REG_RBR: usize = 0;
 const UART_REG_LSR: usize = 5;

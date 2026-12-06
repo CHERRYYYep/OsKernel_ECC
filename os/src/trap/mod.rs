@@ -17,9 +17,11 @@ use crate::config::TRAMPOLINE;
 use crate::syscall::{syscall, SYSCALL_EXEC};
 use crate::task::{
     check_process_alarms, check_signals_of_current, current_add_signal, current_process,
-    current_trap_cx, current_trap_cx_user_va, current_user_token, exit_current_and_run_next,
+    current_trap_cx, current_user_token, exit_current_and_run_next,
     suspend_current_and_run_next, SignalFlags,
 };
+#[cfg(target_arch = "loongarch64")]
+use crate::task::current_trap_cx_user_va;
 use crate::timer::{check_timer, get_time_us, set_next_trigger};
 use crate::arch::trap::{Exception, Interrupt, Trap};
 
@@ -127,11 +129,14 @@ pub fn trap_handler() -> ! {
 pub fn trap_return() -> ! {
     //disable_supervisor_interrupt();
     set_user_trap_entry();
-    let trap_cx_user_va = current_trap_cx_user_va();
+    #[cfg(target_arch = "riscv64")]
+    let trap_cx_ptr = current_trap_cx() as *mut TrapContext as usize;
+    #[cfg(target_arch = "loongarch64")]
+    let trap_cx_ptr = current_trap_cx_user_va();
     let user_satp = current_user_token();
     let restore_va = arch_trap::restore_va(TRAMPOLINE);
     // trace!("[kernel] trap_return: ..before return");
-    arch_trap::jump_to_restore(restore_va, trap_cx_user_va, user_satp);
+    arch_trap::jump_to_restore(restore_va, trap_cx_ptr, user_satp);
 }
 
 /// handle trap from kernel

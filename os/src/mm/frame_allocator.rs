@@ -109,8 +109,9 @@ pub fn init_frame_allocator() {
     extern "C" {
         fn ekernel();
     }
+    let ekernel_pa = crate::arch::paging::kernel_to_phys_addr(ekernel as *const () as usize);
     FRAME_ALLOCATOR.exclusive_access().init(
-        PhysAddr::from(ekernel as *const () as usize).ceil(),
+        PhysAddr::from(ekernel_pa).ceil(),
         PhysAddr::from(MEMORY_END).floor(),
     );
 }

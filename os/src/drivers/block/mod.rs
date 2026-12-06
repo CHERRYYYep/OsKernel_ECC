@@ -19,11 +19,15 @@ pub const VIRTIO1_MMIO: usize = 0x1000_2000;
 #[cfg(not(target_arch = "loongarch64"))]
 lazy_static! {
     /// Block device used by easy-fs (disk.img, bus 1)
-    pub static ref BLOCK_DEVICE: Option<Arc<dyn BlockDevice>> = VirtIOBlock::try_new(VIRTIO1_MMIO)
-        .ok()
-        .map(|dev| Arc::new(dev) as Arc<dyn BlockDevice>);
+    pub static ref BLOCK_DEVICE: Option<Arc<dyn BlockDevice>> = VirtIOBlock::try_new(
+        crate::arch::paging::phys_to_kernel_addr(VIRTIO1_MMIO)
+    )
+    .ok()
+    .map(|dev| Arc::new(dev) as Arc<dyn BlockDevice>);
     /// Block device used by ext4 judge disk (fs, bus 0)
-    pub static ref TEST_BLOCK_DEVICE: Arc<dyn BlockDevice> = Arc::new(VirtIOBlock::new(VIRTIO0_MMIO));
+    pub static ref TEST_BLOCK_DEVICE: Arc<dyn BlockDevice> = Arc::new(VirtIOBlock::new(
+        crate::arch::paging::phys_to_kernel_addr(VIRTIO0_MMIO)
+    ));
 }
 
 #[cfg(target_arch = "loongarch64")]

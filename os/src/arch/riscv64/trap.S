@@ -12,25 +12,25 @@
 .macro LOAD_FP n
     fld f\n, (37+\n)*8(sp)
 .endm
-    .section .text.trampoline
+
+    .section .text
     .globl __alltraps
     .globl __restore
     .align 2
 __alltraps:
+    # Higher-half kernel with shared top-level L2[256..512]:
+    # sscratch holds the higher-half kernel VA of the current task's TrapContext
+    # (U = 0 in shared L2[258]). No satp switch or sfence.vma is needed on entry.
     csrrw sp, sscratch, sp
-    # now sp->*TrapContext in user space, sscratch->user stack
-    # save other general purpose registers
     sd x1, 1*8(sp)
-    # skip sp(x2), we will save it later
+    # skip sp(x2), saved below from sscratch
     sd x3, 3*8(sp)
     sd x4, 4*8(sp)
-    # save x5~x31
     .set n, 5
     .rept 27
         SAVE_GP %n
         .set n, n+1
     .endr
-    # we can use t0/t1/t2 freely, because they have been saved in TrapContext
     csrr t0, sstatus
     csrr t1, sepc
     sd t0, 32*8(sp)
@@ -48,28 +48,23 @@ __alltraps:
     # read user stack from sscratch and save it in TrapContext
     csrr t2, sscratch
     sd t2, 2*8(sp)
-    # load kernel_satp into t0
-    ld t0, 34*8(sp)
-    # load trap_handler into t1
+    # load trap_handler into t1 and switch to kernel_sp (mapped in shared L2[511])
     ld t1, 36*8(sp)
-    # move to kernel_sp
     ld sp, 35*8(sp)
-    # switch to kernel space
-    csrw satp, t0
-    sfence.vma
-    # jump to trap_handler
     jr t1
 
 __restore:
-    # a0: *TrapContext in user space(Constant); a1: user space token
-    # switch to user space
+    # a0: higher-half kernel VA of *TrapContext (valid in shared L2[258])
+    # a1: target user satp token (shares kernel L2[256..512])
+    # Only switch satp and flush TLB when moving to a different address space.
+    csrr t0, satp
+    beq t0, a1, 1f
     csrw satp, a1
     sfence.vma
+1:
     csrw sscratch, a0
     mv sp, a0
-    # now sp points to TrapContext in user space, start restoring based on it
-    # restore sstatus/sepc after f-registers; f-register restore itself
-    # needs FPU access enabled in current S-mode status.
+    # restore sepc and FPU registers before restoring user sstatus
     ld t0, 32*8(sp)
     ld t1, 33*8(sp)
     csrw sepc, t1
@@ -104,11 +99,10 @@ __emergency:
     .space 1024 * 4
 __emergency_end:
 
-
     .section .text
     .globl __trap_from_kernel
     # 2^2=4 bytes aligned for stvec
     .align 2
 __trap_from_kernel:
     la sp, __emergency_end
-    j trap_from_kernel    
+    j trap_from_kernel

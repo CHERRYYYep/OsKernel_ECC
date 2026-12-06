@@ -611,8 +611,11 @@ impl ProcessControlBlock {
         } else {
             MemorySet::from_elf(elf_data)
         };
-        // substitute memory_set
+        // substitute memory_set: switch back to `KERNEL_SPACE` first so hardware
+        // `satp` never points at the root page table frame being dropped.
         trace!("kernel: exec .. substitute memory_set");
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::paging::activate_token(crate::mm::kernel_token());
         {
             let mut inner = self.inner_exclusive_access();
             inner.memory_set = memory_set;

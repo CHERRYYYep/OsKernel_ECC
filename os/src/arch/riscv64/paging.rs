@@ -28,23 +28,37 @@ pub const PTE_PPN_SHIFT: usize = 10;
 pub const PTE_PPN_MASK: usize = (1usize << PPN_WIDTH) - 1;
 /// SV39 mode value for `satp`.
 pub const SATP_MODE: usize = 8;
-/// Virtual address of the trampoline page.
+/// Base virtual address of the higher-half kernel direct linear mapping.
+///
+/// Maps physical addresses `PA` to `KERNEL_VIRT_OFFSET + PA` in SV39 high half
+/// (`L2[256..512]`, `0xffff_ffc0_0000_0000..0xffff_ffff_ffff_ffff`).
+pub const KERNEL_VIRT_OFFSET: usize = 0xffff_ffc0_0000_0000;
+/// Top-level (L2) index where the shared kernel higher-half begins.
+pub const KERNEL_HIGH_HALF_L2_START: usize = 256;
+/// Top-level (L2) index reserved for dynamic kernel stacks in `KERNEL_SPACE`.
+pub const KERNEL_STACK_L2_INDEX: usize = 511;
+/// Upper ceiling virtual address for kernel stacks inside `L2[511]`.
 pub const TRAMPOLINE: usize = usize::MAX - PAGE_SIZE + 1;
-/// Base virtual address of per-thread trap contexts.
-pub const TRAP_CONTEXT_BASE: usize = TRAMPOLINE - PAGE_SIZE;
+/// Base virtual address of per-thread trap-context backing frames in the top of
+/// the low half (`L2[255]`, `U = 0` kernel-only so user space cannot access it
+/// and it never collides with shared kernel `L2[256..512]`).
+pub const TRAP_CONTEXT_BASE: usize = (1usize << (VA_WIDTH - 1)) - 2 * PAGE_SIZE;
+
+const USER_VA_LIMIT: usize = TRAP_CONTEXT_BASE - 64 * PAGE_SIZE;
 
 /// Optional `[start, end)` low virtual-address window reserved for shared
 /// kernel-only page-table subtrees in user address spaces.
 ///
-/// RISC-V SV39 only shares the high-half `TRAMPOLINE` page, so no low user VA
-/// window is reserved.
+/// RISC-V SV39 maps the kernel in the high half (`L2[256..512]`), so no low
+/// mid-address window is reserved.
 pub const fn reserved_user_va_range() -> Option<(usize, usize)> {
     None
 }
 
-/// Return whether `[start, end)` overlaps a reserved low kernel VA window.
-pub const fn overlaps_reserved_kernel_va(_start: usize, _end: usize) -> bool {
-    false
+/// Return whether `[start, end)` overlaps the reserved upper user guard or
+/// higher-half kernel virtual address space.
+pub const fn overlaps_reserved_kernel_va(start: usize, end: usize) -> bool {
+    start >= USER_VA_LIMIT || end > USER_VA_LIMIT
 }
 
 /// Mask a physical address to the supported width.
@@ -57,9 +71,14 @@ pub const fn mask_phys_page_num(ppn: usize) -> usize {
     ppn & ((1usize << PPN_WIDTH) - 1)
 }
 
-/// Convert a physical address to the kernel address used to access it.
+/// Convert a physical address to its higher-half kernel linear virtual address.
 pub const fn phys_to_kernel_addr(addr: usize) -> usize {
-    addr
+    mask_phys_addr(addr) | KERNEL_VIRT_OFFSET
+}
+
+/// Convert a higher-half kernel linear virtual address back to its physical address.
+pub const fn kernel_to_phys_addr(addr: usize) -> usize {
+    addr.wrapping_sub(KERNEL_VIRT_OFFSET)
 }
 
 /// Mask a virtual address to the SV39 canonical low bits.

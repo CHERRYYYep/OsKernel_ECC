@@ -113,7 +113,7 @@ impl Hal for VirtioHal {
     }
     /// translate physical address to virtual address for virtio_blk device
     fn phys_to_virt(addr: usize) -> usize {
-        addr
+        crate::arch::paging::phys_to_kernel_addr(addr)
     }
     /// translate virtual address to physical address for virtio_blk device
     fn virt_to_phys(vaddr: usize) -> usize {

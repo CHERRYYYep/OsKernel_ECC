@@ -82,6 +82,45 @@ impl PageTable {
         paging::make_token(self.root_ppn.0)
     }
 
+    /// Pre-allocate an intermediate L1 page table under top-level slot `l2_idx`
+    /// in `KERNEL_SPACE` so every user page table that shares `L2[256..512]`
+    /// automatically observes future dynamic mappings (such as `KernelStack`s)
+    /// inserted into that slot.
+    #[cfg(target_arch = "riscv64")]
+    pub fn ensure_kernel_l2_slot(&mut self, l2_idx: usize) {
+        let entry = &mut self.root_ppn.get_pte_array()[l2_idx];
+        if !entry.is_valid() {
+            let frame = frame_alloc().unwrap();
+            *entry = PageTableEntry::new(frame.ppn, PTEFlags::V);
+            self.frames.push(frame);
+        }
+    }
+
+    /// Share the entire higher-half kernel top-level page table (`L2[256..512]`)
+    /// from `kernel_pt` into this user page table.
+    ///
+    /// Only the 256 top-level 8-byte PTEs are copied; all underlying kernel
+    /// intermediate/leaf page-table frames remain owned solely by `kernel_pt`
+    /// (never pushed into `self.frames`), so dropping this user `PageTable`
+    /// never frees any kernel page-table page.
+    #[cfg(target_arch = "riscv64")]
+    pub fn share_kernel_high_half(&mut self, kernel_pt: &PageTable) {
+        let start = paging::KERNEL_HIGH_HALF_L2_START;
+        let kernel_root = kernel_pt.root_ppn.get_pte_array();
+        let user_root = self.root_ppn.get_pte_array();
+        for idx in start..paging::PTE_COUNT {
+            let kernel_pte = kernel_root[idx];
+            if kernel_pte.is_valid() {
+                assert!(
+                    !user_root[idx].is_valid() || user_root[idx].bits == kernel_pte.bits,
+                    "user L2 entry {} conflicts with shared higher-half kernel space",
+                    idx
+                );
+                user_root[idx] = kernel_pte;
+            }
+        }
+    }
+
     /// Share one immutable kernel-only L1 page-table subtree `(l0_idx, l1_idx)`
     /// from `kernel_pt` into this page table.
     ///

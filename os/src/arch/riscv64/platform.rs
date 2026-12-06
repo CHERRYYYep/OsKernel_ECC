@@ -28,13 +28,14 @@ const EXIT_FAILURE_FLAG: u32 = 0x3333;
 const EXIT_FAILURE: u32 = (1 << 16) | EXIT_FAILURE_FLAG;
 
 fn qemu_exit(code: u32) -> ! {
+    let exit_va = super::paging::phys_to_kernel_addr(VIRT_TEST_ADDR as usize);
     unsafe {
-        // SAFETY: `VIRT_TEST_ADDR` is mapped in `MMIO` and corresponds to the
-        // QEMU `virt` sifive_test finisher device.
+        // SAFETY: `VIRT_TEST_ADDR` is mapped in `MMIO` at its higher-half
+        // linear address and corresponds to the QEMU `virt` sifive_test finisher.
         asm!(
             "sw {0}, 0({1})",
             in(reg) code,
-            in(reg) VIRT_TEST_ADDR,
+            in(reg) exit_va,
         );
         loop {
             asm!("wfi", options(nomem, nostack));

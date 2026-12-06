@@ -214,6 +214,10 @@ pub fn exit_current_and_run_next(exit_code: i32) {
         drop(process_inner);
         recycle_res.clear();
 
+        // Ensure hardware `satp` is off the dying process's root page table
+        // before recycling its frames and dropping `process`.
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::paging::activate_token(crate::mm::kernel_token());
         let mut process_inner = process.inner_exclusive_access();
         process_inner.children.clear();
         // deallocate other data in user space i.e. program code/data section

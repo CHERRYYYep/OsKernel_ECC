@@ -4,7 +4,9 @@ use super::{frame_alloc, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
-use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE};
+use crate::config::{MEMORY_END, MMIO, PAGE_SIZE};
+#[cfg(target_arch = "loongarch64")]
+use crate::config::TRAMPOLINE;
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -21,6 +23,7 @@ extern "C" {
     fn sbss_with_stack();
     fn ebss();
     fn ekernel();
+    #[cfg(target_arch = "loongarch64")]
     fn strampoline();
 }
 
@@ -66,14 +69,17 @@ impl MemorySet {
         self.areas.push(map_area);
     }
     /// Mention that trampoline is not collected by areas.
+    ///
+    /// RISC-V 64 runs a higher-half kernel with shared `L2[256..512]`, so no
+    /// separate trampoline page is needed.
     pub(super) fn map_trampoline(&mut self) {
-        self.page_table.map(
-            VirtAddr::from(TRAMPOLINE).into(),
-            PhysAddr::from(strampoline as *const () as usize).into(),
-            PTEFlags::R | PTEFlags::X,
-        );
         #[cfg(target_arch = "loongarch64")]
         {
+            self.page_table.map(
+                VirtAddr::from(TRAMPOLINE).into(),
+                PhysAddr::from(strampoline as *const () as usize).into(),
+                PTEFlags::R | PTEFlags::X,
+            );
             extern "C" {
                 fn loongarch_sigreturn_trampoline();
             }
@@ -87,8 +93,12 @@ impl MemorySet {
     /// Without kernel stacks.
     pub fn new_kernel() -> Self {
         let mut memory_set = Self::new_bare();
-        // map trampoline
+        // map trampoline (LA64) or pre-allocate shared kernel stack L2 slot (RV64)
         memory_set.map_trampoline();
+        #[cfg(target_arch = "riscv64")]
+        memory_set
+            .page_table
+            .ensure_kernel_l2_slot(crate::arch::paging::KERNEL_STACK_L2_INDEX);
         memory_set.map_kernel_linear_sections();
         memory_set.map_mmio_ranges();
         memory_set
@@ -96,12 +106,18 @@ impl MemorySet {
 
     /// Install architecture-required kernel mappings into a newly built user address space.
     ///
-    /// On LoongArch64, trap entry/return executes kernel `.text` and uses the
-    /// active task's kernel stack inside `[0x9000_0000, 0xc000_0000)` before
-    /// switching `PGDL` to `kernel_token()`. Instead of rebuilding all 384 leaf
-    /// page tables for the 768 MiB RAM window (~1.5 MiB per process), share
-    /// `KERNEL_SPACE`'s immutable kernel-only (`PLV = 0`) `L1[2]` subtree.
+    /// - On RISC-V 64, shares `KERNEL_SPACE`'s entire higher-half top-level
+    ///   entries (`L2[256..512]`), so kernel code, linear RAM, MMIO, and
+    ///   dynamic `KernelStack`s stay visible without switching `satp` on traps.
+    /// - On LoongArch64, shares `KERNEL_SPACE`'s `L1[2]` subtree (replaced by
+    ///   hardware DMW higher-half direct mapping in the next step).
     pub(super) fn map_user_kernel_mappings(&mut self) {
+        #[cfg(target_arch = "riscv64")]
+        {
+            let kernel_space = KERNEL_SPACE.exclusive_access();
+            self.page_table
+                .share_kernel_high_half(&kernel_space.page_table);
+        }
         #[cfg(target_arch = "loongarch64")]
         {
             let kernel_space = KERNEL_SPACE.exclusive_access();
@@ -169,10 +185,11 @@ impl MemorySet {
             None,
         );
         info!("mapping physical memory");
+        let memory_end_va = crate::arch::paging::phys_to_kernel_addr(MEMORY_END);
         self.push(
             MapArea::new(
                 ekernel.into(),
-                MEMORY_END.into(),
+                memory_end_va.into(),
                 MapType::Identical,
                 MapPermission::R | MapPermission::W,
             ),
@@ -183,10 +200,12 @@ impl MemorySet {
     fn map_mmio_ranges(&mut self) {
         info!("mapping memory-mapped registers");
         for pair in MMIO {
+            let start_va = crate::arch::paging::phys_to_kernel_addr((*pair).0);
+            let end_va = crate::arch::paging::phys_to_kernel_addr((*pair).0 + (*pair).1);
             self.push(
                 MapArea::new(
-                    (*pair).0.into(),
-                    ((*pair).0 + (*pair).1).into(),
+                    start_va.into(),
+                    end_va.into(),
                     MapType::Identical,
                     MapPermission::R | MapPermission::W,
                 ),
@@ -253,7 +272,9 @@ impl MapArea {
         let ppn: PhysPageNum;
         match self.map_type {
             MapType::Identical => {
-                ppn = PhysPageNum(vpn.0);
+                let va: usize = VirtAddr::from(vpn).into();
+                let pa = crate::arch::paging::kernel_to_phys_addr(va);
+                ppn = PhysAddr::from(pa).floor();
             }
             MapType::Framed => {
                 let Some(frame) = frame_alloc() else {

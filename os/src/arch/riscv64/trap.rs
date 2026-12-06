@@ -28,9 +28,15 @@ pub fn set_kernel_trap_entry() {
 }
 
 /// Set the trap entry used before returning to user mode.
-pub fn set_user_trap_entry(trampoline: usize) {
+///
+/// With a higher-half kernel sharing `L2[256..512]` in every user page table,
+/// `stvec` points directly to `__alltraps` in kernel `.text`.
+pub fn set_user_trap_entry(_trampoline: usize) {
+    extern "C" {
+        fn __alltraps();
+    }
     unsafe {
-        stvec::write(trampoline, TrapMode::Direct);
+        stvec::write(__alltraps as *const () as usize, TrapMode::Direct);
     }
 }
 
@@ -61,28 +67,25 @@ pub fn read_epc() -> usize {
     read_sepc()
 }
 
-/// Return the user-space virtual address of `__restore` in the trampoline page.
-pub fn restore_va(trampoline: usize) -> usize {
+/// Return the higher-half kernel virtual address of `__restore`.
+pub fn restore_va(_trampoline: usize) -> usize {
     extern "C" {
-        fn __alltraps();
         fn __restore();
     }
-    __restore as *const () as usize - __alltraps as *const () as usize + trampoline
+    __restore as *const () as usize
 }
 
 /// Jump to the RISC-V trap restore path.
-pub fn jump_to_restore(restore_va: usize, trap_cx_user_va: usize, user_satp: usize) -> ! {
-    // SAFETY: `restore_va` is the trampoline mapping of `__restore`, `a0`
-    // carries the user virtual address of the current `TrapContext`, and `a1`
-    // carries the user address-space token expected by `trap.S`. The assembly
-    // path switches `satp`, restores registers according to the fixed
-    // `TrapContext` layout, and returns with `sret`.
+pub fn jump_to_restore(restore_va: usize, trap_cx_ptr: usize, user_satp: usize) -> ! {
+    // SAFETY: `restore_va` is `__restore` in shared higher-half kernel `.text`,
+    // `a0` carries the higher-half kernel VA of the current `TrapContext`, and
+    // `a1` carries the user address-space token sharing `L2[256..512]`.
     unsafe {
         asm!(
             "fence.i",
             "jr {restore_va}",
             restore_va = in(reg) restore_va,
-            in("a0") trap_cx_user_va,
+            in("a0") trap_cx_ptr,
             in("a1") user_satp,
             options(noreturn)
         );

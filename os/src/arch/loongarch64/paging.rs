@@ -195,6 +195,11 @@ pub fn phys_to_kernel_addr(addr: usize) -> usize {
     }
 }
 
+/// Convert a kernel linear/direct-mapped address back to its physical address.
+pub const fn kernel_to_phys_addr(addr: usize) -> usize {
+    mask_phys_addr(addr)
+}
+
 /// Mask a virtual address to the supported LA64 canonical low bits.
 pub const fn mask_virt_addr(addr: usize) -> usize {
     addr & ((1usize << VA_WIDTH) - 1)
