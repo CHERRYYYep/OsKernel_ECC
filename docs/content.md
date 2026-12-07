@@ -19,3 +19,5 @@
 8. [系统调用](syscall.md)
 
 9. [评测与 LTP 输出](judge.md)
+
+10. [系统封存现状与双架构（RV64 / LA64）差异详解](status_and_arch_diff.md)

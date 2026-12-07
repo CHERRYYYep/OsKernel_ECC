@@ -8,15 +8,12 @@
 pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize
 ```
 
-用户态通过 RISC-V `ecall` 进入内核：
+用户态通过架构原生陷阱指令进入内核（共定义 116 个 Linux ABI 系统调用）：
 
-```text
-a7: syscall number
-a0-a5: arguments
-a0: return value
-```
+- **RISC-V 64**：`ecall`，`a7` 为 syscall 号，`a0..a5` 为参数，`a0` 返回值；
+- **LoongArch64**：`syscall 0`，`$a7 ($r11)` 为 syscall 号，`$a0..$a5 ($r4..$r9)` 为参数，`$a0 ($r4)` 返回值。
 
-未实现的 syscall 返回：
+未实现的 syscall 统一返回：
 
 ```text
 -38  # ENOSYS
@@ -32,11 +29,11 @@ getcwd, chdir, fchdir,
 faccessat, faccessat2,
 mknodat, mkdirat,
 symlinkat, linkat, renameat, renameat2, unlinkat,
-openat, close, pipe,
+openat, close, pipe2, ppoll,
 getdents64, lseek,
 read, write, readv, writev,
 pread64, pwrite64, sendfile,
-readlinkat, newfstatat, fstat,
+readlinkat, newfstatat, fstat, fsync, fdatasync,
 utimensat,
 mount, umount2,
 statfs, fstatfs,
@@ -73,7 +70,7 @@ munmap,
 mprotect
 ```
 
-匿名 mmap 支持 lazy page fault，文件映射支持从 `File::snapshot()` 取初始内容，部分 shared mapping 会在 `munmap` 时尝试写回 overlay 文件。
+匿名 mmap 支持 lazy page fault；`/dev/fb0` 支持基于 `File::mmap_frames` 的零拷贝 `MAP_SHARED` 映射；文件映射支持从 `File::snapshot()` 取初始内容并在 `munmap` 时写回 overlay 文件。`mprotect` 赋予 `PROT_EXEC` 时会调用 `arch::sync_exec_code()` 同步指令缓存；RISC-V 64 另实现标准 `riscv_flush_icache (259)`（执行 `fence.i`，非 RV64 返回 `-ENOSYS`），管道使用堆分配 16 KiB 环形缓冲（`4 × PIPE_BUF`）。
 
 ## 时间
 
@@ -130,8 +127,8 @@ getuid, geteuid, getgid, getegid,
 setuid, setgid, setreuid, setregid,
 setresuid, getresuid,
 setresgid, getresgid,
-uname, sysinfo, syslog,
-prlimit64, getrandom, membarrier
+uname, sysinfo, syslog, reboot,
+prlimit64, getrandom, membarrier, riscv_flush_icache (259, RV64)
 ```
 
 credential 字段保存在 `ProcessControlBlockInner` 中，用于 LTP 对 UID/GID 相关 ABI 的检查。
