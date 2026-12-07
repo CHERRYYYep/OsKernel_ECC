@@ -52,12 +52,15 @@ SELFTEST_LOG_RV ?= /tmp/osk-ecc-selftest-rv.log
 SELFTEST_LOG_LA ?= /tmp/osk-ecc-selftest-la.log
 DEMO_IMG_RV ?= /tmp/osk-ecc-demo-rv.img
 DEMO_IMG_LA ?= /tmp/osk-ecc-demo-la.img
+ALPINE_IMG_RV ?= /tmp/osk-ecc-alpine-rv.img
+ALPINE_IMG_LA ?= /tmp/osk-ecc-alpine-la.img
 QEMU_DISPLAY ?= gtk
 GUI_XRES ?= 800
 GUI_YRES ?= 600
 RUN_QEMU_TESTS := $(ROOT_DIR)scripts/run-qemu-tests.py
 MK_MINIMAL_ROOTFS := $(ROOT_DIR)scripts/mk-minimal-rootfs.sh
 MK_DEMO_ROOTFS := $(ROOT_DIR)scripts/mk-demo-rootfs.sh
+MK_ALPINE_ROOTFS := $(ROOT_DIR)scripts/mk-alpine-rootfs.sh
 FULL_MAX_FAILED ?= 0
 CARGO ?= cargo
 RUSTC ?= rustc
@@ -70,7 +73,7 @@ export CARGO_TARGET_DIR
 export CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)
 export CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS := -Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)
 
-.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la demo-rv demo-la demo-gui-rv demo-gui-la demo-img-rv demo-img-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
+.PHONY: all build kernel build-rv build-la kernel-rv kernel-la disk-img-optional run run-la demo-rv demo-la demo-gui-rv demo-gui-la demo-img-rv demo-img-la alpine-rv alpine-la alpine-gui-rv alpine-gui-la alpine-img-rv alpine-img-la selftest selftest-rv selftest-la smoke smoke-rv smoke-la test-rv test-la clean
 
 all: kernel-rv kernel-la disk-img-optional
 
@@ -299,6 +302,136 @@ demo-gui-la: demo-img-la
 		-drive file=$(DEMO_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
 		-device virtio-blk-pci,drive=la0 \
 		-device virtio-gpu-pci,xres=$(GUI_XRES),yres=$(GUI_YRES) \
+		-no-reboot
+
+alpine-img-rv:
+	@$(MK_ALPINE_ROOTFS) --arch riscv64 --out $(ALPINE_IMG_RV)
+
+alpine-img-la:
+	@$(MK_ALPINE_ROOTFS) --arch loongarch64 --out $(ALPINE_IMG_LA)
+
+alpine-rv: alpine-img-rv
+	@echo Platform: qemu-alpine-rv \(OSKERNEL_STRICT_ROOTFS=1, official Alpine Linux minirootfs\)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_RISCV) \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_RV) \
+		-m 256M \
+		-nographic \
+		-monitor none \
+		-smp 1 \
+		-bios default \
+		-drive file=$(ALPINE_IMG_RV),if=none,format=raw,readonly=on,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+		-no-reboot \
+		-rtc base=utc
+
+alpine-la: alpine-img-la
+	@echo Platform: qemu-alpine-la \(OSKERNEL_STRICT_ROOTFS=1, official Alpine Linux minirootfs\)
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@$(QEMU_LA) \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_LA) \
+		-m $(MEM) \
+		-nographic \
+		-smp 1 \
+		-drive file=$(ALPINE_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-no-reboot
+
+alpine-gui-rv: alpine-img-rv
+	@echo Platform: qemu-alpine-gui-rv \(OSKERNEL_STRICT_ROOTFS=1, $(GUI_XRES)x$(GUI_YRES), display=$(QEMU_DISPLAY)\)
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_RV_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(RV_TARGET)' \
+		CARGO_TARGET_RISCV64GC_UNKNOWN_NONE_ELF_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LINKER_SCRIPT)' \
+		$(CARGO) build \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@QEMU_BIN='$(QEMU_RISCV)'; \
+	if ! "$$QEMU_BIN" -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+		if [ -x /usr/bin/qemu-system-riscv64 ] && /usr/bin/qemu-system-riscv64 -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+			echo "[alpine-gui] '$$QEMU_BIN' lacks display '$(QEMU_DISPLAY)'; falling back to /usr/bin/qemu-system-riscv64"; \
+			QEMU_BIN=/usr/bin/qemu-system-riscv64; \
+		else \
+			echo "[alpine-gui] error: '$$QEMU_BIN' does not support -display '$(QEMU_DISPLAY)'." >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	exec "$$QEMU_BIN" \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_RV) \
+		-m 256M \
+		-display $(QEMU_DISPLAY) \
+		-serial stdio \
+		-monitor none \
+		-smp 1 \
+		-bios default \
+		-drive file=$(ALPINE_IMG_RV),if=none,format=raw,readonly=on,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 \
+		-device virtio-gpu-device,bus=virtio-mmio-bus.2,xres=$(GUI_XRES),yres=$(GUI_YRES) \
+		-device virtio-tablet-device,bus=virtio-mmio-bus.3 \
+		-no-reboot \
+		-rtc base=utc
+
+alpine-gui-la: alpine-img-la
+	@echo Platform: qemu-alpine-gui-la \(OSKERNEL_STRICT_ROOTFS=1, $(GUI_XRES)x$(GUI_YRES), display=$(QEMU_DISPLAY)\)
+	@$(ENSURE_RUST_SRC) '$(LA_RUSTC)' '$(LA_RUST_SRC)'
+	@OSKERNEL_STRICT_ROOTFS=1 \
+		RUSTC='$(LA_RUSTC)' \
+		CARGO_TARGET_DIR='$(SELFTEST_LA_TARGET_DIR)' \
+		CARGO_BUILD_TARGET='$(LA_TARGET)' \
+		CARGO_TARGET_LOONGARCH64_UNKNOWN_NONE_RUSTFLAGS='-Cforce-frame-pointers=yes -Clink-arg=-T$(LA_LINKER_SCRIPT)' \
+		$(LA_CARGO) build \
+			-Zbuild-std=core,alloc,compiler_builtins \
+			--manifest-path $(OS_DIR)/Cargo.toml \
+			--bin os \
+			--release \
+			--locked
+	@QEMU_BIN='$(QEMU_LA)'; \
+	if ! "$$QEMU_BIN" -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+		if [ -x /usr/bin/qemu-system-loongarch64 ] && /usr/bin/qemu-system-loongarch64 -display help 2>/dev/null | grep -qx '$(QEMU_DISPLAY)'; then \
+			echo "[alpine-gui] '$$QEMU_BIN' lacks display '$(QEMU_DISPLAY)'; falling back to /usr/bin/qemu-system-loongarch64"; \
+			QEMU_BIN=/usr/bin/qemu-system-loongarch64; \
+		else \
+			echo "[alpine-gui] error: '$$QEMU_BIN' does not support -display '$(QEMU_DISPLAY)'." >&2; \
+			exit 1; \
+		fi; \
+	fi; \
+	exec "$$QEMU_BIN" \
+		-machine virt \
+		-kernel $(SELFTEST_KERNEL_LA) \
+		-m $(MEM) \
+		-display $(QEMU_DISPLAY) \
+		-serial stdio \
+		-smp 1 \
+		-drive file=$(ALPINE_IMG_LA),if=none,format=raw,readonly=on,id=la0 \
+		-device virtio-blk-pci,drive=la0 \
+		-device virtio-gpu-pci,xres=$(GUI_XRES),yres=$(GUI_YRES) \
+		-device virtio-tablet-pci \
 		-no-reboot
 
 selftest: selftest-rv selftest-la

@@ -160,7 +160,7 @@ static long do_exec(const char *path) {
 
 static void test_getpid(void) {
     long pid = sys1(SYS_GETPID, 0);
-    record("getpid", pid >= 2);
+    record("getpid", pid == 1);
 }
 
 static void test_clock_gettime(void) {

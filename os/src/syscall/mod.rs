@@ -144,6 +144,8 @@ pub const SYSCALL_RT_SIGPROCMASK: usize = 135;
 pub const SYSCALL_RT_SIGTIMEDWAIT: usize = 137;
 /// rt_sigreturn syscall
 pub const SYSCALL_RT_SIGRETURN: usize = 139;
+/// reboot syscall
+pub const SYSCALL_REBOOT: usize = 142;
 /// gettimeofday syscall
 pub const SYSCALL_GETTIMEOFDAY: usize = 169;
 /// umask syscall
@@ -340,6 +342,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_SLEEP => sys_nanosleep(args[0] as *const usize, args[1] as *mut usize),
         SYSCALL_YIELD => sys_yield(),
         SYSCALL_UNAME => sys_uname(args[0] as *mut u8),
+        SYSCALL_REBOOT => sys_reboot(args[0], args[1], args[2], args[3]),
         SYSCALL_TIMES => sys_times(args[0] as *mut usize),
         SYSCALL_SETSID => sys_setsid(),
         SYSCALL_SETPGID => sys_setpgid(args[0], args[1]),

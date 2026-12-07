@@ -3,7 +3,7 @@
 /// Number of LoongArch64 general-purpose registers saved in a trap frame.
 pub const GENERAL_REG_COUNT: usize = 32;
 
-/// Number of LoongArch64 scalar floating-point registers saved in a trap frame.
+/// Number of LoongArch64 LSX 128-bit vector / floating-point registers saved in a trap frame.
 pub const FLOAT_REG_COUNT: usize = 32;
 
 /// Register index used by the LoongArch64 syscall ABI for the syscall number.
@@ -25,7 +25,7 @@ pub const THREAD_POINTER_REG: usize = 2;
 pub const TLS_TP_OFFSET: usize = 0;
 
 /// Size reserved by the LoongArch64 trap assembly for one trap frame (16-byte aligned).
-pub const TRAP_FRAME_SIZE: usize = 592;
+pub const TRAP_FRAME_SIZE: usize = 848;
 
 const PRMD_PPLV_USER: usize = 3;
 const PRMD_PIE: usize = 1 << 2;
@@ -37,8 +37,9 @@ const PRMD_USER_INIT: usize = PRMD_PPLV_USER | PRMD_PIE;
 /// - `0..256`: general-purpose registers `$r0..$r31`
 /// - `256..288`: `era`, `prmd`, `estat`, `badv`
 /// - `288..312`: `kernel_token`, `kernel_sp`, `trap_handler`
-/// - `312..568`: scalar floating-point registers `$f0..$f31`
-/// - `568..584`: `fcsr` (`$fcsr0`) and `fcc` (`$fcc0..$fcc7` in bits `0..7`)
+/// - `312..320`: `_pad_lsx` (aligns `v` to 16 bytes)
+/// - `320..832`: LSX 128-bit vector registers `$vr0..$vr31` (low 64 bits alias `$f0..$f31`)
+/// - `832..848`: `fcsr` (`$fcsr0`) and `fcc` (`$fcc0..$fcc7` in bits `0..7`)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TrapContext {
@@ -58,8 +59,10 @@ pub struct TrapContext {
     pub kernel_sp: usize,
     /// Kernel trap handler entry address.
     pub trap_handler: usize,
-    /// Scalar floating-point registers `$f0..$f31`.
-    pub f: [usize; FLOAT_REG_COUNT],
+    /// Alignment padding so `v` begins at 16-byte aligned offset `320`.
+    pub _pad_lsx: usize,
+    /// LSX 128-bit vector registers `$vr0..$vr31` (low 64 bits alias scalar `$f0..$f31`).
+    pub v: [[u64; 2]; FLOAT_REG_COUNT],
     /// Floating-point control and status register `$fcsr0`.
     pub fcsr: usize,
     /// Floating-point condition flags `$fcc0..$fcc7` packed in bits `0..7`.
@@ -72,10 +75,10 @@ const _: () = {
     assert!(core::mem::offset_of!(TrapContext, estat) == 272);
     assert!(core::mem::offset_of!(TrapContext, badv) == 280);
     assert!(core::mem::offset_of!(TrapContext, kernel_sp) == 296);
-    assert!(core::mem::offset_of!(TrapContext, f) == 312);
-    assert!(core::mem::offset_of!(TrapContext, fcsr) == 568);
-    assert!(core::mem::offset_of!(TrapContext, fcc) == 576);
-    assert!(core::mem::size_of::<TrapContext>() <= TRAP_FRAME_SIZE);
+    assert!(core::mem::offset_of!(TrapContext, v) == 320);
+    assert!(core::mem::offset_of!(TrapContext, fcsr) == 832);
+    assert!(core::mem::offset_of!(TrapContext, fcc) == 840);
+    assert!(core::mem::size_of::<TrapContext>() == TRAP_FRAME_SIZE);
     assert!(TRAP_FRAME_SIZE % 16 == 0);
 };
 
@@ -97,7 +100,8 @@ impl TrapContext {
             kernel_token,
             kernel_sp,
             trap_handler,
-            f: [0; FLOAT_REG_COUNT],
+            _pad_lsx: 0,
+            v: [[0; 2]; FLOAT_REG_COUNT],
             fcsr: 0,
             fcc: 0,
         };

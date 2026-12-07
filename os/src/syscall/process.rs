@@ -98,7 +98,9 @@ fn resolve_exec_path(raw_path: &str) -> String {
 }
 
 fn resolve_interpreter_path(raw_path: &str, script_path: &str) -> String {
-    let resolved = if raw_path == "/bin/busybox" || raw_path == "/busybox" {
+    let resolved = if (raw_path == "/bin/busybox" || raw_path == "/busybox")
+        && open_file(raw_path, OpenFlags::RDONLY).is_none()
+    {
         script_path
             .rsplit_once('/')
             .map(|(parent, _)| {
@@ -684,7 +686,10 @@ pub fn sys_exec(path: *const u8, mut args: *const usize, mut envp: *const usize)
             return -8;
         }
         args_vec = Vec::new();
-        args_vec.push(path.clone());
+        // Match Linux `binfmt_script`: keep the un-resolved `#!` interpreter
+        // path as `argv[0]` so multi-call binaries like BusyBox (`/bin/sh ->
+        // busybox`) dispatch the right applet.
+        args_vec.push(interpreter);
         for arg in interp_args {
             args_vec.push(arg);
         }
@@ -1957,6 +1962,45 @@ pub fn sys_times(buf: *mut usize) -> isize {
     ticks
 }
 
+/// Standard Linux `reboot(2)` syscall (poweroff / halt / restart).
+pub fn sys_reboot(magic1: usize, magic2: usize, cmd: usize, _arg: usize) -> isize {
+    const EINVAL: isize = -22;
+    const LINUX_REBOOT_MAGIC1: u32 = 0xfee1_dead;
+    const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
+    const LINUX_REBOOT_MAGIC2A: u32 = 85_072_278;
+    const LINUX_REBOOT_MAGIC2B: u32 = 369_367_448;
+    const LINUX_REBOOT_MAGIC2C: u32 = 537_993_216;
+    const LINUX_REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+    const LINUX_REBOOT_CMD_HALT: u32 = 0xcdef_0123;
+    const LINUX_REBOOT_CMD_CAD_ON: u32 = 0x89ab_cdef;
+    const LINUX_REBOOT_CMD_CAD_OFF: u32 = 0x0000_0000;
+    const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+    const LINUX_REBOOT_CMD_RESTART2: u32 = 0xa1b2_c3d4;
+
+    if (magic1 as u32) != LINUX_REBOOT_MAGIC1
+        || !matches!(
+            magic2 as u32,
+            LINUX_REBOOT_MAGIC2
+                | LINUX_REBOOT_MAGIC2A
+                | LINUX_REBOOT_MAGIC2B
+                | LINUX_REBOOT_MAGIC2C
+        )
+    {
+        return EINVAL;
+    }
+    match cmd as u32 {
+        LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => 0,
+        LINUX_REBOOT_CMD_POWER_OFF
+        | LINUX_REBOOT_CMD_HALT
+        | LINUX_REBOOT_CMD_RESTART
+        | LINUX_REBOOT_CMD_RESTART2 => {
+            println!("[kernel] system poweroff (reboot cmd={:#x})", cmd as u32);
+            crate::arch::platform::exit_success()
+        }
+        _ => EINVAL,
+    }
+}
+
 pub fn sys_uname(buf: *mut u8) -> isize {
     if buf.is_null() {
         return -1;
@@ -1965,7 +2009,7 @@ pub fn sys_uname(buf: *mut u8) -> isize {
     let mut out = [0u8; 390];
     let fields: [&[u8]; 6] = [
         b"Linux\0",
-        b"rCore\0",
+        b"ECC\0",
         b"5.10.0\0",
         b"5.10.0\0",
         crate::arch::platform::UTS_MACHINE,

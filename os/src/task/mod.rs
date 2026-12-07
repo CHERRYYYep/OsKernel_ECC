@@ -31,7 +31,9 @@ use manager::fetch_task;
 use switch::__switch;
 
 pub use crate::arch::context::TaskContext;
-pub use id::{init_idle_pid, kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
+pub use id::{
+    init_idle_pid, kstack_alloc, pid_alloc, reserve_init_pid, KernelStack, PidHandle, IDLE_PID,
+};
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
 pub use process::{MmapFileRegion, ProcessControlBlock, MAX_FD};
 pub use processor::{

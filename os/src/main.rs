@@ -51,9 +51,11 @@ fn run_init_tasks() -> ! {
     task::init_idle_pid();
     match option_env!("OSKERNEL_RUN_TESTS") {
         Some("smoke") => {
+            task::reserve_init_pid();
             task::add_smoke_test_runner();
         }
         Some(v) if !v.is_empty() && v != "0" => {
+            task::reserve_init_pid();
             task::add_test_runner();
         }
         _ => {

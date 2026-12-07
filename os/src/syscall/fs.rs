@@ -586,11 +586,15 @@ fn check_access_permission(path: &str, mode: usize, uid: u32, gid: u32) -> isize
         return EROFS;
     }
     let is_dir = path_is_dir(path);
-    let default_mode = if is_dir || is_busybox_applet_path(path) {
-        0o755
-    } else {
-        0o644
-    };
+    let default_mode = stat_ext4_metadata(path)
+        .map(|meta| meta.mode & 0o7777)
+        .unwrap_or_else(|| {
+            if is_dir || is_busybox_applet_path(path) {
+                0o755
+            } else {
+                0o644
+            }
+        });
     let mode_bits = permission_bits(path, default_mode);
     if uid == 0 {
         if (mode & X_OK) != 0 && (mode_bits & 0o111) == 0 {
@@ -651,7 +655,7 @@ fn stat_ext4_metadata(path: &str) -> Option<ext4::Ext4Meta> {
 fn is_tty_path(path: &str) -> bool {
     matches!(
         path,
-        "/dev/tty" | "/dev/console" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+        "/dev/tty" | "/dev/console" | "/dev/ttyS0" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
     )
 }
 
@@ -679,6 +683,8 @@ fn make_kstat(file: &Arc<dyn File + Send + Sync>, fallback_ino: u64) -> Kstat {
         )
     {
         0o666
+    } else if let Some(ext4_meta) = ext4_meta {
+        ext4_meta.mode & 0o7777
     } else if is_dir {
         0o755
     } else {

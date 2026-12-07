@@ -11,6 +11,7 @@ const CSR_PRMD: usize = 0x1;
 const CSR_EUEN: usize = 0x2;
 const CSR_ECFG: usize = 0x4;
 const EUEN_FPE: usize = 1 << 0;
+const EUEN_SXE: usize = 1 << 1;
 const CSR_BADI: usize = 0x8;
 const CSR_EENTRY: usize = 0xc;
 const CSR_TLBIDX: usize = 0x10;
@@ -111,11 +112,12 @@ pub fn init() {
 }
 
 fn enable_fpu() {
-    let euen = read_csr::<CSR_EUEN>() | EUEN_FPE;
+    let euen = read_csr::<CSR_EUEN>() | EUEN_FPE | EUEN_SXE;
     unsafe {
-        // SAFETY: Setting `CSR.EUEN.FPE` enables the architectural scalar FPU
-        // so userspace binaries built for `lp64d` can execute floating-point
-        // instructions without trapping with `FPD` (`ecode = 0xf`).
+        // SAFETY: Setting `CSR.EUEN.{FPE,SXE}` enables scalar FPU and 128-bit
+        // LSX SIMD so standard LoongArch64 Linux userspace binaries (e.g.
+        // Alpine musl `memcpy`/`memset`) execute without trapping with `FPD`
+        // (`0xf`) or `SXD` (`0x10`).
         asm!("csrwr {val}, 0x2", val = inout(reg) euen => _, options(nomem, nostack));
     }
 }
@@ -237,7 +239,7 @@ fn save_user_trap_context(context: &TrapContext) {
     task_context.prmd = context.prmd;
     task_context.estat = context.estat;
     task_context.badv = context.badv;
-    task_context.f = context.f;
+    task_context.v = context.v;
     task_context.fcsr = context.fcsr;
     task_context.fcc = context.fcc;
 }

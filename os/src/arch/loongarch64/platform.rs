@@ -173,8 +173,14 @@ fn trigger_qemu_poweroff() -> ! {
         // QEMU LoongArch64 `virt` ACPI GED sleep-control MMIO register,
         // accessed via `DMW0` uncached alias when paging is active.
         write_volatile(addr, ACPI_GED_POWEROFF_VALUE);
+        // Flush the MMIO store and park the vCPU with `idle 0` so QEMU TCG
+        // immediately services the ACPI shutdown event even when called from
+        // a trap/syscall context with interrupts disabled.
+        asm!("dbar 0", options(nostack));
+        loop {
+            asm!("idle 0", options(nomem, nostack));
+        }
     }
-    halt();
 }
 
 /// Halt the LoongArch64 CPU in a low-power loop.

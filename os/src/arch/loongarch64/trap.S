@@ -17,12 +17,12 @@ loongarch_trap_entry:
     bne $t0, $t1, 1f
     move $t1, $sp
     csrrd $sp, 0x30
-    addi.d $sp, $sp, -592
+    addi.d $sp, $sp, -848
     st.d $t1, $sp, 24
     b 2f
 1:
-    addi.d $sp, $sp, -592
-    addi.d $t1, $sp, 592
+    addi.d $sp, $sp, -848
+    addi.d $t1, $sp, 848
     st.d $t1, $sp, 24
 2:
     st.d $zero, $sp, 0
@@ -68,44 +68,44 @@ loongarch_trap_entry:
     st.d $t2, $sp, 272
     st.d $t3, $sp, 280
 
-    /* Ensure scalar FPU is enabled before saving $f0..$f31, $fcsr0 and $fcc0..$fcc7. */
+    /* Ensure scalar FPU + 128-bit LSX SIMD are enabled before saving $vr0..$vr31, $fcsr0 and $fcc0..$fcc7. */
     csrrd $t0, 0x2
-    ori $t0, $t0, 1
+    ori $t0, $t0, 3
     csrwr $t0, 0x2
-    fst.d $f0, $sp, 312
-    fst.d $f1, $sp, 320
-    fst.d $f2, $sp, 328
-    fst.d $f3, $sp, 336
-    fst.d $f4, $sp, 344
-    fst.d $f5, $sp, 352
-    fst.d $f6, $sp, 360
-    fst.d $f7, $sp, 368
-    fst.d $f8, $sp, 376
-    fst.d $f9, $sp, 384
-    fst.d $f10, $sp, 392
-    fst.d $f11, $sp, 400
-    fst.d $f12, $sp, 408
-    fst.d $f13, $sp, 416
-    fst.d $f14, $sp, 424
-    fst.d $f15, $sp, 432
-    fst.d $f16, $sp, 440
-    fst.d $f17, $sp, 448
-    fst.d $f18, $sp, 456
-    fst.d $f19, $sp, 464
-    fst.d $f20, $sp, 472
-    fst.d $f21, $sp, 480
-    fst.d $f22, $sp, 488
-    fst.d $f23, $sp, 496
-    fst.d $f24, $sp, 504
-    fst.d $f25, $sp, 512
-    fst.d $f26, $sp, 520
-    fst.d $f27, $sp, 528
-    fst.d $f28, $sp, 536
-    fst.d $f29, $sp, 544
-    fst.d $f30, $sp, 552
-    fst.d $f31, $sp, 560
+    vst $vr0, $sp, 320
+    vst $vr1, $sp, 336
+    vst $vr2, $sp, 352
+    vst $vr3, $sp, 368
+    vst $vr4, $sp, 384
+    vst $vr5, $sp, 400
+    vst $vr6, $sp, 416
+    vst $vr7, $sp, 432
+    vst $vr8, $sp, 448
+    vst $vr9, $sp, 464
+    vst $vr10, $sp, 480
+    vst $vr11, $sp, 496
+    vst $vr12, $sp, 512
+    vst $vr13, $sp, 528
+    vst $vr14, $sp, 544
+    vst $vr15, $sp, 560
+    vst $vr16, $sp, 576
+    vst $vr17, $sp, 592
+    vst $vr18, $sp, 608
+    vst $vr19, $sp, 624
+    vst $vr20, $sp, 640
+    vst $vr21, $sp, 656
+    vst $vr22, $sp, 672
+    vst $vr23, $sp, 688
+    vst $vr24, $sp, 704
+    vst $vr25, $sp, 720
+    vst $vr26, $sp, 736
+    vst $vr27, $sp, 752
+    vst $vr28, $sp, 768
+    vst $vr29, $sp, 784
+    vst $vr30, $sp, 800
+    vst $vr31, $sp, 816
     movfcsr2gr $t0, $fcsr0
-    st.d $t0, $sp, 568
+    st.d $t0, $sp, 832
     movcf2gr $t0, $fcc7
     slli.d $t0, $t0, 1
     movcf2gr $t1, $fcc6
@@ -128,47 +128,47 @@ loongarch_trap_entry:
     slli.d $t0, $t0, 1
     movcf2gr $t1, $fcc0
     or $t0, $t0, $t1
-    st.d $t0, $sp, 576
+    st.d $t0, $sp, 840
 
     move $a0, $sp
     bl loongarch_trap_handler
 
-    /* Restore FPU state before returning to the interrupted kernel context. */
-    fld.d $f0, $sp, 312
-    fld.d $f1, $sp, 320
-    fld.d $f2, $sp, 328
-    fld.d $f3, $sp, 336
-    fld.d $f4, $sp, 344
-    fld.d $f5, $sp, 352
-    fld.d $f6, $sp, 360
-    fld.d $f7, $sp, 368
-    fld.d $f8, $sp, 376
-    fld.d $f9, $sp, 384
-    fld.d $f10, $sp, 392
-    fld.d $f11, $sp, 400
-    fld.d $f12, $sp, 408
-    fld.d $f13, $sp, 416
-    fld.d $f14, $sp, 424
-    fld.d $f15, $sp, 432
-    fld.d $f16, $sp, 440
-    fld.d $f17, $sp, 448
-    fld.d $f18, $sp, 456
-    fld.d $f19, $sp, 464
-    fld.d $f20, $sp, 472
-    fld.d $f21, $sp, 480
-    fld.d $f22, $sp, 488
-    fld.d $f23, $sp, 496
-    fld.d $f24, $sp, 504
-    fld.d $f25, $sp, 512
-    fld.d $f26, $sp, 520
-    fld.d $f27, $sp, 528
-    fld.d $f28, $sp, 536
-    fld.d $f29, $sp, 544
-    fld.d $f30, $sp, 552
-    fld.d $f31, $sp, 560
-    ld.d $t0, $sp, 568
+    /* Restore FPU + LSX state before returning to the interrupted kernel context. */
+    vld $vr0, $sp, 320
+    vld $vr1, $sp, 336
+    vld $vr2, $sp, 352
+    vld $vr3, $sp, 368
+    vld $vr4, $sp, 384
+    vld $vr5, $sp, 400
+    vld $vr6, $sp, 416
+    vld $vr7, $sp, 432
+    vld $vr8, $sp, 448
+    vld $vr9, $sp, 464
+    vld $vr10, $sp, 480
+    vld $vr11, $sp, 496
+    vld $vr12, $sp, 512
+    vld $vr13, $sp, 528
+    vld $vr14, $sp, 544
+    vld $vr15, $sp, 560
+    vld $vr16, $sp, 576
+    vld $vr17, $sp, 592
+    vld $vr18, $sp, 608
+    vld $vr19, $sp, 624
+    vld $vr20, $sp, 640
+    vld $vr21, $sp, 656
+    vld $vr22, $sp, 672
+    vld $vr23, $sp, 688
+    vld $vr24, $sp, 704
+    vld $vr25, $sp, 720
+    vld $vr26, $sp, 736
+    vld $vr27, $sp, 752
+    vld $vr28, $sp, 768
+    vld $vr29, $sp, 784
+    vld $vr30, $sp, 800
+    vld $vr31, $sp, 816
+    ld.d $t0, $sp, 832
     movgr2fcsr $fcsr0, $t0
-    ld.d $t0, $sp, 576
+    ld.d $t0, $sp, 840
     movgr2cf $fcc0, $t0
     srli.d $t0, $t0, 1
     movgr2cf $fcc1, $t0
@@ -233,45 +233,45 @@ loongarch_restore_from_trap_context:
     ld.d $t1, $t0, 256
     csrwr $t1, 0x6
 
-    /* Restore per-task scalar FPU state ($f0..$f31, $fcsr0, $fcc0..$fcc7). */
+    /* Restore per-task FPU + LSX SIMD state ($vr0..$vr31, $fcsr0, $fcc0..$fcc7). */
     csrrd $t1, 0x2
-    ori $t1, $t1, 1
+    ori $t1, $t1, 3
     csrwr $t1, 0x2
-    fld.d $f0, $t0, 312
-    fld.d $f1, $t0, 320
-    fld.d $f2, $t0, 328
-    fld.d $f3, $t0, 336
-    fld.d $f4, $t0, 344
-    fld.d $f5, $t0, 352
-    fld.d $f6, $t0, 360
-    fld.d $f7, $t0, 368
-    fld.d $f8, $t0, 376
-    fld.d $f9, $t0, 384
-    fld.d $f10, $t0, 392
-    fld.d $f11, $t0, 400
-    fld.d $f12, $t0, 408
-    fld.d $f13, $t0, 416
-    fld.d $f14, $t0, 424
-    fld.d $f15, $t0, 432
-    fld.d $f16, $t0, 440
-    fld.d $f17, $t0, 448
-    fld.d $f18, $t0, 456
-    fld.d $f19, $t0, 464
-    fld.d $f20, $t0, 472
-    fld.d $f21, $t0, 480
-    fld.d $f22, $t0, 488
-    fld.d $f23, $t0, 496
-    fld.d $f24, $t0, 504
-    fld.d $f25, $t0, 512
-    fld.d $f26, $t0, 520
-    fld.d $f27, $t0, 528
-    fld.d $f28, $t0, 536
-    fld.d $f29, $t0, 544
-    fld.d $f30, $t0, 552
-    fld.d $f31, $t0, 560
-    ld.d $t1, $t0, 568
+    vld $vr0, $t0, 320
+    vld $vr1, $t0, 336
+    vld $vr2, $t0, 352
+    vld $vr3, $t0, 368
+    vld $vr4, $t0, 384
+    vld $vr5, $t0, 400
+    vld $vr6, $t0, 416
+    vld $vr7, $t0, 432
+    vld $vr8, $t0, 448
+    vld $vr9, $t0, 464
+    vld $vr10, $t0, 480
+    vld $vr11, $t0, 496
+    vld $vr12, $t0, 512
+    vld $vr13, $t0, 528
+    vld $vr14, $t0, 544
+    vld $vr15, $t0, 560
+    vld $vr16, $t0, 576
+    vld $vr17, $t0, 592
+    vld $vr18, $t0, 608
+    vld $vr19, $t0, 624
+    vld $vr20, $t0, 640
+    vld $vr21, $t0, 656
+    vld $vr22, $t0, 672
+    vld $vr23, $t0, 688
+    vld $vr24, $t0, 704
+    vld $vr25, $t0, 720
+    vld $vr26, $t0, 736
+    vld $vr27, $t0, 752
+    vld $vr28, $t0, 768
+    vld $vr29, $t0, 784
+    vld $vr30, $t0, 800
+    vld $vr31, $t0, 816
+    ld.d $t1, $t0, 832
     movgr2fcsr $fcsr0, $t1
-    ld.d $t1, $t0, 576
+    ld.d $t1, $t0, 840
     movgr2cf $fcc0, $t1
     srli.d $t1, $t1, 1
     movgr2cf $fcc1, $t1

@@ -79,9 +79,15 @@ pub fn pid_alloc() -> PidHandle {
     PidHandle(PID_ALLOCATOR.exclusive_access().alloc())
 }
 
-/// Initialize the reserved idle pid.
+/// Initialize the reserved idle pid (`0`) so the first user process receives
+/// standard Linux PID `1`.
 pub fn init_idle_pid() {
     lazy_static::initialize(&IDLE_PID_HANDLE);
+}
+
+/// Reserve PID `1` for automated LTP/competition test-runner suites so test
+/// child processes are not mistaken for `/sbin/init` by libc helpers.
+pub fn reserve_init_pid() {
     lazy_static::initialize(&INIT_PID_HANDLE);
 }
 

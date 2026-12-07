@@ -736,14 +736,17 @@ fn busybox_applet_name(path: &str) -> bool {
     matches!(
         applet,
         "ash"
+            | "awk"
             | "basename"
             | "cal"
             | "cat"
+            | "chmod"
             | "clear"
             | "cp"
             | "cut"
             | "date"
             | "df"
+            | "diff"
             | "dirname"
             | "dmesg"
             | "du"
@@ -757,6 +760,7 @@ fn busybox_applet_name(path: &str) -> bool {
             | "hexdump"
             | "hwclock"
             | "kill"
+            | "less"
             | "ls"
             | "md5sum"
             | "mkdir"
@@ -768,6 +772,7 @@ fn busybox_applet_name(path: &str) -> bool {
             | "pwd"
             | "rm"
             | "rmdir"
+            | "sed"
             | "sh"
             | "sleep"
             | "sort"
@@ -779,6 +784,7 @@ fn busybox_applet_name(path: &str) -> bool {
             | "uname"
             | "uniq"
             | "uptime"
+            | "vi"
             | "wc"
             | "which"
     )
@@ -1134,7 +1140,7 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
         };
     }
 
-    if name == "/dev/tty" || name == "/dev/console" {
+    if matches!(name.as_str(), "/dev/tty" | "/dev/console" | "/dev/ttyS0") {
         return Some(Arc::new(OSInode::new_console(name)));
     }
     if name == "/dev/fb0" {
@@ -1474,8 +1480,13 @@ impl File for OSInode {
         for entry in mem_dir_entries(path.as_str()) {
             out.insert(entry);
         }
-        if path == "/dev" && gpu_device().is_some() {
-            out.insert(String::from("fb0"));
+        if path == "/dev" {
+            for dev in ["console", "null", "tty", "ttyS0", "zero"] {
+                out.insert(String::from(dev));
+            }
+            if gpu_device().is_some() {
+                out.insert(String::from("fb0"));
+            }
         }
         Some(out.into_iter().collect())
     }

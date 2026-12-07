@@ -132,6 +132,8 @@ pub struct Ext4Meta {
     pub is_regular: bool,
     /// File length in bytes for regular files, or directory size as reported by ext4 metadata.
     pub len: usize,
+    /// On-disk POSIX permission bits (`st_mode & 0o7777`) from the ext4 inode.
+    pub mode: u32,
 }
 
 /// Query metadata for a path on the judge ext4 disk.
@@ -151,6 +153,7 @@ pub fn ext4_metadata(path: &str) -> Option<Ext4Meta> {
                 is_dir: md.is_dir(),
                 is_regular: md.file_type().is_regular_file(),
                 len: md.len() as usize,
+                mode: u32::from(md.mode()),
             })
         }) {
             EXT4_METADATA_CACHE
