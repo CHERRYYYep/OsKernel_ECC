@@ -214,6 +214,8 @@ pub const SYSCALL_FORK: usize = 220;
 pub const SYSCALL_EXEC: usize = 221;
 /// waitpid syscall
 pub const SYSCALL_WAITPID: usize = 260;
+/// riscv_flush_icache syscall
+pub const SYSCALL_RISCV_FLUSH_ICACHE: usize = 259;
 /// setpgid syscall
 pub const SYSCALL_SETPGID: usize = 154;
 /// getpgid syscall
@@ -425,6 +427,7 @@ pub fn syscall(syscall_id: usize, args: [usize; 6]) -> isize {
         SYSCALL_PRLIMIT64 => sys_prlimit64(args[0], args[1], args[2], args[3]),
         SYSCALL_GETRANDOM => sys_getrandom(args[0] as *mut u8, args[1], args[2]),
         SYSCALL_MEMBARRIER => sys_membarrier(args[0] as i32, args[1] as u32),
+        SYSCALL_RISCV_FLUSH_ICACHE => sys_riscv_flush_icache(args[0], args[1], args[2]),
         SYSCALL_SBRK => sys_sbrk(args[0]),
         SYSCALL_SPAWN => sys_spawn(args[0] as *const u8),
         SYSCALL_KILL => sys_kill(args[0] as isize, args[1] as u32),

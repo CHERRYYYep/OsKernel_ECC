@@ -2,6 +2,8 @@ use super::{File, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
 use alloc::sync::{Arc, Weak};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::task::suspend_current_and_run_next;
 
@@ -31,7 +33,13 @@ impl Pipe {
     }
 }
 
-const RING_BUFFER_SIZE: usize = 32;
+/// Pipe ring buffer capacity (16 KiB = 4 * POSIX `PIPE_BUF`).
+///
+/// Must be at least POSIX `PIPE_BUF` (4096 bytes) so shells such as BusyBox
+/// `ash` can write small heredocs synchronously into a pipe before forking the
+/// reader without deadlocking. Backed by a heap `Vec<u8>` so constructing
+/// `PipeRingBuffer` never overflows the 8 KiB RV64 kernel stack.
+const RING_BUFFER_SIZE: usize = 16 * 1024;
 
 #[derive(Copy, Clone, PartialEq)]
 enum RingBufferStatus {
@@ -41,7 +49,7 @@ enum RingBufferStatus {
 }
 
 pub struct PipeRingBuffer {
-    arr: [u8; RING_BUFFER_SIZE],
+    arr: Vec<u8>,
     head: usize,
     tail: usize,
     status: RingBufferStatus,
@@ -52,7 +60,7 @@ pub struct PipeRingBuffer {
 impl PipeRingBuffer {
     pub fn new() -> Self {
         Self {
-            arr: [0; RING_BUFFER_SIZE],
+            arr: vec![0u8; RING_BUFFER_SIZE],
             head: 0,
             tail: 0,
             status: RingBufferStatus::Empty,
@@ -167,6 +175,9 @@ impl File for Pipe {
         trace!("kernel: Pipe::write");
         assert!(self.writable());
         let want_to_write = buf.len();
+        if want_to_write == 0 {
+            return 0;
+        }
         let mut buf_iter = buf.into_iter();
         let mut already_write = 0usize;
         loop {

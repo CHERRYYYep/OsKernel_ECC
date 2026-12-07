@@ -15,11 +15,18 @@ set -euo pipefail
 
 ARCH=""
 OUT=""
-SIZE_MB="32"
+SIZE_MB="64"
 ALPINE_VER="3.25.0"
 ALPINE_BRANCH="v3.25"
 MIRROR="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
-CACHE_DIR="${ALPINE_CACHE_DIR:-/tmp/osk-ecc-alpine-cache}"
+DEFAULT_PERSIST_CACHE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/osk-ecc-alpine"
+if [[ -n "${ALPINE_CACHE_DIR:-}" ]]; then
+  CACHE_DIR="$ALPINE_CACHE_DIR"
+elif mkdir -p "$DEFAULT_PERSIST_CACHE" 2>/dev/null && [[ -w "$DEFAULT_PERSIST_CACHE" ]]; then
+  CACHE_DIR="$DEFAULT_PERSIST_CACHE"
+else
+  CACHE_DIR="/tmp/osk-ecc-alpine-cache"
+fi
 TARBALL=""
 WITH_LOCAL_TOOLS="1"
 
@@ -150,12 +157,20 @@ console::respawn:-/bin/sh
 ::shutdown:/sbin/poweroff
 EOF
 
-# Install official Alpine v3.25 lightweight Python (`micropython` + `libffi`) on riscv64.
+# Install official Alpine v3.25 lightweight Python (`micropython`) and C compiler
+# (`tcc` + `tcc-libs` + `musl-dev`) on riscv64.
 if [[ "$ARCH" == "riscv64" && "$ALPINE_VER" == "3.25.0" ]]; then
   install_apk main "libffi-3.8.2-r1.apk" "33601e555dcc162684bf8c68be865eab39a1bf1466b6cf619d80d9347a8ab04e"
   install_apk community "micropython-1.29.0-r0.apk" "0e141aaaf5c04b2eaba990020961cce44b4a56eff7f704fb3d554dd6ddd7878f"
   chmod 755 "$ROOTFS/usr/bin/micropython"
   ln -sf /usr/bin/micropython "$ROOTFS/usr/local/bin/python"
+
+  install_apk main "musl-dev-1.2.6-r7.apk" "f8bdaf55c5a6c8034d129af72e9575b7154ed8edc3981f60ea4f9606c9460ca7"
+  install_apk community "tcc-libs-0.9.27_git20260714-r1.apk" "a5147d97d1ab49a04a55b2ef69f514890e68a5413c750aab7bd10a0d0b72184d"
+  install_apk community "tcc-dev-0.9.27_git20260714-r1.apk" "80fd9811df8f1886af33b4b8e6c95e4d330e5c318b4bae6a6d6ab5e5f6265ef7"
+  install_apk community "tcc-0.9.27_git20260714-r1.apk" "00bdb3ebbe3cb2fa0a920d547f288c29662b24f8bcd25c786311442a1aa9c4b4"
+  chmod 755 "$ROOTFS/usr/bin/tcc"
+  ln -sf /usr/bin/tcc "$ROOTFS/usr/local/bin/cc"
 fi
 
 # Optionally install standard-Linux `/dev/fb0` demos & benchmarks into /usr/local/bin.

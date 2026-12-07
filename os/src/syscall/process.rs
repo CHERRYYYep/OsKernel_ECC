@@ -1327,7 +1327,38 @@ pub fn sys_mprotect(_start: usize, _len: usize, _prot: usize) -> isize {
         .inner_exclusive_access()
         .memory_set
         .add_permissions(VirtAddr::from(_start), VirtAddr::from(end), perm);
+    if (_prot & 0x4) != 0 {
+        crate::arch::sync_exec_code();
+    }
     0
+}
+
+/// Standard Linux RISC-V `riscv_flush_icache(2)` syscall (nr 259).
+///
+/// Synchronizes instruction and data streams for self-modifying code / JIT
+/// compilers (such as TinyCC `-run` and libgcc `__clear_cache`). Returns
+/// `-ENOSYS` on non-RISC-V architectures.
+pub fn sys_riscv_flush_icache(_start: usize, _end: usize, flags: usize) -> isize {
+    #[cfg(target_arch = "riscv64")]
+    {
+        const SYS_RISCV_FLUSH_ICACHE_LOCAL: usize = 1;
+        const EINVAL: isize = -22;
+        if (flags & !SYS_RISCV_FLUSH_ICACHE_LOCAL) != 0 {
+            return EINVAL;
+        }
+        // SAFETY: `fence.i` is a valid RISC-V Zifencei instruction in S-mode
+        // that orders prior stores to instruction memory before subsequent
+        // instruction fetches on this hart (kernel runs single-hart).
+        unsafe {
+            core::arch::asm!("fence.i", options(nomem, nostack));
+        }
+        0
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = flags;
+        -38
+    }
 }
 
 /// munmap syscall
